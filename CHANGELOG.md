@@ -11,12 +11,17 @@ itself `0.1.0`, which is why this repository starts at `1.0.0` instead.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-30
+
 The Router stops being a special sidebar group and becomes an ordinary conversation that lives in its own Workspace,
 and it can be replaced without losing what it knew: the old conversation's text is archived before the replacement
 takes over. A worker or a conversation that stops is reported to the Router by a fixed code path.
 
 ### Added
 
+- **A round iterator with `orchestrator_round_*` tools** (`src/core/round-iterator.ts`, `src/app/round-iterator.ts`, `src/app/tools/rounds.ts`). A goal is an ordered list of rounds, each with acceptance conditions; a round advances only on a passing verdict backed by evidence for every condition, a session ending is recorded as intervening or blocked and never as a pass, and exhausted attempts block the round. State is saved under an optimistic revision so a stale writer is refused.
+- **Workspace coordination** (`src/core/regions.ts`, `src/app/coordination.ts`). Declared paths are divided into disjoint regions per Workspace; a pre-execute guard denies `write`/`edit` into another live Ticket's claim and queues or refuses a competing request by wait-die, pruning holders whose Ticket ended.
+- **Workspace provisioning and the `orchestrator_workspace` tool** (`src/app/workspace-provision.ts`, `src/app/tools/main.ts`). `ensureWorkspace` clones the configured `workspaceRepository` and registers the directory; `ensureWorktree` gives a Ticket its own `git worktree`; both are idempotent, and `orchestrator_workspace` exposes the result.
 - **A default state directory, so a clean install starts.** `stateDir` is now optional: unset, the plugin uses `<DSH_HOME>/superagent` (or `~/.dsh/superagent` when `DSH_HOME` is unset) and creates it on first start. A profile that installs the plugin with no configuration therefore no longer fails the host's startup on a missing required key; an explicit absolute `stateDir` is still honoured, and a relative one is still refused.
 - **A configurable Workspace for worker conversations** (`executor.workspace`, the Execution settings' *Workers'
   Workspace*). A worker Session is created with a `workspaceId` and no `cwd`, so its Workspace decides its directory —
