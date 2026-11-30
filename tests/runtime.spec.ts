@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -23,7 +24,8 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type OutboundMessage, type Trigger } from '../src/core/index.ts'
+import type { SourceKind } from '../src/sources/kind.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -963,6 +965,69 @@ it('comes up ready on a fresh state directory with no Source at all, creating it
     expect(created).toEqual([runtime.masterId])
     expect(deliveries.mock.calls.map(([call]) => call.sessionId)).toEqual([runtime.masterId])
     expect(runtime.store.tickets.list()).toEqual([])
+    // A sourceless deployment still tells the Router about the environment it *does* have: the Executor's own
+    // variables read no account. Saying "waiting for setup" here made the Router refuse work the runtime would run.
+    const environment = runtime.prompts.preview(runtime.prompts.current().config).parts.orchestrator.find(part => part.name === 'runtime/environment')!
+    expect(environment.text).toContain('- DSH_SUPERAGENT_BLOCKED_COMMANDS = ""')
+    expect(environment.text).not.toContain('waiting for setup')
+  } finally {
+    await runtime.stop()
+    rmSync(fresh, { recursive: true, force: true })
+  }
+})
+
+it('consumes assessment and reply effects in a sourceless deployment that is ready', async () => {
+  const sent: OutboundMessage[] = []
+  let failing = 0
+  // The acceptance-only Source the 3082 run injects: installed after setup, absent from the stored settings, and with a
+  // local channel whose sends can fail once. Its messages are explicit because the Policy names `tester`.
+  const fixture: SourceKind<Record<string, never>> = {
+    kind: 'fixture', title: { zh: '本机测试源', en: 'Local fixture' }, description: { zh: '', en: '' },
+    schema: z.object({}).strict(), fields: [], health: [],
+    channel: {
+      send: async (_host, message) => {
+        if (failing > 0) { failing--; throw new Error('the fixture channel is down') }
+        sent.push(message); return 'sent'
+      },
+      link: () => ({ url: '', label: { zh: '本机测试源', en: 'Local fixture' } }),
+    },
+  }
+  await runtime.stop()
+  const fresh = mkdtempSync(join(tmpdir(), 'orchestrator-sourceless-effects-'))
+  const ctx = new Context()
+  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  runtime = new Runtime(ctx, testMachine({ stateDir: fresh }), restarts)
+  try {
+    await runtime.ready
+    expect(runtime.setup.sourceless).toBe(true)
+    expect(runtime.health.runtime).toMatchObject({ state: 'ready' })
+    runtime.sources.register(fixture)
+    const settings = runtime.store.settings()
+    runtime.store.saveSettings(SettingsSchema.parse({ ...settings,
+      policy: { ...settings.policy, sources: { fixture: { allowed: [{ id: 'tester' }] } } } }))
+    const trigger: Trigger = { id: 'fixture:1', source: 'fixture', threads: [{ source: 'fixture', id: '1' }],
+      actor: { source: 'fixture', id: 'tester' }, human: true, addressed: 'mention', at: '2026-11-30T09:10:00.000Z',
+      text: '把 recieve 改成 receive', channel: { source: 'fixture', thread: '1', address: {} }, url: '', meta: { injected: true } }
+    deliveries.mockClear()
+    await receive(trigger, runtime)
+    // The candidate card reached the Router through the assessment effect, and its row was consumed. With the old
+    // `!configured()` predicate this row stayed at attempts 0 and the Router was never told a candidate existed.
+    expect(relays(runtime.masterId)).toEqual([expect.objectContaining({ kind: 'candidate', trigger_id: trigger.id })])
+    expect(Number(runtime.store.db.prepare("SELECT COUNT(*) AS waiting FROM effect WHERE kind = 'assessment'").get()?.waiting)).toBe(0)
+    // The reply effect runs too: its first attempt reaches the channel and fails, which is recorded on the row itself...
+    failing = 1
+    runtime.outbox.send({ id: 'fixture-reply', channel: { source: 'fixture', thread: '1', address: {} },
+      text: '把 README 里的 recieve 改为 receive', kind: 'reply' })
+    await runtime.sendReplies()
+    expect(runtime.store.db.prepare("SELECT attempts FROM effect WHERE kind = 'reply' AND key = 'fixture-reply'").get()).toMatchObject({ attempts: 1 })
+    expect(runtime.outbox.status('fixture-reply')).toBe('pending')
+    expect(sent).toEqual([])
+    // ...and the retry, once due again, writes it to the channel.
+    runtime.store.db.prepare("UPDATE effect SET due = 0 WHERE kind = 'reply' AND key = 'fixture-reply'").run()
+    await runtime.sendReplies()
+    expect(runtime.outbox.status('fixture-reply')).toBe('sent')
+    expect(sent.map(message => message.text)).toEqual(['把 README 里的 recieve 改为 receive'])
+    expect(Number(runtime.store.db.prepare("SELECT COUNT(*) AS waiting FROM effect WHERE kind = 'reply'").get()?.waiting)).toBe(0)
   } finally {
     await runtime.stop()
     rmSync(fresh, { recursive: true, force: true })

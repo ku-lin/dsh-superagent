@@ -336,8 +336,12 @@ export class Runtime extends Service implements SourceHost {
       const knowledge = this.knowledge = new ProjectKnowledge(store)
       const routers = this.routers = new RouterRegistry(store, knowledge)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
-      const deployed = () => setup.configured()
-        ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
+      // `ready()` rather than `configured()`: a sourceless deployment resolved no Deployment, but its execution
+      // environment still exists (the Executor's own variables need no account), and telling the Router "waiting for
+      // setup" made it refuse work the runtime would actually run.
+      const deployed = () => setup.ready()
+        ? environmentOf({ deployment: setup.configured() ? setup.deployment : undefined, sources: this.sources, settings: store.settings() })
+        : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
       // The router's own conversation must be a DSH-catalogued Session, or the workspace cannot open it: `session-<uuid>`.
@@ -420,7 +424,7 @@ export class Runtime extends Service implements SourceHost {
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
-        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.holds(), environment, sourceLink: link,
+        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger), failures: this.failures,
         stream: topic => { stream.publish(topic) } })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
@@ -639,15 +643,19 @@ export class Runtime extends Service implements SourceHost {
       throw error
     }
   }
-  /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
-  private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   /**
-   * Hold launches and input deliveries: while a person paused processing, or before setup has finished.
-   * A sourceless deployment has finished (`Setup.ready`) although no Deployment resolved: it has no Source to poll, so
-   * nothing opens a Ticket on its own, but a person can still hand it one and its workers execute it. A Deployment that
-   * failed to resolve is not ready, so an installation whose required account settings are missing starts no worker.
+   * Hold evaluation, dispatch, and outbound delivery: while a person paused processing, or before setup has finished.
+   *
+   * This is the one predicate every queue and every launch reads — `Effects` limits, the Executor's slot loop, the
+   * Assessor's candidate cards, and the Outbox. A second copy that tested `configured()` instead used to disagree with
+   * this one: a sourceless deployment has finished (`Setup.ready`) although no Deployment resolved, so it has no Source
+   * to poll and nothing opens a Ticket on its own, but a person can still hand it one and its workers execute it. With
+   * `configured()` there, the `assessment` and `reply` kinds limited themselves to 0 forever: candidates never reached
+   * the Router and outbound messages stayed pending, while the panel still said processing was not paused. A Deployment
+   * that failed to resolve is not ready either, so an installation whose required account settings are missing still
+   * starts no worker.
    */
-  private holds(): boolean { return !this.setup?.ready() || this.store.settings().paused }
+  private paused(): boolean { return !this.setup?.ready() || this.store.settings().paused }
   /**
    * Makes the Router's own conversation openable from the panel: it must belong to a Workspace the client knows, and a
    * Session with no message is hidden from the list, so it gets one opening message, injected without waking the model.
