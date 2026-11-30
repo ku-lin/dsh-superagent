@@ -21,6 +21,14 @@ export {
   under,
   type Claim,
 } from './claims.ts'
+// Round iterator: a goal's ordered rounds, each with its own acceptance conditions, advanced only on a passing verdict.
+export {
+  ROUND_ITERATOR_VERSION, DEFAULT_MAX_ATTEMPTS, RoundIteratorError, defineRounds, createIterator,
+  currentRound, nextPending, summary, directiveFor, startRound, bindSession, recordVerdict, observeSessionEnd,
+  resumeRound, blockRound, parseIteratorState,
+  type RoundCondition, type RoundSpec, type RoundPhase, type ConditionResult, type RoundVerdict,
+  type RoundRecord, type Intervention, type IteratorState,
+} from './round-iterator.ts'
 // Patrol: a set of findings keyed by a stable id, so an unchanged set costs nothing.
 export {
   findings,
