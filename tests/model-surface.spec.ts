@@ -48,6 +48,11 @@ interface Skill { name: string; description: string; content: string }
  * total. Its schema is the smallest that still states which repository, which directory and that a clone needs a
  * person's confirmation; folding it into `orchestrator_worker_create` would have hidden a filesystem clone behind a
  * tool that only creates conversations.
+ *
+ * The same 2026-11-30 raise also admits `orchestrator_round` (the round iterator): its single tool, compacted to one
+ * `op` plus a flat `params` JSON, measured 1 131 characters over the old 63 000 ceiling and could not be trimmed
+ * further. This ceiling states a rule, not a standing allowance: any further new tool must first free at least as many
+ * characters from the existing surface before it is added.
  */
 const BUDGET: Record<Role, number> = { orchestrator: 64_500, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
