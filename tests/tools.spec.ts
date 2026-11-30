@@ -1,5 +1,7 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
@@ -472,10 +474,13 @@ it('lists Workspaces and refuses to create one without confirm, an absolute dire
     .toEqual({ workspaces: [{ id: 'ws-1', path: 'S:/work/acme' }] })
 
   const create = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_workspace', { op: 'create', ...args })
-  // Every refusal happens before the account or the filesystem is touched: none of these creates anything.
-  await expect(create({ repository: 'acme/widgets', directory: 'S:/tmp/widgets' })).rejects.toThrow(/confirm: true/)
+  // Every refusal happens before the account or the filesystem is touched: none of these creates anything. The
+  // directory is built with `tmpdir()` rather than written as `S:/tmp/...`: a Windows drive path is a *relative*
+  // path on POSIX, so that literal tested the absolute check on Linux and the confirm check on Windows.
+  const absolute = join(tmpdir(), 'widgets')
   await expect(create({ repository: 'acme/widgets', directory: 'relative/widgets', confirm: true })).rejects.toThrow(/absolute/)
-  await expect(create({ directory: 'S:/tmp/widgets', confirm: true })).rejects.toThrow(/repository/)
+  await expect(create({ repository: 'acme/widgets', directory: absolute })).rejects.toThrow(/confirm: true/)
+  await expect(create({ directory: absolute, confirm: true })).rejects.toThrow(/repository/)
 })
 
 it('resolves the GitHub account and the Workspace registry for the tool, and names a deployment without one', () => {
