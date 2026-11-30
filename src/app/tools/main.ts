@@ -1,11 +1,14 @@
 /** Main Session tools for routing triggers, assessing candidates, sending replies, and updating settings and prompts. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-workspace'
 import { randomUUID } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
+import type { SourceHost } from '../../sources/host.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
@@ -15,6 +18,7 @@ import { sessionLink } from '../session-link.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
+import { ensureWorkspace, type ProvisionHost } from '../workspace-provision.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -230,6 +234,28 @@ function switched(host: MainToolsHost, run: () => { paused: boolean; reason: str
   try { return { router: run(), reason: '' } } catch (error) {
     if (error instanceof ControlError) return { router: host.control.router, refused: error.message, code: error.code }
     throw error
+  }
+}
+/**
+ * Resolve the deployment's GitHub account and the Workspace registry into what `ensureWorkspace` needs.
+ *
+ * Exported so a test can drive the resolution without a Runtime. The alternative is a test that either reaches
+ * GitHub or cannot tell a missing account from a broken one. `undefined` means this deployment has no usable
+ * GitHub Source, which the tool reports instead of attempting a clone.
+ */
+export function workspaceProvisioner(context: Pick<Context, 'get' | 'workspaceRegistry'>, repository: string): ProvisionHost | undefined {
+  const orchestrator = context.get('orchestrator') as SourceHost | undefined
+  let github: ReturnType<SourceHost['context']> | undefined
+  try { github = orchestrator?.context({ kind: 'github', health: ['github'] }) } catch { return undefined }
+  if (github === undefined || !github.configured()) return undefined
+  const source = github
+  return {
+    // The same account setup verified at startup: cloning through another account would leave the Workspace's remote
+    // out of reach of the CLI every other part of the plugin uses.
+    commands: { gh: args => source.commands.run(source.deployment.github.cli, args),
+      git: (args, cwd) => source.commands.git(args, cwd) },
+    registry: context.workspaceRegistry,
+    repository: () => repository,
   }
 }
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
@@ -493,6 +519,35 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           if (error instanceof ControlError) return { refused: error.message, code: error.code, session: args.session }
           throw error
         }
+      },
+    }),
+    tool({
+      name: 'orchestrator_workspace',
+      description: 'List the registered Workspaces, or create one by cloning a GitHub repository with this deployment\'s account. '
+        + 'Creating runs a real clone on this machine, so it needs confirm: true and a person\'s explicit request. The account '
+        + 'is the GitHub Source\'s, already verified at setup; tickets in that Workspace then get their own git worktrees when '
+        + 'the Execution settings leave the prepare command empty.',
+      schema: z.object({
+        op: z.enum(['list', 'create']).describe('list: the registered Workspaces. create: clone and register one.'),
+        repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'owner/name').optional()
+          .describe('create: the repository to clone, as owner/name.'),
+        directory: z.string().min(1).optional()
+          .describe('create: the absolute directory to clone into. It must be missing, or already a checkout of that repository.'),
+        confirm: z.literal(true).optional().describe('create: true, confirming a real clone onto this machine.'),
+      }).strict(),
+      execute: async args => {
+        if (args.op === 'list') {
+          const workspaces = await Promise.resolve(host.context.workspaceRegistry.list())
+          return { workspaces: workspaces.map(workspace => ({ id: workspace.id, path: workspace.path, title: workspace.title })) }
+        }
+        if (args.repository === undefined) throw new Error('create needs repository as owner/name')
+        if (args.directory === undefined) throw new Error('create needs the absolute directory to clone into')
+        if (!isAbsolute(args.directory)) throw new Error(`The directory must be absolute: ${args.directory}`)
+        if (args.confirm !== true) throw new Error('create needs confirm: true and a person\'s explicit request: it clones a repository onto this machine')
+        const provision = workspaceProvisioner(host.context, args.repository)
+        if (provision === undefined) throw new Error('The GitHub Source is not configured, so there is no account to clone with')
+        const workspace = await ensureWorkspace(provision, args.directory)
+        return { repository: args.repository, workspace: { id: workspace.workspaceId, path: workspace.path, created: workspace.created } }
       },
     }),
   ]

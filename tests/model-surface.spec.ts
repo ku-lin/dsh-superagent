@@ -43,8 +43,13 @@ interface Skill { name: string; description: string; content: string }
  * prompt's dispatch rules are the behaviour this plugin exists for, and deleting them to satisfy a counter trades a
  * working Router for a passing test. The number is raised to admit what the code now measures; if it grows again, the
  * growth should be justified, not absorbed silently.
+ *
+ * Raised from 63 000 to 64 500 (2026-11-30): `orchestrator_workspace` is one more Router tool, measured at 64 139 in
+ * total. Its schema is the smallest that still states which repository, which directory and that a clone needs a
+ * person's confirmation; folding it into `orchestrator_worker_create` would have hidden a filesystem clone behind a
+ * tool that only creates conversations.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 63_000, worker: 40_500 }
+const BUDGET: Record<Role, number> = { orchestrator: 64_500, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'

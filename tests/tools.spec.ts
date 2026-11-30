@@ -7,6 +7,7 @@ import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
+import { workspaceProvisioner } from '../src/app/tools/main.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
@@ -463,6 +464,31 @@ it('shows an Executor Session no id it cannot read: no Decision, no other ticket
   expect(await read(`thread/feishu:${CHAT}:om_1`)).toMatchObject({ tickets: expect.arrayContaining([expect.objectContaining({ ticket_id: other.ticket.id })]),
     decisions: expect.arrayContaining([expect.objectContaining({ decision_id: ticket.decisionId })]) })
   expect(await read(`ticket/${ticket.id}`)).toMatchObject({ decision_id: ticket.decisionId })
+})
+
+it('lists Workspaces and refuses to create one without confirm, an absolute directory and a repository', async () => {
+  h.workspaceRegistry.list.mockResolvedValue([{ id: 'ws-1', path: 'S:/work/acme' }])
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_workspace', { op: 'list' }))
+    .toEqual({ workspaces: [{ id: 'ws-1', path: 'S:/work/acme' }] })
+
+  const create = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_workspace', { op: 'create', ...args })
+  // Every refusal happens before the account or the filesystem is touched: none of these creates anything.
+  await expect(create({ repository: 'acme/widgets', directory: 'S:/tmp/widgets' })).rejects.toThrow(/confirm: true/)
+  await expect(create({ repository: 'acme/widgets', directory: 'relative/widgets', confirm: true })).rejects.toThrow(/absolute/)
+  await expect(create({ directory: 'S:/tmp/widgets', confirm: true })).rejects.toThrow(/repository/)
+})
+
+it('resolves the GitHub account and the Workspace registry for the tool, and names a deployment without one', () => {
+  const commands = { run: vi.fn(async () => ''), git: vi.fn(async () => '') }
+  const github = { configured: () => true, commands, deployment: { github: { cli: '/bin/gh' }, repository: 'acme/widgets' } }
+  const workspaceRegistry = { list: () => [], create: async () => ({ id: 'ws-1' }) }
+  const provision = workspaceProvisioner({ get: () => ({ context: () => github }), workspaceRegistry } as never, 'acme/widgets')
+  // The owner/name the caller gave is what `ensureWorkspace` would clone, not the deployment's own repository.
+  expect(provision?.repository()).toBe('acme/widgets')
+  expect(provision?.registry).toBe(workspaceRegistry)
+  const off = { get: () => ({ context: () => ({ ...github, configured: () => false }) }), workspaceRegistry }
+  expect(workspaceProvisioner(off as never, 'acme/widgets')).toBeUndefined()
+  expect(workspaceProvisioner({ get: () => undefined, workspaceRegistry } as never, 'acme/widgets')).toBeUndefined()
 })
 
 it('marks the threads a worker follows for context apart from those a Source bound its ticket to', async () => {
