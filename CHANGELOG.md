@@ -11,6 +11,12 @@ itself `0.1.0`, which is why this repository starts at `1.0.0` instead.
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-11-30
+
+### Fixed
+
+- **A sourceless deployment consumes its effect queues.** `Runtime.paused()` (`src/app/runtime.ts`) tested `!setup.configured()`, while `Setup.ready()` is the predicate that counts a deployment with no Source at all as finished. In a sourceless deployment `configured()` is false forever, so the `assessment` effect (limit 4) and the `reply` effect (limit 1) held at concurrency 0: candidate cards never reached the Router and outbound messages stayed `pending` — even though the panel said processing was not paused, because the Executor's launch/delivery path already read `ready()`. Both paths now share one `paused()` predicate on `Setup.ready()`, and the Router's prompt receives the Executor's own environment variables instead of claiming setup is still waiting. A deployment whose configured Source failed to resolve is still not ready, so it starts no worker.
+
 ## [1.3.2] - 2026-11-30
 
 ### Fixed
