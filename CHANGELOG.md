@@ -11,6 +11,12 @@ itself `0.1.0`, which is why this repository starts at `1.0.0` instead.
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-11-30
+
+### Fixed
+
+- **The scoped package can find its own root.** `packageRoot()` (`src/infra/paths.ts`) only accepted a `package.json` whose name was exactly `dsh-superagent`; the published scoped copy is `@kulin/dsh-superagent`, so it threw `dsh-superagent package root not found` at import and the host registered no plugin routes. It now also accepts a name ending in `/dsh-superagent`. `1.3.1` is deprecated.
+
 ## [1.3.1] - 2026-11-30
 
 ### Fixed

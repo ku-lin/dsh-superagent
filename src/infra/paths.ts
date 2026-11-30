@@ -10,8 +10,12 @@ export function packageRoot(): string {
   for (let depth = 0; depth < 6; depth++) {
     const manifest = join(directory, 'package.json')
     if (existsSync(manifest)) {
-      try { if ((JSON.parse(readFileSync(manifest, 'utf8')) as { name?: string }).name === 'dsh-superagent') return cached = directory }
-      catch { /* A foreign package.json on the way up is not this package. */ }
+      try {
+        const name = (JSON.parse(readFileSync(manifest, 'utf8')) as { name?: string }).name
+        // The scoped publish name (`@<scope>/dsh-superagent`) is the same package; accept it so the exported copy finds
+        // its own root just as the unscoped repository does.
+        if (name === 'dsh-superagent' || name?.endsWith('/dsh-superagent') === true) return cached = directory
+      } catch { /* A foreign package.json on the way up is not this package. */ }
     }
     directory = dirname(directory)
   }
