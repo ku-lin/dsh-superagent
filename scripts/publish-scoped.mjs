@@ -88,20 +88,29 @@ try {
     return next
   })
 
-  // 4. Install commands and the "not published" note in the copy's docs.
+  // 4. Install commands and the "not published" note in the copy's docs. Idempotent: a tree that already carries
+  //    the published wording (a later tag) is only version-normalised, so the same script reproduces every tag.
+  const scopedVersionRef = `${scoped}@${version}`
+  const scopedPattern = scoped.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const normalizeVersions = text => text.replace(new RegExp(`${scopedPattern}@[0-9A-Za-z._-]+`, 'g'), scopedVersionRef)
+  const writeIfChanged = (path, before, after) => { if (after !== before) writeFileSync(path, after) }
+  const publishedNote = `> **Published to npm as \`${scoped}\`.** Install it from the registry: \`npm install ${scopedVersionRef}\`. This repository keeps the name \`${baseName}\`, so the source repository and the published package intentionally differ; see *Package name and the local link* below. The local build/link steps remain for development, and a deployment switches from \`link:${baseName}\` to the scoped package at its next DSH restart.`
   const readmePath = join(tmp, 'README.md')
-  editFile(readmePath, 'README.md', (text, label) => {
-    let next = replaceOnce(text,
-      '> **Not published to npm.** This repository is distributed as source; `npm install dsh-superagent` will not work. The steps below build it locally and link it into a dedicated DSH profile.',
-      `> **Published to npm as \`${scoped}\`.** Install it from the registry: \`npm install ${scoped}@${version}\`. This repository keeps the name \`${baseName}\`, so the source repository and the published package intentionally differ; see *Package name and the local link* below. The local build/link steps remain for development, and a deployment switches from \`link:${baseName}\` to the scoped package at its next DSH restart.`,
-      label)
-    next = replaceOnce(next, 'dsh plugin --profile superagent add "link:$PWD"', `dsh plugin --profile superagent add "${scoped}@${version}"`, label)
-    return next
-  })
+  {
+    const before = readFileSync(readmePath, 'utf8'); let next = before
+    const oldNote = '> **Not published to npm.** This repository is distributed as source; `npm install dsh-superagent` will not work. The steps below build it locally and link it into a dedicated DSH profile.'
+    if (next.includes(oldNote)) next = replaceOnce(next, oldNote, publishedNote, 'README.md')
+    else if (!next.includes(`> **Published to npm as \`${scoped}\`.**`)) throw new Error('publish-scoped: README.md has neither the original nor the published install note')
+    if (!next.includes(`add "${scoped}@`)) next = replaceOnce(next, 'dsh plugin --profile superagent add "link:$PWD"', `dsh plugin --profile superagent add "${scopedVersionRef}"   # from npm\n# or, to run this checkout during development:\ndsh plugin --profile superagent add "link:$PWD"`, 'README.md')
+    next = normalizeVersions(next)
+    writeIfChanged(readmePath, before, next)
+  }
   const deployDoc = join(tmp, 'docs/006-deployment.md')
   if (existsSync(deployDoc)) {
-    editFile(deployDoc, 'docs/006-deployment.md', (text, label) =>
-      replaceOnce(text, 'dsh plugin --profile superagent add "link:$PWD"', `dsh plugin --profile superagent add "${scoped}@${version}"`, label))
+    const before = readFileSync(deployDoc, 'utf8'); let next = before
+    if (!next.includes(`add "${scoped}@`)) next = replaceOnce(next, 'dsh plugin --profile superagent add "link:$PWD"', `dsh plugin --profile superagent add "${scopedVersionRef}"   # from npm\n# or, to run this checkout during development:\ndsh plugin --profile superagent add "link:$PWD"`, 'docs/006-deployment.md')
+    next = normalizeVersions(next)
+    writeIfChanged(deployDoc, before, next)
   }
 
   // 5. Build in the copy. The exported tree has no lib/ (ignored) and no node_modules, so reuse the caller's
