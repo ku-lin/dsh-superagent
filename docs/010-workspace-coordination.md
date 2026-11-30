@@ -172,7 +172,7 @@ while this was built (the same reason the round iterator's wiring is deferred â€
 | Clone a Workspace from GitHub | yes, when `workspaceRepository` is set | `DshExecutor.ensureWorkspace` before the first launch |
 | Worktree per ticket | yes, when `prepare` is empty | `DshExecutor.prepareDirectory` |
 | A panel field for `workspaceRepository` | **no** | it is plugin configuration (`cordis.patch.yml`), not a settings-panel field |
-| A Router tool that creates a Workspace | **no** | the Router's allow-list lives in `src/app/sessions.ts`, owned by an in-flight line; adding one string there is the whole change, and doing it concurrently would have been the exact collision this feature exists to prevent |
+| A Router tool that creates a Workspace | yes | `orchestrator_workspace` in `src/app/tools/main.ts`: `list`, or `create` with an owner/name repository, an absolute directory and `confirm: true`. It is a `mainTools` tool, so it is registered on the Router's own scope and needs neither a `runtime.ts` edit nor an allow-list entry |
 
 ## Verification
 
