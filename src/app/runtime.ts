@@ -62,6 +62,8 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+import { sessionCompleted } from './round-iterator.ts'
+import { roundTools } from './tools/rounds.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -409,7 +411,7 @@ export class Runtime extends Service implements SourceHost {
         // Configured, or beside the state directory and outside the project's checkout: the Router talks about the
         // deployment, so its conversation is not one of the deployment's own source-tree conversations.
         routerDirectory: () => machine.routerDir,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : [...mainTools(this.toolHost, agent), ...roundTools(store, agent)] })
       // The failure log exists before the executor, which records into it, and pushes each record to every open panel.
       const stream = this.stream
       this.failures = new FailureLog({ store, routerMessage: (id, text) => { sessions.routerMessage(id, text) },
@@ -476,8 +478,15 @@ export class Runtime extends Service implements SourceHost {
             ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
         },
         send: (run, id, text) => sessions.prompt(run.sessionId, id, text, 'queue'),
-        notify: (run, name, text) => { sessions.routerMessage(name,
-          name.startsWith('worker-answer:') ? text : JSON.stringify({ kind: 'worker_stalled', ...watchedRun(run), detail: text }), run.routerId) },
+        notify: (run, name, text) => {
+          sessions.routerMessage(name,
+            name.startsWith('worker-answer:') ? text : JSON.stringify({ kind: 'worker_stalled', ...watchedRun(run), detail: text }), run.routerId)
+          // A round bound to this conversation does not pass because the session ended: the iterator reports the unmet
+          // conditions to the Router and leaves the round to be resolved or blocked, never silently advanced.
+          if (name.startsWith('worker-answer:') || name.endsWith(':failed')) {
+            sessionCompleted(store, { notifyRouter: (id, message) => sessions.routerMessage(id, message, run.routerId) }, run.sessionId)
+          }
+        },
         stopped: () => routerStopped(store), closing: () => this.closing(),
       }, () => watchOptions(store.settings()))
       // The loop guard: one Router conversation, watched from its own committed events, so a spiral is broken by counted

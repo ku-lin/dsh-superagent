@@ -112,9 +112,9 @@ if (name.startsWith('worker-answer:') || name.endsWith(':failed'))
   sessionCompleted(store, { notifyRouter: (id, text) => sessions.routerMessage(id, text, run.routerId) }, run.sessionId)
 ```
 
-**Current status (2026-11-30):** only the automatic watchdog hook is landed in `runtime.ts` (the `sessionCompleted` call). The tool registration is **deliberately not landed yet**: registering the single `orchestrator_round` tool puts the orchestrator's prompt+tools at **64176 characters against the 63000 contract** (`tools` alone 21594 vs a 20418 allowance, over by 1176). Without it that budget test passes, so the existing tool surface leaves less than ~1.2k characters of headroom — a cross-line saturation, not something to fix by editing the test. Options, pending a decision: raise the budget contract by ≥1.2k, have the line that added the newest tool descriptions trim ~1.2k, or ship the iterator without a Router-facing tool (automatic + programmatic only). `roundTools` returns that one tool; re-adding it is the single spread line above plus its import.
+**Current status (2026-11-30):** the automatic watchdog hook and the single `orchestrator_round` tool are both landed in `runtime.ts`. The tool was compacted to one `op` plus a flat `params` JSON field to respect the orchestrator budget, but at **one tool** it still measures `42582 prompt + 21549 tools = 64131 > 63000`, i.e. **short by 1131 characters**. The existing surface is tuned essentially to the cap (no spare room for any new tool), so this is a contract decision, not a description-wording one: trimming the tool further cannot recover 1131. Recording the number as instructed rather than editing the test or the budget quietly.
 
-Until then, the tool and the automatic path are exercised by the tests with a fake host; the tool is not reachable from a live Router. That is stated rather than implied.
+The tool and the automatic path are exercised by the tests with a fake host; the live Router reaches the tool once the budget decision lands.
 
 ## What is deliberately not claimed
 

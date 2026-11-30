@@ -151,7 +151,9 @@ describe('round iterator — Router tool', () => {
   const controller = () => new AbortController().signal
   const round = async (tools: ReturnType<typeof roundTools>, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const found = tools.find(item => item.name === 'orchestrator_round')!
-    return await found.execute(args as never, controller()) as Record<string, unknown>
+    const { action, ...rest } = args
+    const params = Object.keys(rest).length === 0 ? undefined : JSON.stringify(rest)
+    return await found.execute({ op: action, params } as never, controller()) as Record<string, unknown>
   }
 
   it('drives open → start → judge(fail) → finish(resume) → judge(pass) → next round → session-ended', async () => {
