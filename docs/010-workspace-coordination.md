@@ -149,11 +149,12 @@ enforcement above measures.
 
 ## Where it is wired, and what is still open
 
-Commit status: the first commit that carries this document (`99327b1`) contains the three modules,
-their tests and this design only. The Executor wiring described below, and the `workspaceRepository`
-plugin configuration, are in the same working tree but need `execution.workspace` from the
-workspace-settings line before they compile; they land in a follow-up commit instead of dragging
-another line's unfinished files in. Until then the pushed feature is a library with no caller.
+Commit status: the three modules, their tests and this design landed first (`99327b1`), because the
+Executor wiring needed `execution.workspace` from the workspace-settings line, and committing it early
+would either have dragged that line's unfinished files in or produced a build that did not compile.
+Both prerequisites arrived with the consolidation commit `3641717`, which carries the Executor wiring
+(admission, guard install, `orchestrator_region`, worktree creation) and the `workspaceRepository`
+configuration, so the feature has its caller from that commit on.
 
 The Executor owns the coordinator (`DshExecutor.coordination`) and constructs it from its own host
 dependencies. That is deliberate: the Executor is the one place that knows both the ticket about to
