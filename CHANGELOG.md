@@ -11,6 +11,12 @@ itself `0.1.0`, which is why this repository starts at `1.0.0` instead.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-11-30
+
+### Fixed
+
+- **A loadable scoped package.** The published `@kulin/dsh-superagent@1.3.0` was skipped by DSH on install: `scripts/publish-scoped.mjs` rewrote the plugin self-references to `@kulin/...` without quoting, and an unquoted YAML scalar may not begin with `@`, so the bundle overlay failed to parse (`YAMLException: bad indentation of a mapping entry` at `name: @kulin/dsh-superagent`). The package installed but the plugin never started. The self-references are now quoted; `1.3.0` is deprecated and this is the first loadable scoped release.
+
 ## [1.3.0] - 2026-11-30
 
 The Router stops being a special sidebar group and becomes an ordinary conversation that lives in its own Workspace,
