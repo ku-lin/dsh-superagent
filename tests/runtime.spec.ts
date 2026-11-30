@@ -2214,11 +2214,13 @@ describe('the Router conversation keeps its own Workspace', () => {
   it('reuses a Router Workspace the host already has instead of registering a second one', async () => {
     const wanted = join(directory, 'router-workspace')
     const create = vi.fn(async (cwd: string) => ({ id: cwd }))
+    // The registry spells a stored path its own way; only the meaning has to match, so a trailing separator may not
+    // make this look like a different directory. Case is varied only on Windows, where the filesystem folds it: on
+    // POSIX two different spellings of case *are* two different directories, and asserting otherwise would be wrong.
+    const spelling = process.platform === 'win32' ? wanted.toUpperCase() + '\\' : wanted + '/'
     services.workspaceRegistry = {
       ...(services.workspaceRegistry as Record<string, unknown>),
-      // The registry spells a stored path its own way; only the meaning has to match, so neither case nor a trailing
-      // separator may make this look like a different directory and register the Router twice.
-      list: () => [{ id: 'existing', path: wanted.toUpperCase() + '\\' }] as never[],
+      list: () => [{ id: 'existing', path: spelling }] as never[],
       create,
     } as unknown as typeof services.workspaceRegistry
     const fresh = await restart()
