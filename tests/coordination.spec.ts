@@ -10,6 +10,8 @@
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { WorkspaceCoordinator } from '../src/app/coordination.ts'
+import { overlaps } from '../src/core/claims.ts'
+import { cycleIn } from '../src/core/regions.ts'
 import { liveTicket, type Ticket } from '../src/core/model.ts'
 
 const ws = path.resolve('/work/acme')
@@ -199,6 +201,48 @@ describe('runtime expansion and wait-die', () => {
     const refused = coordinator.request(a, ['../outside.txt'])
     expect(refused.state).toBe('refused')
     expect(refused.withheld).toMatchObject([{ reason: 'outside the Workspace' }])
+  })
+})
+
+describe('the invariants over a random sequence', () => {
+  /**
+   * The two promises the whole feature rests on, checked after every single operation rather than at the end: two
+   * live tickets never hold overlapping paths, and the wait-for graph never contains a cycle. A deterministic LCG
+   * keeps the sequence reproducible without a property-testing dependency; a failure prints the step and the state
+   * that broke it, so it can be replayed.
+   */
+  it('never leaves two regions overlapping and never builds a wait cycle', () => {
+    let state = 0x5eed
+    const random = (): number => { state = (state * 1664525 + 1013904223) >>> 0; return state / 2 ** 32 }
+    const paths = ['src/a', 'src/b', 'src/c', 'docs', 'src/a/one.ts', 'src/b/two.ts', 'tests']
+    const tickets = Array.from({ length: 6 }, (_, index) => ticket(`T${index}`, undefined,
+      { createdAt: new Date(Date.parse('2026-11-30T00:00:00Z') + index * 1000).toISOString() }))
+    const { coordinator, stored } = harness(tickets)
+
+    for (let step = 0; step < 200; step++) {
+      const who = tickets[Math.floor(random() * tickets.length)]!
+      const choice = random()
+      if (choice < 0.4) coordinator.admit(stored.get(who.id)!)
+      else if (choice < 0.8) coordinator.request(who, [paths[Math.floor(random() * paths.length)]!])
+      else coordinator.release(who.id)
+      coordinator.note(who)
+
+      for (const space of coordinator.snapshot()) {
+        const clash: string[] = []
+        for (let left = 0; left < space.holders.length; left++) {
+          for (let right = left + 1; right < space.holders.length; right++) {
+            for (const one of space.holders[left]!.paths) {
+              for (const other of space.holders[right]!.paths) {
+                if (overlaps(one, other)) clash.push(`${space.holders[left]!.ticket} ${one} / ${space.holders[right]!.ticket} ${other}`)
+              }
+            }
+          }
+        }
+        expect({ step, clash }).toEqual({ step, clash: [] })
+        const edges = new Map(space.demands.filter(item => item.state === 'queued').map(item => [item.ticket, item.waitingFor]))
+        expect({ step, cycle: cycleIn(edges) }).toEqual({ step, cycle: undefined })
+      }
+    }
   })
 })
 

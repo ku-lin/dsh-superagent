@@ -181,7 +181,9 @@ detection, priorities, cycle detection.
 `tests/coordination.spec.ts` — the coordinator end to end over a fake host: two workers admitted into
 one workspace get disjoint regions; a write into another's region is denied and the holder is named;
 the holder's own write is allowed; a parked ticket starts when the holder releases; wait-die queues
-the older requester and refuses the younger; a stale holder is pruned; a revealed cycle is broken.
+the older requester and refuses the younger; a stale holder is pruned; the runtime.ts incident is
+replayed; and a deterministic random sequence of 200 admit/request/release operations checks after
+every one that no two live regions overlap and the wait-for graph has no cycle.
 
 `tests/workspace-provision.spec.ts` — a real temporary git repository: provisioning refuses a
 non-repository directory, creates worktrees with the ticket name, and two worktrees stay independent.
