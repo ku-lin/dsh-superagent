@@ -82,9 +82,9 @@ try {
 
   // 3. cordis.patch.yml plugin self-references → scoped (ids stay, only the module specifiers change).
   editFile(join(tmp, 'cordis.patch.yml'), 'cordis.patch.yml', (text, label) => {
-    let next = replaceOnce(text, `name: ${baseName}/github-watch`, `name: ${scoped}/github-watch`, label)
-    next = replaceOnce(next, `name: ${baseName}/feishu-watch`, `name: ${scoped}/feishu-watch`, label)
-    next = replaceOnce(next, `name: ${baseName}\n`, `name: ${scoped}\n`, label)
+    let next = replaceOnce(text, `name: ${baseName}/github-watch`, `name: '${scoped}/github-watch'`, label)
+    next = replaceOnce(next, `name: ${baseName}/feishu-watch`, `name: '${scoped}/feishu-watch'`, label)
+    next = replaceOnce(next, `name: ${baseName}\n`, `name: '${scoped}'\n`, label)
     return next
   })
 
