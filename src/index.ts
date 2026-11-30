@@ -36,3 +36,11 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
+// Workspace coordination and GitHub-backed provisioning: exported so a host (or an out-of-band check against the
+// built library) can drive the allocator and the worktree creation without a running management panel.
+export { WorkspaceCoordinator } from './app/coordination.ts'
+export type { Admission, CoordinationHost, CoordinationStore, HolderView, RegionRequest, RegionView, WriteCandidate } from './app/coordination.ts'
+export { ensureWorkspace, ensureWorktree } from './app/workspace-provision.ts'
+export type { ProvisionCommands, ProvisionedWorkspace, ProvisionHost, ProvisionRegistry, WorktreeRequest } from './app/workspace-provision.ts'
+export { absoluteIn, comparePriority, cycleIn, division, logicalPath, mayWait, relativeInside, waitedOn, youngestOn } from './core/regions.ts'
+export type { Priority, Withheld } from './core/regions.ts'

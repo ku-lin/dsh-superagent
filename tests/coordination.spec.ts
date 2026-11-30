@@ -1,0 +1,222 @@
+/**
+ * The coordinator end to end over a fake host: the store is a map, the clock is fixed, and the
+ * Workspace is one directory. Those are the only things the coordinator reads, which is why this
+ * needs no DSH runtime and can pin the request in milliseconds.
+ *
+ * The cases are chosen around the ways this can be quietly wrong: a guard that refuses the holder's
+ * own write, an admission that starts a ticket with nothing, a release that does not wake the queue,
+ * and a wait that is allowed in the one direction that can cycle.
+ */
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { WorkspaceCoordinator } from '../src/app/coordination.ts'
+import { liveTicket, type Ticket } from '../src/core/model.ts'
+
+const ws = path.resolve('/work/acme')
+const stateDir = path.resolve('/state')
+
+/** One ticket with only the fields the coordinator reads; the rest keeps it a legal `Ticket`. */
+function ticket(id: string, claims: string[] | undefined, options: { createdAt?: string; strength?: 'explicit' | 'inferred'; ended?: boolean } = {}): Ticket {
+  const directory = path.resolve(`/state/work/ticket-${id}`)
+  return {
+    id, title: `ticket ${id}`, decisionId: `decision-${id}`,
+    mandate: { strength: options.strength ?? 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { source: 'chat', id: 'alice' },
+      scope: 'chat', ...(claims === undefined ? {} : { claims }) },
+    channels: [], assignments: [], inputs: [], undelivered: [],
+    createdAt: options.createdAt ?? '2026-11-30T00:00:00Z', updatedAt: '2026-11-30T00:00:00Z',
+    origin: { triggerId: `trigger-${id}`, triggerIds: [`trigger-${id}`] },
+    execution: { name: `ticket-${id}`, directory, assignment: '' },
+    ...(options.ended ? { ended: { at: '2026-11-30T00:01:00Z', by: 'person' as const, outcome: 'dropped' as const } } : {}),
+  } as Ticket
+}
+
+function harness(tickets: Ticket[]) {
+  const stored = new Map(tickets.map(item => [item.id, item]))
+  const notices: string[] = []
+  const coordinator = new WorkspaceCoordinator({
+    store: { tickets: { get: id => stored.get(id), open: () => [...stored.values()].filter(liveTicket) },
+      settings: () => ({ executor: { workspace: ws } }) },
+    stateDir, workspaceOf: () => ws, now: () => Date.parse('2026-11-30T00:10:00Z'),
+    notify: (key, text) => { notices.push(`${key}: ${text}`) },
+  })
+  return { coordinator, stored, notices }
+}
+
+const write = (sessionId: string, cwd: string, file: string) =>
+  ({ name: 'write', arguments: { file_path: file, content: 'x' }, agent: { id: sessionId, session: { header: { cwd } } } })
+
+describe('admission', () => {
+  it('gives two tickets in one Workspace disjoint regions', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', ['src/core'])
+    const { coordinator } = harness([a, b])
+    expect(coordinator.admit(a)).toMatchObject({ kind: 'granted' })
+    const second = coordinator.admit(b)
+    expect(second.kind).toBe('granted')
+    expect(second.region).toEqual([path.join(ws, 'src/core')])
+  })
+
+  it('withholds the overlapping path and starts on what is free', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', ['src/panel/rows.tsx', 'docs/readme.md'])
+    const { coordinator } = harness([a, b])
+    coordinator.admit(a)
+    const second = coordinator.admit(b)
+    expect(second.kind).toBe('granted')
+    expect(second.region).toEqual([path.join(ws, 'docs/readme.md')])
+    expect(second.withheld).toMatchObject([{ ticket: 'A', holderPath: path.join(ws, 'src/panel') }])
+  })
+
+  it('parks a ticket whose every declared path is held, and starts it when the holder lets go', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', ['src/panel/rows.tsx'])
+    const { coordinator } = harness([a, b])
+    coordinator.admit(a)
+    expect(coordinator.admit(b).kind).toBe('parked')
+    coordinator.release('A')
+    expect(coordinator.admit(b)).toMatchObject({ kind: 'granted', region: [path.join(ws, 'src/panel/rows.tsx')] })
+  })
+
+  it('leaves a ticket that declared nothing unprotected and does not park it', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', undefined)
+    const { coordinator } = harness([a, b])
+    coordinator.admit(a)
+    expect(coordinator.admit(b)).toEqual({ kind: 'unprotected', region: [], withheld: [] })
+  })
+
+  it('refuses a declaration outside the Workspace without losing the rest', () => {
+    const b = ticket('B', ['../escape.txt', 'docs/readme.md'])
+    const { coordinator } = harness([b])
+    const admitted = coordinator.admit(b)
+    expect(admitted.kind).toBe('granted')
+    expect(admitted.region).toEqual([path.join(ws, 'docs/readme.md')])
+    expect(admitted.withheld).toMatchObject([{ ticket: '', reason: 'outside the Workspace' }])
+  })
+})
+
+describe('the write guard', () => {
+  it('denies a write into another live ticket claim, naming the holder', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', undefined)
+    const { coordinator } = harness([a, b])
+    coordinator.admit(a)
+    coordinator.admit(b)
+    const reason = coordinator.check(write('worker-B', '/state/work/ticket-B', 'src/panel/rows.tsx')) ?? ''
+    expect(reason).toContain('[claim]')
+    expect(reason).toContain('A')
+    expect(reason.toLowerCase()).toContain('report')
+  })
+
+  it('allows the holder its own write, and anyone an unclaimed file', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', undefined)
+    const { coordinator } = harness([a, b])
+    coordinator.admit(a); coordinator.admit(b)
+    expect(coordinator.check(write('worker-A', '/state/work/ticket-A', 'src/panel/rows.tsx'))).toBeUndefined()
+    expect(coordinator.check(write('worker-B', '/state/work/ticket-B', 'src/panel/rows.tsx'))).toBeDefined()
+    expect(coordinator.check(write('worker-B', '/state/work/ticket-B', 'src/other/new.ts'))).toBeUndefined()
+  })
+
+  it('does not police reads, shells or Sessions that are not this plugin\'s workers', () => {
+    const a = ticket('A', ['src/panel'])
+    const { coordinator } = harness([a])
+    coordinator.admit(a)
+    expect(coordinator.check({ name: 'read', arguments: { file_path: 'src/panel/rows.tsx' }, agent: { id: 'worker-B' } })).toBeUndefined()
+    expect(coordinator.check({ name: 'pwsh', arguments: { command: 'echo x > src/panel/rows.tsx' }, agent: { id: 'worker-B' } })).toBeUndefined()
+    expect(coordinator.check(write('someone-else', '/state/work/x', 'src/panel/rows.tsx'))).toBeUndefined()
+  })
+
+  it('lets go of a claim as soon as the ticket ends, without waiting for a release call', () => {
+    const a = ticket('A', ['src/panel'], { ended: true })
+    const b = ticket('B', ['src/panel'])
+    const { coordinator } = harness([a, b])
+    coordinator.admit(a)
+    expect(coordinator.admit(b).kind).toBe('granted')
+  })
+})
+
+describe('runtime expansion and wait-die', () => {
+  it('queues the older requester and grants it when the holder releases', () => {
+    const older = ticket('A', ['src/core'], { createdAt: '2026-11-30T00:00:01Z' })
+    const younger = ticket('B', ['src/panel'], { createdAt: '2026-11-30T00:00:02Z' })
+    const { coordinator } = harness([older, younger])
+    coordinator.admit(older); coordinator.admit(younger)
+    const queued = coordinator.request(older, ['src/panel'])
+    expect(queued.state).toBe('queued')
+    expect(queued.waitingFor).toEqual(['B'])
+    expect(coordinator.view(older).queued).toHaveLength(1)
+    // The holder's release promotes the queued demand; the region now includes the requested path.
+    coordinator.release('B')
+    expect(coordinator.snapshot()).toMatchObject([{ holders: [{ ticket: 'A', paths: expect.arrayContaining([path.join(ws, 'src/panel')]) }], demands: [] }])
+  })
+
+  it('refuses a younger requester at once rather than letting it wait into a cycle', () => {
+    const older = ticket('A', ['src/core'], { createdAt: '2026-11-30T00:00:01Z' })
+    const younger = ticket('B', ['src/panel'], { createdAt: '2026-11-30T00:00:02Z' })
+    const { coordinator } = harness([older, younger])
+    coordinator.admit(older); coordinator.admit(younger)
+    const refused = coordinator.request(younger, ['src/core'])
+    expect(refused.state).toBe('refused')
+    expect(refused.reason).toContain('Wait-die')
+    expect(refused.waitingFor).toEqual(['A'])
+    // A refused demand is not queued, so the other side queuing cannot make a cycle.
+    expect(coordinator.request(older, ['src/panel']).state).toBe('queued')
+    expect(coordinator.snapshot()[0]?.demands.filter(item => item.state === 'queued').map(item => item.ticket)).toEqual(['A'])
+  })
+
+  it('replays the runtime.ts incident: two lines holding one file each, neither waiting for ever', () => {
+    // The real case: one line had uncommitted changes in `src/app/runtime.ts`, the other needed that same file to
+    // wire its own modules. Each politely waited for the other's hand-off, which is hold-and-wait on one resource.
+    // Under the coordinator the older line queues for the second file and the younger is refused at once, so one of
+    // them proceeds and the other reports blocked instead of both stopping.
+    const first = ticket('A', ['src/app/runtime.ts'], { createdAt: '2026-11-30T00:00:01Z' })
+    const second = ticket('B', ['src/app/sessions.ts'], { createdAt: '2026-11-30T00:00:02Z' })
+    const { coordinator } = harness([first, second])
+    coordinator.admit(first); coordinator.admit(second)
+
+    expect(coordinator.request(first, ['src/app/sessions.ts'])).toMatchObject({ state: 'queued', waitingFor: ['B'] })
+    const refused = coordinator.request(second, ['src/app/runtime.ts'])
+    expect(refused.state).toBe('refused')
+    expect(refused.reason).toContain('Wait-die')
+    // No cycle can exist: only the older demand is queued, and it is granted when the younger ticket ends.
+    expect(coordinator.snapshot()[0]?.demands.filter(item => item.state === 'queued').map(item => item.ticket)).toEqual(['A'])
+    coordinator.release('B')
+    expect(coordinator.view(first).region).toEqual(expect.arrayContaining([path.join(ws, 'src/app/runtime.ts'), path.join(ws, 'src/app/sessions.ts')]))
+  })
+
+  it('grants a request immediately when the path is free', () => {
+    const a = ticket('A', ['src/core'])
+    const { coordinator } = harness([a])
+    coordinator.admit(a)
+    expect(coordinator.request(a, ['docs/readme.md'])).toMatchObject({ state: 'granted', granted: [path.join(ws, 'docs/readme.md')] })
+    expect(coordinator.view(a).region).toHaveLength(2)
+  })
+
+  it('treats a request outside the Workspace as refused instead of claiming it', () => {
+    const a = ticket('A', [])
+    const { coordinator } = harness([a])
+    const refused = coordinator.request(a, ['../outside.txt'])
+    expect(refused.state).toBe('refused')
+    expect(refused.withheld).toMatchObject([{ reason: 'outside the Workspace' }])
+  })
+})
+
+describe('the assignment note', () => {
+  it('names the region and what was withheld', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', ['src/panel/rows.tsx', 'docs/readme.md'])
+    const { coordinator } = harness([a, b])
+    coordinator.admit(a); coordinator.admit(b)
+    const note = coordinator.note(b)
+    expect(note).toContain('Region: docs/readme.md')
+    expect(note).toContain('Withheld')
+    expect(note).toContain('held by A')
+  })
+
+  it('says nothing for a ticket that declared nothing', () => {
+    const a = ticket('A', undefined)
+    const { coordinator } = harness([a])
+    expect(coordinator.note(a)).toBeUndefined()
+  })
+})

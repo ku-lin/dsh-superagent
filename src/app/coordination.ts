@@ -1,0 +1,456 @@
+/**
+ * Workspace coordination: the live half of the region model.
+ *
+ * `src/core/regions.ts` decides *whether* a path collides; this class remembers *who* holds what,
+ * admits a ticket before it starts, enforces the result at write time, and resolves the one situation
+ * that could hang a host — a holder asking for more while another holder asks for what it has.
+ *
+ * Three decisions shape the whole file.
+ *
+ * **Nothing is asked to wait at admission.** A ticket that declared paths and got none is parked
+ * behind the holders by the Executor's existing queue; a parked ticket holds nothing, so waiting
+ * cannot participate in a deadlock. This is what makes the common case provably safe.
+ *
+ * **Runtime expansion uses wait-die.** A requester that is older than every holder is queued and
+ * granted automatically on release; a younger one is refused immediately with the holders named. Edges
+ * therefore only point from older to younger and cannot form a cycle. `cycleIn` still runs as the last
+ * line of defence, because the cost of being wrong here is a hung host.
+ *
+ * **Staleness is pruned, never timed out.** Every entry point first drops holders whose ticket is gone
+ * or ended. A crash, a swept ticket and a person's stop all leave the same trace, so there is no timer
+ * to tune and no lease that can expire while a worker is still editing.
+ *
+ * The claims are in memory on purpose: a claim states what work is in flight, and the tickets are the
+ * durable record of that. A restart re-admits the assignments the Executor resumes, which is the same
+ * state re-derived rather than a second copy that can disagree with the store.
+ */
+import { resolve as resolvePath } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import { claimHit, denyText, normalizeClaims, type Claim } from '../core/claims.ts'
+import { liveTicket, type Strength, type Ticket } from '../core/model.ts'
+import { absoluteIn, comparePriority, cycleIn, division, logicalPath, mayWait, waitedOn,
+  youngestOn, type Priority, type Withheld } from '../core/regions.ts'
+
+/** The tools whose target this layer can read. A shell is deliberately not among them (see the module doc). */
+const WRITING = new Set(['write', 'edit'])
+/** How many holders a message names before it says "and n more". */
+const NAMED_HOLDERS = 4
+
+/** What a ticket may write, as returned by admission. */
+export interface Admission {
+  /** `granted` holds at least one path, `parked` holds nothing and must not start, `unprotected` declared nothing. */
+  readonly kind: 'granted' | 'parked' | 'unprotected'
+  /** Absolute paths in Workspace coordinates this ticket holds. */
+  readonly region: string[]
+  /** Paths it asked for and did not get, with the holder of each. */
+  readonly withheld: Withheld[]
+}
+
+/** The answer to a runtime request for more paths. */
+export interface RegionRequest {
+  /** `granted` got everything asked for, `queued` waits for an older holder's release, `refused` must not wait. */
+  readonly state: 'granted' | 'queued' | 'refused'
+  /** The paths this call added to the region, even when some were withheld. */
+  readonly granted: string[]
+  readonly withheld: Withheld[]
+  readonly waitingFor: string[]
+  readonly reason?: string
+}
+
+/** One holder as a person or the Router reads it. */
+export interface HolderView {
+  readonly ticket: string
+  readonly title: string
+  readonly session: string
+  readonly paths: string[]
+  readonly since: string
+  readonly strength: Strength
+}
+
+/** What `orchestrator_region status` answers. */
+export interface RegionView {
+  readonly ticket: string
+  readonly workspace: string
+  readonly region: string[]
+  readonly withheld: Array<{ path: string; ticket: string; title: string; holderPath: string; reason?: string }>
+  readonly holders: HolderView[]
+  readonly queued: Array<{ paths: string[]; waitingFor: string[]; since: string }>
+}
+
+/** The minimum of the store this layer reads: open tickets and the configured Workspace. */
+export interface CoordinationStore {
+  readonly tickets: { get(id: string): Ticket | undefined; open(): Ticket[] }
+  settings(): { readonly executor: { readonly workspace: string } }
+}
+
+/** Host dependencies of the coordinator. */
+export interface CoordinationHost {
+  readonly store: CoordinationStore
+  /** Where the plugin's own state lives; claims may not cover it except its `out/` products directory. */
+  readonly stateDir: string
+  /**
+   * The directory whose Workspace a ticket's writes are measured in: the configured
+   * `execution.workspace`, or the ticket's own directory when the operator configured none, which
+   * keeps every ticket isolated exactly as before.
+   */
+  workspaceOf(ticket: Ticket): string
+  /** Epoch ms; a test passes a fake clock. */
+  now?: () => number
+  /** Tells the Router about an allocation it could not make silently; a stopped Router holds it. */
+  notify?(key: string, text: string): void
+}
+
+/** The call the write guard sees: enough of `ToolExecution` to decide, and nothing that binds us to the host. */
+export interface WriteCandidate {
+  readonly name: string
+  readonly arguments: unknown
+  readonly agent?: { readonly id: string; readonly session?: { readonly header?: { readonly cwd?: string } } } | undefined
+}
+
+interface Held { readonly claim: Claim; readonly strength: Strength; readonly createdAt: string; readonly title: string }
+interface Demand { paths: string[]; since: number; waitingFor: string[]; state: 'queued' | 'refused'; reason?: string }
+interface Space {
+  readonly key: string
+  readonly root: string
+  readonly holders: Map<string, Held>
+  readonly withheld: Map<string, Withheld[]>
+  readonly demands: Map<string, Demand>
+}
+
+/** The worker Session a ticket's own Agent runs as; borrowed conversations keep their own id. */
+function sessionOf(ticket: Ticket): string {
+  return ticket.execution?.borrowedSession?.sessionId ?? `worker-${ticket.id}`
+}
+
+/** The ticket a Session works for, from the id this plugin gives its own worker Sessions. */
+function ticketOfSession(sessionId: string): string | undefined {
+  return sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
+}
+
+const priorityOf = (ticket: Ticket): Priority => ({ ticket: ticket.id, createdAt: ticket.createdAt, strength: ticket.mandate.strength })
+
+/**
+ * The live allocator: one set of holders per Workspace, with admission, a write guard, runtime
+ * expansion and the pruning that keeps a dead ticket's claim from outliving it.
+ *
+ * Constructed by the Executor, which is the only place that knows both the ticket about to start and
+ * the Session that will write. Every public method is safe to call for an unknown or ended ticket: the
+ * answer is "nothing held", never a throw, because the caller is often reacting to a ticket that just
+ * vanished.
+ */
+export class WorkspaceCoordinator {
+  private readonly spaces = new Map<string, Space>()
+  private readonly disposers: Array<() => void> = []
+  private readonly now: () => number
+
+  constructor(private readonly host: CoordinationHost) {
+    this.now = host.now ?? (() => Date.now())
+  }
+
+  /**
+   * Subscribe to the host's pre-execute waterfall once. A global listener sees every Session's calls;
+   * the guard filters to this plugin's worker Sessions itself, so a failure to tell a worker from a
+   * person cannot silently widen or narrow the boundary.
+   */
+  install(context: Context): void {
+    const dispose = context.on('tools/pre-execute', async (exec, next) => {
+      const reason = this.check(exec)
+      return reason === undefined ? next() : { kind: 'deny' as const, reason }
+    })
+    this.disposers.push(dispose)
+  }
+
+  /**
+   * Admit a ticket that is about to start: grant the declared paths no other live ticket covers, and
+   * say whether it may start at all. A ticket whose every declared path is withheld is `parked` and
+   * must not start — starting it would run it with an empty region under its own declaration.
+   */
+  admit(ticket: Ticket): Admission {
+    const space = this.space(ticket)
+    this.prune(space)
+    const { paths, invalid } = this.wanted(ticket, space)
+    const { grant, withheld } = division(paths, ticket.id, this.claimsOf(space))
+    const all = [...invalid, ...withheld]
+    space.withheld.set(ticket.id, all)
+    if (paths.length && grant.length === 0) {
+      this.host.notify?.(`parked:${ticket.id}`, `${ticket.id} is parked: ${this.describe(space, all)}`)
+      return { kind: 'parked', region: [], withheld: all }
+    }
+    if (!paths.length) return { kind: 'unprotected', region: [], withheld: all }
+    this.hold(space, ticket, grant)
+    if (all.length) this.host.notify?.(`partial:${ticket.id}`, `${ticket.id} starts without ${this.describe(space, all)}`)
+    return { kind: 'granted', region: this.regionOf(space, ticket.id), withheld: all }
+  }
+
+  /** Give back everything a ticket holds. Called when it ends, and safe to call for an unknown ticket. */
+  release(ticketId: string): void {
+    for (const space of this.spaces.values()) {
+      const held = space.holders.delete(ticketId)
+      space.withheld.delete(ticketId)
+      space.demands.delete(ticketId)
+      if (held) this.promote(space)
+    }
+  }
+
+  /**
+   * Ask for more paths while running. Free paths are granted immediately; contested ones follow
+   * wait-die (see the module doc). A queued demand is granted by `promote` when its holders release.
+   */
+  request(ticket: Ticket, paths: readonly string[]): RegionRequest {
+    const space = this.space(ticket)
+    this.prune(space)
+    const normalized: string[] = []
+    const invalid: Withheld[] = []
+    for (const raw of paths) {
+      const absolute = this.normalizeOne(raw, space)
+      if (absolute === undefined) invalid.push({ path: raw, ticket: '', owner: '', holderPath: '', reason: 'outside the Workspace' })
+      else if (!normalized.includes(absolute)) normalized.push(absolute)
+    }
+    if (!normalized.length) {
+      return { state: 'refused', granted: [], withheld: invalid, waitingFor: [], reason: 'nothing to request' }
+    }
+    const { grant, withheld } = division(normalized, ticket.id, this.claimsOf(space))
+    if (grant.length) this.hold(space, ticket, grant)
+    if (!withheld.length) return { state: 'granted', granted: grant, withheld: invalid, waitingFor: [] }
+    const waitingFor = waitedOn(withheld)
+    const holders = this.prioritiesIn(space, waitingFor)
+    const older = waitingFor.every(id => { const held = holders.get(id); return held !== undefined && mayWait(priorityOf(ticket), held) })
+    const conflicts = [...withheld, ...invalid]
+    if (older) {
+      space.demands.set(ticket.id, { paths: [...withheld.map(item => item.path)], since: this.now(), waitingFor, state: 'queued' })
+      this.host.notify?.(`queued:${ticket.id}`, `${ticket.id} queued for ${this.describe(space, withheld)}`)
+      return { state: 'queued', granted: grant, withheld: conflicts, waitingFor }
+    }
+    space.demands.set(ticket.id, { paths: [...withheld.map(item => item.path)], since: this.now(), waitingFor, state: 'refused' })
+    this.breakCycles(space)
+    const reason = `Wait-die: ${this.describe(space, withheld)} is held by an older ticket. Do not wait for it; report blocked if you need it now.`
+    this.host.notify?.(`refused:${ticket.id}`, `${ticket.id} was refused ${this.describe(space, withheld)}`)
+    return { state: 'refused', granted: grant, withheld: conflicts, waitingFor, reason }
+  }
+
+  /** What one ticket holds, what it was refused, and who else is in its Workspace. */
+  view(ticket: Ticket): RegionView {
+    const space = this.space(ticket)
+    this.prune(space)
+    return { ticket: ticket.id, workspace: space.root, region: this.regionOf(space, ticket.id),
+      withheld: (space.withheld.get(ticket.id) ?? []).map(item => ({ path: item.path, ticket: item.ticket,
+        title: this.titleOf(item.ticket), holderPath: item.holderPath, ...item.reason === undefined ? {} : { reason: item.reason } })),
+      holders: [...space.holders.entries()].filter(([id]) => id !== ticket.id).map(([id, held]) =>
+        ({ ticket: id, title: held.title, session: held.claim.owner, paths: [...held.claim.paths], since: held.claim.at, strength: held.strength })),
+      queued: [...space.demands.entries()].filter(([id]) => id === ticket.id).map(([, demand]) =>
+        ({ paths: [...demand.paths], waitingFor: [...demand.waitingFor], since: new Date(demand.since).toISOString() })) }
+  }
+
+  /**
+   * The write guard: a denial reason when `candidate` writes into another live ticket's claim, or
+   * `undefined` to leave the call alone. It reads only `write` and `edit`; anything else is the host's
+   * business.
+   */
+  check(candidate: WriteCandidate): string | undefined {
+    if (!WRITING.has(candidate.name)) return undefined
+    const agent = candidate.agent
+    if (agent === undefined) return undefined
+    const ticket = this.ticketOf(agent.id)
+    if (ticket === undefined || !liveTicket(ticket)) return undefined
+    const args = candidate.arguments
+    const filePath = args !== null && typeof args === 'object' && 'file_path' in args ? (args as { file_path?: unknown }).file_path : undefined
+    if (typeof filePath !== 'string' || filePath.trim() === '') return undefined
+    const cwd = agent.session?.header?.cwd ?? ticket.execution?.directory
+    if (cwd === undefined) return undefined
+    const space = this.space(ticket)
+    this.prune(space)
+    const target = resolvePath(cwd, filePath)
+    const logical = logicalPath(space.root, ticket.execution?.directory, target)
+    if (logical === undefined) return undefined
+    const absolute = absoluteIn(space.root, logical)
+    if (absolute === undefined) return undefined
+    // The caller's own claim is removed before the lookup rather than filtered after it: a broad own claim
+    // listed first would otherwise answer for a path a different ticket also holds, and the write would pass.
+    const others = this.claimsOf(space).filter(claim => claim.task !== ticket.id)
+    const hit = claimHit(absolute, '', others)
+    if (hit === undefined) return undefined
+    return denyText(absolute, hit, space.root)
+  }
+
+  /** Stop the guard and forget every holder. A shutdown ends the work the claims described. */
+  dispose(): void {
+    for (const dispose of this.disposers.reverse()) dispose()
+    this.spaces.clear()
+  }
+
+  /** A one-line note for a worker's assignment: its region, or what it lost. `undefined` when it declared nothing. */
+  note(ticket: Ticket): string | undefined {
+    const space = this.space(ticket)
+    const region = this.regionOf(space, ticket.id)
+    const withheld = space.withheld.get(ticket.id) ?? []
+    if (!region.length && !withheld.length) return undefined
+    const shown = (paths: readonly string[]): string => paths.map(item => this.display(space, item)).join(', ')
+    return [
+      `Region: ${region.length ? shown(region) : '(nothing)'}.`,
+      ...withheld.length ? [`Withheld: ${this.describe(space, withheld)}. Do not write there; report blocked if you need it.`] : [],
+    ].join(' ')
+  }
+
+  /** Every Workspace and its allocation, for a test or a diagnostic route. */
+  snapshot(): Array<{ workspace: string; holders: HolderView[]; demands: Array<{ ticket: string; paths: string[]; waitingFor: string[]; state: string }> }> {
+    return [...this.spaces.values()].map(space => ({ workspace: space.root,
+      holders: [...space.holders.entries()].map(([id, held]) => ({ ticket: id, title: held.title, session: held.claim.owner,
+        paths: [...held.claim.paths], since: held.claim.at, strength: held.strength })),
+      demands: [...space.demands.entries()].map(([id, demand]) => ({ ticket: id, paths: [...demand.paths],
+        waitingFor: [...demand.waitingFor], state: demand.state })) }))
+  }
+
+  // --- internals ------------------------------------------------------------------------------
+
+  /** The ticket a Session works for: an owned `worker-<ticketId>` Session, or a borrowed conversation. */
+  private ticketOf(sessionId: string): Ticket | undefined {
+    const owned = ticketOfSession(sessionId)
+    if (owned !== undefined) {
+      const ticket = this.host.store.tickets.get(owned)
+      if (ticket !== undefined) return ticket
+    }
+    return this.host.store.tickets.open().find(ticket => ticket.execution?.borrowedSession?.sessionId === sessionId)
+  }
+
+  private space(ticket: Ticket): Space {
+    const root = this.canonical(this.host.workspaceOf(ticket) || ticket.execution?.directory || process.cwd())
+    const key = process.platform === 'win32' ? root.toLowerCase() : root
+    let space = this.spaces.get(key)
+    if (space === undefined) {
+      space = { key, root, holders: new Map(), withheld: new Map(), demands: new Map() }
+      this.spaces.set(key, space)
+    }
+    return space
+  }
+
+  /** Resolve a directory once, without a trailing separator: the form claims and comparisons use. */
+  private canonical(directory: string): string {
+    return resolvePath(directory).replace(/[\\/]+$/, '')
+  }
+
+  private claimsOf(space: Space): Claim[] { return [...space.holders.values()].map(held => held.claim) }
+
+  private titleOf(ticketId: string): string { return this.host.store.tickets.get(ticketId)?.title ?? '' }
+
+  private regionOf(space: Space, ticketId: string): string[] { return [...(space.holders.get(ticketId)?.claim.paths ?? [])] }
+
+  private prioritiesIn(space: Space, ids: readonly string[]): Map<string, Priority> {
+    const out = new Map<string, Priority>()
+    for (const id of ids) {
+      const held = space.holders.get(id)
+      if (held !== undefined) out.set(id, { ticket: id, createdAt: held.createdAt, strength: held.strength })
+    }
+    return out
+  }
+
+  /** Resolve one declaration inside `space`, or `undefined` when `normalizeClaims` refuses it. */
+  private normalizeOne(raw: string, space: Space): string | undefined {
+    try {
+      const [absolute] = normalizeClaims([raw], space.root, this.host.stateDir)
+      return absolute
+    } catch { return undefined }
+  }
+
+  /** The paths a ticket wants, plus its declarations this Workspace does not cover. */
+  private wanted(ticket: Ticket, space: Space): { paths: string[]; invalid: Withheld[] } {
+    const out: string[] = []
+    const invalid: Withheld[] = []
+    for (const raw of ticket.mandate.claims ?? []) {
+      const absolute = this.normalizeOne(raw, space)
+      if (absolute === undefined) invalid.push({ path: raw, ticket: '', owner: '', holderPath: '', reason: 'outside the Workspace' })
+      else if (!out.includes(absolute)) out.push(absolute)
+    }
+    return { paths: out, invalid }
+  }
+
+  private hold(space: Space, ticket: Ticket, paths: readonly string[]): void {
+    if (!paths.length) return
+    const existing = space.holders.get(ticket.id)
+    const merged = [...new Set([...(existing?.claim.paths ?? []), ...paths])]
+    space.holders.set(ticket.id, { claim: { task: ticket.id, owner: sessionOf(ticket), paths: merged,
+      at: existing?.claim.at ?? new Date(this.now()).toISOString() },
+      strength: ticket.mandate.strength, createdAt: ticket.createdAt, title: ticket.title })
+  }
+
+  /** Drop holders whose ticket is gone or ended, then move queued demands whose holders left. */
+  private prune(space: Space): void {
+    let changed = false
+    for (const id of [...space.holders.keys()]) {
+      const ticket = this.host.store.tickets.get(id)
+      if (ticket !== undefined && liveTicket(ticket)) continue
+      space.holders.delete(id); space.withheld.delete(id); space.demands.delete(id); changed = true
+    }
+    for (const id of [...space.demands.keys()]) {
+      const ticket = this.host.store.tickets.get(id)
+      if (ticket === undefined || !liveTicket(ticket)) { space.demands.delete(id); changed = true }
+    }
+    if (changed) this.promote(space)
+  }
+
+  /** Grant every queued demand that has become free, oldest first. */
+  private promote(space: Space): void {
+    const queued = [...space.demands.entries()].filter(([, demand]) => demand.state === 'queued')
+      .sort(([a], [b]) => this.compareTickets(space, a, b))
+    for (const [ticketId, demand] of queued) {
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (ticket === undefined || !liveTicket(ticket)) { space.demands.delete(ticketId); continue }
+      const { grant, withheld } = division(demand.paths, ticketId, this.claimsOf(space))
+      if (grant.length) this.hold(space, ticket, grant)
+      if (withheld.length) { demand.waitingFor = waitedOn(withheld); continue }
+      space.demands.delete(ticketId)
+      space.withheld.delete(ticketId)
+      this.host.notify?.(`promoted:${ticketId}`, `The region held by ${ticketId} is free now; its queued request was granted`)
+    }
+    this.breakCycles(space)
+  }
+
+  private compareTickets(space: Space, a: string, b: string): number {
+    const left = space.holders.get(a)
+    const right = space.holders.get(b)
+    const asPriority = (id: string, held: Held | undefined): Priority | undefined => held === undefined ? undefined
+      : { ticket: id, createdAt: held.createdAt, strength: held.strength }
+    const one = asPriority(a, left), two = asPriority(b, right)
+    if (one === undefined && two === undefined) return a < b ? -1 : 1
+    if (one === undefined) return 1
+    if (two === undefined) return -1
+    return comparePriority(one, two)
+  }
+
+  /**
+   * The last line of defence: if the wait-for graph somehow contains a cycle, refuse its youngest
+   * member's demand so the host keeps making progress, and say so. With wait-die this cannot fire.
+   */
+  private breakCycles(space: Space): void {
+    const edges = new Map<string, string[]>()
+    for (const [id, demand] of space.demands) if (demand.state === 'queued') edges.set(id, [...demand.waitingFor])
+    if (!edges.size) return
+    const cycle = cycleIn(edges)
+    if (cycle === undefined) return
+    const priorities = new Map<string, Priority>()
+    for (const id of cycle) {
+      const held = space.holders.get(id)
+      if (held !== undefined) priorities.set(id, { ticket: id, createdAt: held.createdAt, strength: held.strength })
+    }
+    const target = youngestOn(cycle, priorities) ?? cycle[0]
+    if (target === undefined) return
+    const demand = space.demands.get(target)
+    if (demand === undefined) return
+    demand.state = 'refused'; demand.reason = 'deadlock'; demand.waitingFor = []
+    this.host.notify?.(`cycle:${target}`, `A region wait cycle was broken by refusing ${target}; it should report blocked`)
+  }
+
+  /** `path (held by ticket)` for each withheld entry, joined for a sentence. */
+  private describe(space: Space | undefined, withheld: readonly Withheld[]): string {
+    const shown = withheld.slice(0, NAMED_HOLDERS).map(item => item.reason !== undefined && item.ticket === ''
+      ? `${item.path} (${item.reason})`
+      : `${space === undefined ? item.path : this.display(space, item.path)} (held by ${item.ticket})`)
+    const more = withheld.length > NAMED_HOLDERS ? ` and ${withheld.length - NAMED_HOLDERS} more` : ''
+    return shown.join(', ') + more
+  }
+
+  /** A Workspace-relative spelling for messages. */
+  private display(space: Space, absolute: string): string {
+    const relative = absolute.startsWith(space.root) ? absolute.slice(space.root.length).replace(/^[\\/]+/, '') : absolute
+    return relative.replace(/\\/g, '/')
+  }
+}
