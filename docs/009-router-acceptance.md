@@ -128,7 +128,7 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 
 这些日程是**本对话的提醒**，不是 Router 内部任务，二者不可混为一谈。
 
-### AC9 管理界面与错误反馈 —— **未闭合**
+### AC9 管理界面与错误反馈 —— 已闭合
 
 隔离实例上已确认：Router 分组可见、会话操作菜单、"删除"确认框（取消后 Router 未被删）、Router 派工建 worker、返回 `dsh://` 链接、worker 在展开后的工作区作为原生行出现并可点击进入。
 
@@ -178,6 +178,14 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 
 判定是否引入回归的方法不是数总量，而是与同一版本、同一台机器上的基线逐条比对文件与用例名；本轮已确认没有任何新增失败类别的证据是：失败文件集合与上轮完全一致，且新增的 4 条测试全部通过。
 
+## 2026-11-30 复核（宿主自然重启后）
+
+3080 于 2026-11-30 18:56:11 自然重启（PID 65100，晚于 `lib/index.js` 的 17:51:08），随后 Router 发生了一次真实换代：
+
+- **落位已实机验证**：`router-primary` 第 9 代 `session-96f42018-8b35-46ca-9945-7697a6bd885a` 的 header `cwd = S:\share\dsh_work_place\dsh_superagent`（sessions 桶 `--S-share-dsh_work_place-dsh_superagent--`），`GET /orchestrator/api/router-workspace` 也指向该目录。第 8 代 `session-169fa29c…` 仍在 `…\.dsh\state\superagent\router-workspace`，是修复前的旧代。→ 「新 Router 进 dsh_superagent」已由真实换代证实，不只靠测试。
+- **仍待外部动作**：迁移的 3 条 heldBack（`session-41781a8d…` 第 6 代、`session-5bffd5aa…`、`session-53768d05…`）仍在 `--S-deepseek_harness--` 桶；`executor.workspace` 的生产值仍为空（`GET settings` → `executor.value.workspace = ""`）；`router.paused = false`。
+- **结论**：P1 收口只剩两项不在本仓库代码内的动作——(a) 在宿主停写窗口内运行 `finalize-when-down.mjs` + `ledger-while-down.mjs`，迁移 3 条 heldBack；(b) 用户在 3080 管理页把 `executor.workspace` 写成目标目录（`S:/share/dsh_work_place`）。这两项完成前，Router 改动仍不推 GitHub。
+
 ## 复验步骤
 
 宿主自然重启后：
@@ -199,7 +207,7 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 
 **目标已定**：`S:\share\dsh_work_place`（注册表标题 `dsh_work_place`，44 个会话）。用户口中的 `dsh_work_space` 即此工作区；`dsh_superagent`（`S:\share\dsh_work_place\dsh_superagent`）是另一条要求里专用放「Router 修改与更新对话」的迁移目标，**不是** worker 的去处，两者不混。已核实该目录存在且已登记，无需新建。
 
-**写入路径**：经与管理面板相同的一条严格校验路径写入（`PUT settings/executor`，`revision` 乐观锁，`ExecutorConfigSchema` 解析），相对路径仍被拒（HTTP 400 `Invalid settings: workspace`）。**生产 3080 的配置尚未写入该值**——不改 3080，待宿主自然重启后由使用者在面板确认写入。
+**写入路径**：经与管理面板相同的一条严格校验路径写入（`PUT settings/executor`，`revision` 乐观锁，`ExecutorConfigSchema` 解析），相对路径仍被拒（HTTP 400 `Invalid settings: workspace`）。**生产 3080 的配置尚未写入该值**——不改 3080，待宿主自然重启后由使用者在面板确认写入。（2026-11-30 复核：宿主已自然重启，`GET settings` 的 `executor.value.workspace` 仍为空。）
 
 **实测证据（隔离实例：另端口 3099、独立 DSH_HOME，未动 3080）**：
 
