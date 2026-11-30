@@ -1,6 +1,7 @@
 /** Plugin configuration and startup verification for repository access and agent CLI identities. */
 import { LIMITS } from './limits.ts'
 import { accessSync, constants, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { Volatile } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
@@ -10,12 +11,12 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-/** POSIX (`/x`), drive (`C:\x`, `C:/x`) or UNC (`\\server\share`) form: `path.isAbsolute` for the platforms this runs on. */
-const ABSOLUTE = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/
-const absolute = (description: string) => s.string().pattern(ABSOLUTE).description(`${description} Absolute path.`)
+/** POSIX (`/x`), drive (`C:\x`, `C:/x`) or UNC (`\\server\share`) form, or empty for "unset": `path.isAbsolute` for the platforms this runs on. */
+const ABSOLUTE_OR_EMPTY = /^(?:$|\/|[A-Za-z]:[\\/]|\\\\)/
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
-  stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+  stateDir: s.string().pattern(ABSOLUTE_OR_EMPTY).default('')
+    .description('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories. Absolute path. Empty keeps the default under the DSH home: `$DSH_HOME/superagent`, or `~/.dsh/superagent` when `DSH_HOME` is unset.'),
   routerDir: s.string().pattern(/^(?:$|\/|[A-Za-z]:[\\/]|\\\\)/).default('')
     .description('Directory the Router\'s own conversation and its material live in, as its own Workspace. Empty keeps the default beside the state directory. Absolute path.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
@@ -53,13 +54,25 @@ const MOVED: Record<string, string> = {
   worktreeRoot: 'the ticket directory of the Execution settings', blockedCommands: 'in the Execution settings',
 }
 
+/** The environment the default state directory is resolved from; `DSH_HOME` is the host's data directory. */
+export interface StateDirEnv { DSH_HOME?: string | undefined }
+/**
+ * The state directory a host that configured none gets: `<DSH_HOME>/superagent`, or `~/.dsh/superagent` when `DSH_HOME`
+ * is unset. A clean install configures nothing, so this must be a usable absolute path the plugin can create itself.
+ */
+export function defaultStateDir(env: StateDirEnv = process.env, home: string = homedir()): string {
+  const root = env.DSH_HOME?.trim()
+  return join(root !== undefined && root !== '' ? root : join(home, '.dsh'), 'superagent')
+}
 /** Read machine settings and reject unknown configuration keys (naming where deprecated keys moved). */
-export function machineOf(config: DeploymentConfig): Machine {
+export function machineOf(config: DeploymentConfig, env: StateDirEnv = process.env): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, routerDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, workspaceRepository } = config
-  // An empty `routerDir` is the documented default, not a missing value: the Router keeps living beside the state
-  // directory. Resolving it here means every reader names one absolute directory and never re-decides the fallback.
+  const { stateDir: configuredStateDir, routerDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, workspaceRepository } = config
+  // An unset `stateDir` is the documented default, not a missing value: a clean install with no configuration must start,
+  // so it resolves beside the host's data directory and the plugin creates it on first use. An empty `routerDir` likewise
+  // keeps the Router beside the state directory. Resolving both here means every reader names one absolute directory.
+  const stateDir = configuredStateDir === '' ? defaultStateDir(env) : configuredStateDir
   return { stateDir, routerDir: routerDir === '' ? join(stateDir, 'router-workspace') : routerDir, workspaceRepository,
     promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }

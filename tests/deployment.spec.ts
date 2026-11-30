@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -40,8 +40,10 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 vi.setConfig({ testTimeout: 30_000 })
 
 describe('configuration schema', () => {
-  it('reads the state directory and an unset router directory as one resolved Router path', () => {
-    expect(() => Config({})).toThrow('stateDir')
+  it('defaults the state directory under the DSH home when none is set, and still refuses a relative one', () => {
+    // A clean install configures nothing: the host must still start, so `stateDir` resolves beside its data directory.
+    expect(machineOf(Config({}), { DSH_HOME: join(dir, 'dsh-home') }).stateDir).toBe(join(dir, 'dsh-home', 'superagent'))
+    expect(machineOf(Config({}), {}).stateDir).toBe(join(homedir(), '.dsh', 'superagent'))
     const read = machineOf(Config({ stateDir: join(dir, 'state') }))
     // Limits are volatile references that the loader updates in place and callers read when used.
     expect({ ...read, promptMaxChars: read.promptMaxChars.get(), admissionContextMaxPages: read.admissionContextMaxPages.get(),

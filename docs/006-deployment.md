@@ -92,7 +92,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
+| `stateDir` | no | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Empty keeps the default under the DSH home: `<DSH_HOME>/superagent`, or `~/.dsh/superagent` when `DSH_HOME` is unset; it is created on first start. Back it up before upgrades |
 | `routerDir` | no | Absolute path of the directory the Router's own conversation lives in, as its own Workspace. Empty keeps the default, `<stateDir>/router-workspace`. Set it when the Router's work is about one project and its conversation and material should be filed with that project instead of beside the plugin's bookkeeping. A replacement Router joins this directory, not its predecessor's |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 

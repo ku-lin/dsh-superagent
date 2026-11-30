@@ -17,6 +17,7 @@ takes over. A worker or a conversation that stops is reported to the Router by a
 
 ### Added
 
+- **A default state directory, so a clean install starts.** `stateDir` is now optional: unset, the plugin uses `<DSH_HOME>/superagent` (or `~/.dsh/superagent` when `DSH_HOME` is unset) and creates it on first start. A profile that installs the plugin with no configuration therefore no longer fails the host's startup on a missing required key; an explicit absolute `stateDir` is still honoured, and a relative one is still refused.
 - **A configurable Workspace for worker conversations** (`executor.workspace`, the Execution settings' *Workers'
   Workspace*). A worker Session is created with a `workspaceId` and no `cwd`, so its Workspace decides its directory —
   and until now that Workspace was whichever one contained the ticket directory. Because the ticket directory defaults
