@@ -43,7 +43,7 @@ The panel opens on **Router**: the conversation with the main Session, the worke
 
 ## Install
 
-> **Not published to npm.** This repository is distributed as source; `npm install dsh-superagent` will not work. The steps below build it locally and link it into a dedicated DSH profile.
+> **Published to npm as `@kulin/dsh-superagent`.** Install it from the registry (the source repository is named `dsh-superagent`; see *Package name and the local link* for why the two differ): `npm install @kulin/dsh-superagent@1.3.0`. The build-and-link steps below remain the development path.
 
 ```sh
 npm install -g @deepseek-ai/dsh@0.2.1-rc.3
@@ -53,6 +53,8 @@ pnpm install && pnpm build
 
 # Create a dedicated profile (only for a new installation).
 dsh superagent --from-default-profile web --dump-config > /dev/null
+dsh plugin --profile superagent add "@kulin/dsh-superagent@1.3.0"   # from npm
+# or, to run this checkout during development:
 dsh plugin --profile superagent add "link:$PWD"
 
 # Machine configuration: replace every <placeholder>.
@@ -60,6 +62,10 @@ cp examples/profile.cordis.patch.yml ~/.dsh/profiles/superagent/cordis.patch.yml
 
 scripts/dsh-superagent start
 ```
+
+## Package name and the local link
+
+The repository's `package.json` name is `dsh-superagent`, and a running deployment links it into its DSH profile under that name — the profile's dependency key, its `dsh.profile.bundles` entry, and the bundle's own `cordis.patch.yml` self-references (`name: dsh-superagent`, `dsh-superagent/github-watch`, `dsh-superagent/feishu-watch`) all say `dsh-superagent`. The **published npm package is scoped as `@kulin/dsh-superagent`** so it lives in the owner's scope. It is produced from a tagged commit by `scripts/publish-scoped.mjs`, which exports the clean tree with `git archive`, renames only inside that throwaway copy, builds, packs and publishes — so the published artifact is reproducible from a tag while a live deployment keeps its `link:dsh-superagent` unchanged. The two names differ on purpose. Switching a profile from `link:dsh-superagent` to the scoped package is a separate change that needs a DSH restart window; publishing never touches a running profile.
 
 `scripts/dsh-superagent start` runs `dsh --profile superagent` in tmux session `dsh-superagent` and waits up to a minute for the runtime to be ready or to report a setup requirement. Opening the URL printed in the log and choosing **Superagent** in the sidebar shows the panel.
 

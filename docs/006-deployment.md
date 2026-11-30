@@ -77,12 +77,14 @@ npm install -g @deepseek-ai/dsh@0.2.1-rc.3
 git clone <this repository> dsh-superagent && cd dsh-superagent
 pnpm install && pnpm build
 dsh superagent --from-default-profile web --dump-config > /dev/null
+dsh plugin --profile superagent add "@kulin/dsh-superagent@1.3.0"   # from npm
+# or, to run this checkout during development:
 dsh plugin --profile superagent add "link:$PWD"
 ```
 
 The pinned version above is public; other versions must satisfy `engines.dsh` in `package.json`.
 
-The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The fifth installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
+The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The install step adds the bundle (from npm, or `link:$PWD` for a development checkout); the repository keeps the name `dsh-superagent` while the npm package is `@kulin/dsh-superagent` (see `scripts/publish-scoped.mjs`). Set `DSH_HOME` to relocate the default `~/.dsh` directory.
 
 Run the profile-creation command only for a new installation. If the profile already exists, that command replaces it and deletes its `cordis.patch.yml`, including machine configuration. Do not use it for upgrades.
 
