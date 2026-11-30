@@ -13,9 +13,9 @@ export class ControlRefusal extends Error {
 }
 
 /** One request to the host's management routes, with the panel's own headers. */
-async function call<T>(path: string, init: { method: string; body?: unknown }): Promise<T> {
+async function call<T>(path: string, init: { method: string; body?: unknown; timeoutMs?: number }): Promise<T> {
   const response = await fetch(`/orchestrator/api/${path}`, { method: init.method, credentials: 'omit',
-    signal: AbortSignal.timeout(15_000), headers: { 'x-orchestrator-request': '1',
+    signal: AbortSignal.timeout(init.timeoutMs ?? 15_000), headers: { 'x-orchestrator-request': '1',
       ...init.body === undefined ? {} : { 'content-type': 'application/json' } },
     ...init.body === undefined ? {} : { body: JSON.stringify(init.body) } })
   const text = await response.text()
@@ -96,6 +96,7 @@ export function loadManagedRouters(): Promise<ManagedRouterRow[]> {
  * @param generation - that conversation's generation, as last read.
  */
 export function refreshRouter(routerId: string, sessionId: string, generation: number): Promise<RefreshOutcome> {
+  // Export, durable creation, and verification can exceed an ordinary management read's deadline.
   return call<RefreshOutcome>(`managed-routers/${encodeURIComponent(routerId)}/refresh`,
-    { method: 'POST', body: { sessionId, generation } })
+    { method: 'POST', body: { sessionId, generation }, timeoutMs: 300_000 })
 }

@@ -171,9 +171,11 @@ export async function startRuntime(seed?: (store: Store) => void) {
    * worker conversation joins that Workspace instead of one made from its ticket directory.
    */
   const workspaceRegistry = {
-    create: vi.fn(async (cwd: string) => ({ id: cwd })),
+    create: vi.fn(async (cwd: string) => ({ id: cwd, path: cwd })),
     initializeDefault: vi.fn(async (_fallback: () => Promise<string>) => undefined as { id: string; path?: string } | undefined),
     list: vi.fn(async () => [] as { id: string; path?: string }[]),
+    // Read back by id; the fixture answers only what it could have registered, so an unknown id is undefined, as DSH's is.
+    get: vi.fn((id: string) => ({ id, path: id, sessionIds: [] as string[] })),
   }
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   const controller = {

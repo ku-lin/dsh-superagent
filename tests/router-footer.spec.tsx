@@ -22,11 +22,12 @@ function serve(items: unknown[]): void {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
     if (path === 'router-sessions') return Response.json({ masterId: items[0] ? (items[0] as { sessionId: string }).sessionId : '', items })
+    if (path === 'router-workspace') return Response.json({ id: 'router-workspace', path: 'S:/share/dsh_work_place/dsh_superagent' })
     return Response.json({ error: 'unavailable' }, { status: 503 })
   }))
 }
 
-async function render(props: { wide?: boolean; openSession?: (id: string) => void; openPanel?: () => void } = {}): Promise<HTMLElement> {
+async function render(props: { wide?: boolean; openSession?: (id: string) => void; openPanel?: () => void; openWorkspace?: (id: string) => void } = {}): Promise<HTMLElement> {
   const container = document.createElement('div'); document.body.append(container)
   const root = createRoot(container)
   await act(async () => {
@@ -55,6 +56,16 @@ describe('the Router footer action', () => {
    * With no conversation readable there is nothing to open, and a dead button is worse than none: it falls back to the
    * management panel, which is where a Router can be started or inspected.
    */
+  it('opens the Router control panel beside the conversation button', async () => {
+    const openPanel = vi.fn()
+    serve([])
+    const container = await render({ openPanel })
+    const buttons = container.querySelectorAll<HTMLButtonElement>('.dt-footer-router')
+    expect(buttons).toHaveLength(2)
+    await act(async () => { buttons[1]!.click() })
+    expect(openPanel).toHaveBeenCalledOnce()
+  })
+
   it('falls back to the management panel when no conversation resolves', async () => {
     const openPanel = vi.fn()
     serve([])

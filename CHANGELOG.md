@@ -17,6 +17,14 @@ takes over. A worker or a conversation that stops is reported to the Router by a
 
 ### Added
 
+- **A configurable Workspace for worker conversations** (`executor.workspace`, the Execution settings' *Workers'
+  Workspace*). A worker Session is created with a `workspaceId` and no `cwd`, so its Workspace decides its directory —
+  and until now that Workspace was whichever one contained the ticket directory. Because the ticket directory defaults
+  to `<stateDir>/work` and a state directory usually sits inside the deployment's own checkout, every worker was filed
+  among the project's own conversations. Setting this field puts them all in one directory's Workspace instead, created
+  and registered on first use, while the Tickets keep directories of their own. `createDirectWorker` follows it too,
+  after a directory the person names. Left empty — the default, and every existing installation — the legacy placement
+  is unchanged.
 - **A Workspace of the Router's own.** Router conversations are created with `cwd` set to a directory this plugin owns
   (`routerDirectory()`, `$DSH_HOME/state/superagent/router-workspace`), registered as its own Workspace, so the sidebar
   lists them natively and the Router is accounted to nothing else. `selectRouterSessions` now reports `atHome`, which
@@ -47,10 +55,48 @@ takes over. A worker or a conversation that stops is reported to the Router by a
 - **`planRelief`** (`src/app/context-relief.ts`): a model-free oldest-span cut for a conversation whose summariser is
   unavailable. Not installed by `src/index.ts` — reducing Router context without archiving it loses decisions, so that
   path goes through `router-refresh.ts` instead.
+- **Stall detection for conversations the patrol cannot see** (`src/app/worker-watchdog.ts`, `src/app/watch-host.ts`).
+  A Ticket has an Assignment the patrol can read; a conversation the Router opened with `orchestrator_worker_create`, or
+  messaged with `orchestrator_worker_message`, has only the moment it was handed the work — so a worker that ended its
+  turn without answering left nothing any timer noticed. `WorkerWatchdog` keeps one durable record per hand-off and acts
+  on exactly one verdict: an idle conversation with no answer past `idleGraceMinutes` is asked for a status first, and
+  only if that goes unanswered past the response window is it reported to the Router and the original assignment
+  re-driven once before the run ends as failed with a recorded reason. A worker that is `running`, or whose shell jobs or
+  subagents outlive its turn, is **never** cancelled, drained or recovered — only reported once when quiet past
+  `quietMinutes`. A probe that times out, or a host that refuses for any reason other than `session-not-found`, is
+  `unknown`: it neither opens nor closes an idle or missing sighting, and the response window accrues only from idle time
+  witnessed at both ends, so a host that stops answering cannot manufacture a stall. State transitions, notices and
+  terminal failures share one `store.atomic` transaction, and a send intent is persisted before delivery and retried
+  under a stable id, so both a crash and an ambiguous send survive. Windows are the new `watch` settings block
+  (`idleGraceMinutes`, `quietMinutes`, editable in the Execution settings), applied on the next tick without a restart.
+- **The Fixture of a silent end is distinguishable from a hand-off.** A worker's own `orchestrator_report` and the
+  `waiting` report the Executor writes when a turn ends look identical in the Store, which is why the `waiting` exemption
+  in the patrol used to swallow exactly the case it should have reported: a turn that ended with nothing. The Executor's
+  stand-in is now marked (`by: 'executor'`, and `unreported` when the worker said nothing at all), and the patrol reports
+  that state under its own key — an idle, reachable worker whose cheapest next move is a status request, not a restart.
+  The borrowed-Session path had the same hole (no text and no report returned silently) and is covered too.
 - **`scripts/` for the acceptance work**: refresh/concurrency/durability against a live host, the real-archive replay,
   the router guard and tool surface read from the host, `session-header`/`session-progress`/`session-roundtrip`, the
   delegated-Session inventory and the preset-label check. `docs/009-router-acceptance.md` records what each one proved
   on this machine and which conclusions came from a test rather than a host.
+- **The loop guard, and the trace it feeds.** A Router that circles — the same call with the same arguments, the same
+  failure, or several turns of talk with no tool at all — is now noticed by the plugin rather than by the person reading
+  the conversation. `core/loop-watch.ts` counts those facts from the Session's own committed events and decides; the new
+  `app/loop-guard.ts` acts, by cancelling the running turn once and steering a directive that names the count and asks for
+  a different class of action, then stopping: one automatic intervention per Session, after which it reports the budget as
+  spent instead of promising more. Counts are repeats, never seconds, so a long turn doing many different things is left
+  alone. A generation whose every call is refused as *replaced by a refresh* is reported as retired and steered nothing —
+  the work continues in its successor, and advice sent here would reach nobody.
+- **`routerDir`: a deployment can name where the Router lives.** The Router's own Workspace was fixed at
+  `<stateDir>/router-workspace`, so a deployment whose Router works on one project could not file that conversation with
+  the project — it sat beside the plugin's database instead. The new optional key names the directory (empty keeps the old
+  default, resolved at startup so no caller re-decides it), and a replacement Router joins it rather than inheriting its
+  predecessor's folder.
+- **`GET router-trace`, and the right-pane strip that reads it.** One row per call as the model actually made it — the
+  tool's name and its arguments verbatim, and whether it finished, failed, or is still running — beside the intervention
+  budget and the silent-turn count. This is the deliberate opposite of the process tree's rendering, which drew a call's
+  arguments as generated Python and made a Router that ran `bash` and read files look like it was writing Python it never
+  wrote. A trace that cannot be read says so rather than drawing an empty one.
 
 ### Changed
 
@@ -59,6 +105,12 @@ takes over. A worker or a conversation that stops is reported to the Router by a
   own restriction, and dropped again once the layer unmounts.
 - **`sessions.ts` creates a Router the same way it creates any other conversation**: with a Workspace and the router
   preset, named before its first message, and verified blank before a refresh stages it.
+- **A replacement Router now joins the Router's own Workspace, not its predecessor's directory.** Creating the first
+  Router already resolved the dedicated directory, but the refresh path derived the replacement's Workspace from the
+  replaced Session's `cwd` — so every generation inherited whatever folder the last one happened to sit in, and the Router
+  could never be placed on its own without the next refresh undoing it. The replacement now asks `routerWorkspace()` first
+  and keeps the previous rule only as the fallback for a host that cannot prepare that directory, which is what the old
+  behaviour silently did in every case.
 
 ### Removed
 

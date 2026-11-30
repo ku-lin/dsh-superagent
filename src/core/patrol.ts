@@ -37,16 +37,6 @@ export interface Finding {
   readonly text: string
 }
 
-/** Thresholds at which an observation becomes worth mentioning. All are durations in milliseconds. */
-export interface PatrolOptions {
-  /** How long a worker expected to report may go quiet before it counts as stalled. */
-  readonly stallMs: number
-  /** How long one Assignment may stay running before it is worth mentioning. */
-  readonly longRunMs: number
-  /** How long a question may wait on a person before it is worth mentioning. */
-  readonly waitMs?: number
-}
-
 /** An open Assignment's worker, as its Ticket and that Assignment describe it. */
 export interface WorkerSnapshot {
   /** The DSH Session the Assignment runs in. */
@@ -70,6 +60,33 @@ export interface WorkerSnapshot {
    * as a stall *and* as the question it is actually waiting on.
    */
   readonly expectsReports: boolean
+  /**
+   * Whether the worker's last state is the Executor's own `waiting` report written because a turn ended
+   * without the worker reporting anything, rather than a `waiting` report the worker itself made.
+   *
+   * This distinction is the whole reason the field exists. Both look identical in the store — state
+   * `waiting`, a running Assignment — but they mean opposite things: a worker-made `waiting` report is a
+   * deliberate hand-off, while the Executor's stand-in means the turn ended and nobody said why. Without
+   * it, the stand-in satisfies the `waiting` exemption, so a worker that ends its turn silently is
+   * exempted from the stall finding *because* it was silent. That is the false negative this patrol is
+   * least able to notice on its own, since the record it reads was written by the silence itself.
+   */
+  readonly unreported?: boolean
+}
+
+/** Thresholds at which an observation becomes worth mentioning. Durations are in milliseconds. */
+export interface PatrolOptions {
+  /** How long a worker expected to report may go quiet before it counts as stalled. */
+  readonly stallMs: number
+  /** How long one Assignment may stay running before it is worth mentioning. */
+  readonly longRunMs: number
+  /** How long a question may wait on a person before it is worth mentioning. */
+  readonly waitMs?: number
+  /**
+   * How long a turn that ended with no report may stand before it is worth mentioning. Defaults to
+   * `stallMs`: silence after a silent end is the same observation, so it earns the same window.
+   */
+  readonly unreportedMs?: number
 }
 
 /** A question only a person can answer: a Ticket's `attention`. */
@@ -135,6 +152,19 @@ export function findings(input: PatrolInput, options: PatrolOptions, now: number
         text: `${worker.title} (${worker.task}) has been running one assignment for ${minutes(now - worker.runningSinceMs)} min`,
       })
     }
+    // A turn that ended with nothing to report is not covered by the stall finding above: the Executor
+    // writes a stand-in `waiting` report of its own, which exempts the worker from `expectsReports`. Its
+    // own key, because the Router acts on it differently — the worker is reachable and idle, so a status
+    // request is the cheap first move, where a stall means nothing answered at all.
+    const unreportedFor = now - worker.lastReportMs
+    if (worker.unreported && unreportedFor > (options.unreportedMs ?? options.stallMs)) {
+      out.push({
+        // Keyed by the Ticket and the report's instant: a worker that ends a second turn silently is a
+        // second event, while the same silent turn growing older is not.
+        key: `unreported:${worker.task}:${worker.lastReportMs}`,
+        text: `${worker.title} (${worker.task}, ${worker.session}) ended its turn ${minutes(unreportedFor)} min ago without reporting anything; it is idle and reachable, so a status request would reach it`,
+      })
+    }
   }
 
   const waitMs = options.waitMs ?? 10 * 60_000
@@ -185,6 +215,7 @@ export function nextDue(input: PatrolInput, options: PatrolOptions, now: number)
   for (const worker of input.workers) {
     if (worker.expectsReports) consider(worker.lastReportMs + options.stallMs)
     if (worker.runningSinceMs > 0) consider(worker.runningSinceMs + options.longRunMs)
+    if (worker.unreported) consider(worker.lastReportMs + (options.unreportedMs ?? options.stallMs))
   }
   const waitMs = options.waitMs ?? 10 * 60_000
   for (const item of input.waiting ?? []) consider(item.since + waitMs)

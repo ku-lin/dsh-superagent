@@ -54,12 +54,12 @@ export class RouterRegistry {
     return archived ? current : undefined
   }
 
-  /** Protect active, staged and historical Sessions whose archive cannot be confirmed. */
+  /** Keep every Router generation: archives supplement the original conversations rather than authorizing deletion. */
   protectsSession(sessionId: string): boolean {
     if (this.store.db.prepare('SELECT 1 FROM managed_router WHERE session_id=?').get(sessionId)) return true
     if (this.store.db.prepare("SELECT 1 FROM router_refresh WHERE next_session_id=? AND state='prepared'").get(sessionId)) return true
     const known = this.store.db.prepare('SELECT 1 FROM router_session_history WHERE session_id=?').get(sessionId)
-    return !!known && !this.successorOf(sessionId)
+    return !!known
   }
 
   read(routerId: string, sessionId: string): RouterRead {

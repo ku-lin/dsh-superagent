@@ -37,10 +37,22 @@ export const KV = {
    * patrol's baseline (the finding set the Router was last told about). */
   runtime: { masterId: record<string>('master-id'), greeted: record<string>('master-greeted'),
     router: record<RouterSwitch>('router-switch'), audit: record<AuditEntry[]>('audit'),
-    failures: record<FailureRecord[]>('failures'), patrol: record<PatrolState>('patrol') },
+    failures: record<FailureRecord[]>('failures'), patrol: record<PatrolState>('patrol'),
+    loopGuardSpent: family<number, [session: string]>('router-loop-guard-spent:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
-    directWorker: family<{ signature: string; requestedId: string; workspaceId: string; sessionId?: string; delivered?: true }>('direct-worker:') },
+    directWorker: family<{
+      signature: string
+      requestedId: string
+      workspaceId: string
+      sessionId?: string
+      from?: number
+      delivered?: true
+      /** Explicit role-card binding; absent preserves legacy workers. */
+      roleCardId?: string
+      roleCardVersion?: string
+      roleCardGeneration?: number
+    }>('direct-worker:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

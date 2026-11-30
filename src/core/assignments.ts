@@ -17,6 +17,17 @@ export interface WorkerReport {
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
   answers?: string
+  /**
+   * `true` when the Executor writes this report on the worker's behalf because its turn ended, not when the worker asked
+   * for it. A worker's own `orchestrator_report` never sets it, which is what lets the patrol tell a deliberate hand-off
+   * from a turn that simply stopped.
+   */
+  standIn?: true
+  /**
+   * With `standIn`: the turn ended with nothing from the worker at all, so this `waiting` report is the record of a silence
+   * rather than the worker's last word.
+   */
+  unreported?: true
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
@@ -120,7 +131,8 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at }
+    assignment.report = { state: report.state, summary: report.summary, at,
+      ...report.standIn ? { by: 'executor' as const } : {}, ...report.standIn && report.unreported ? { unreported: true as const } : {} }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)

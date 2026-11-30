@@ -1,17 +1,20 @@
 /**
- * A Router's tool boundary must hide the profile's own tools and the preset's own tools, while leaving a mounted
- * module's tools visible — and it must stay correct when the mounted module changes.
+ * A Router's tool surface is a closed allow-list: `ROUTER_TOOLS` plus the tools the plugin registers itself, and nothing a
+ * profile or a mounted module contributes.
+ *
+ * The form matters, not just the outcome. A deny-list only hides what it names at decoration time, so a module mounted
+ * mid-conversation added its whole catalogue and the client reported it as a tool-surface update: hundreds of tools the
+ * Router then had to choose between. An allow-list hides everything else by construction, including tools that arrive later.
  *
  * Runs against the REAL `@deepseek-ai/dsh-tools` registry and `@deepseek-ai/dsh-scope` keys, because the behaviour under
  * test is exactly the interaction between the two: a module registers into its own scope layer, the preset generation
- * binds under it, the Session binds under that, and `restrict` masks everything the Session inherits. A stub registry
- * cannot express that, so this builds the chain the way `dsh-module-layer` and the preset registry do.
+ * binds under it, the Session binds under that, and `restrict` masks everything the Session inherits.
  */
 import { Context } from '@deepseek-ai/cordis'
 import { ToolRuntime, defineTool } from '@deepseek-ai/dsh-tools'
 import { bindScopeParent, createScope, scopeOf, type ScopeParentBinding, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import { expect, it } from 'vitest'
-import { routerDeniedToolsForTest } from '../src/app/sessions.ts'
+import { routerAllowedToolsForTest } from '../src/app/sessions.ts'
 
 const ROUTER_TOOLS = ['skill', 'read', 'read_image']
 const PROFILE_TOOLS = ['write', 'edit', 'pwsh', 'bash', 'glob', 'grep', 'web_search', 'todo_write']
@@ -33,7 +36,7 @@ const tool = (name: string) => defineTool({
  * The profile's wide tools are global; the preset's own tools (including a shell and a delegation entry) sit in the
  * generation layer; the module's tools sit in the module layer; superagent's own tools sit in the session layer.
  */
-function chain(moduleTools: string[]) {
+function chain(moduleTools: string[], routerTools: string[] = ROUTER_TOOLS) {
   const root = new Context()
   root.provide('systemPrompt', { tools: () => () => {}, section: () => () => {}, getSectionOrder: () => 0 })
   const tools = new ToolRuntime(root, { mode: 'native' })
@@ -43,7 +46,7 @@ function chain(moduleTools: string[]) {
   for (const name of moduleTools) moduleScope.ctx.tools.register(tool(name))
 
   const generationScope = createScope(root, {})
-  for (const name of [...ROUTER_TOOLS, 'bash', 'spawn_teammate']) generationScope.ctx.tools.register(tool(name))
+  for (const name of [...routerTools, 'bash', 'spawn_teammate']) generationScope.ctx.tools.register(tool(name))
 
   const sessionScope = createScope(root, {})
   const own = ['orchestrator_read', 'orchestrator_route']
@@ -54,73 +57,53 @@ function chain(moduleTools: string[]) {
   return { root, tools, moduleScope, sessionScope, binding, key: keyOf(sessionScope.ctx), own }
 }
 
-/** What the Session actually sees once the Router's deny list is installed. */
-function visibleWithRouterBoundary(scope: { tools: ToolRuntime; sessionScope: { ctx: Context }; key: ScopeKey }) {
-  const deny = routerDeniedToolsForTest(scope.tools, scope.key)
-  const lift = scope.sessionScope.ctx.tools.restrict({ deny })
+/** What the Session actually sees once the Router's allow-list is installed. */
+function visibleWithRouterBoundary(scope: { tools: ToolRuntime; sessionScope: { ctx: Context }; key: ScopeKey; own: string[] }) {
+  const allow = routerAllowedToolsForTest(scope.tools, scope.key)
+  const lift = scope.sessionScope.ctx.tools.restrict({ allow })
   const visible = scope.tools.schemas(scope.key).map(schema => schema.name).sort()
   lift()
-  return { deny, visible }
+  return { allow, visible }
 }
 
-it('leaves a mounted module’s tools visible and hides the profile’s own tools', () => {
-  const scope = chain(['ctf_scan_binary', 'ctf_dump'])
-  const { deny, visible } = visibleWithRouterBoundary(scope)
-  expect(visible).toEqual(expect.arrayContaining(['ctf_scan_binary', 'ctf_dump']))
-  expect(visible).toEqual(expect.arrayContaining([...ROUTER_TOOLS, ...scope.own]))
-  // The whole profile surface stays out, and so does the preset's own shell and delegation entry.
+it('keeps exactly the Router tools and its own registrations, masking profile and preset tools alike', () => {
+  const scope = chain([])
+  const { allow, visible } = visibleWithRouterBoundary(scope)
+  expect(visible).toEqual([...ROUTER_TOOLS, ...scope.own].sort())
+  expect([...allow].sort()).toEqual([...ROUTER_TOOLS].sort())
   expect(visible).not.toContain('write')
   expect(visible).not.toContain('pwsh')
   expect(visible).not.toContain('bash')
   expect(visible).not.toContain('spawn_teammate')
-  // The deny list names only those, never the tools the Router keeps.
-  expect(deny).toEqual(expect.arrayContaining(['write', 'pwsh', 'bash', 'spawn_teammate']))
-  expect(deny).not.toContain('read')
-  expect(deny).not.toContain('ctf_scan_binary')
 })
 
-it('needs no recomputation to follow a module swap, because it never names a module tool', async () => {
-  const scope = chain(['ctf_scan_binary'])
-  const denyBefore = routerDeniedToolsForTest(scope.tools, scope.key)
-  expect(denyBefore).not.toContain('ctf_scan_binary')
-  expect(visibleWithRouterBoundary(scope).visible).toContain('ctf_scan_binary')
-
-  // Swap the mounted module: dispose it, bind another generation key above the preset, give it its own tool.
-  await scope.moduleScope.dispose()
-  const next = createScope(scope.root, { kind: 'module', id: 'next-module' })
-  scope.binding.rebind(keyOf(next.ctx))
-  next.ctx.tools.register(tool('forensics_timeline'))
-
-  // Same deny list, computed once: the new module's tool is visible and the old one's is gone. An allow-list naming
-  // module tools could not do this — `dsh-module-layer` emits no `tools/change` to trigger a recompute.
-  expect(routerDeniedToolsForTest(scope.tools, scope.key)).toEqual(denyBefore)
-  const after = visibleWithRouterBoundary(scope)
-  expect(after.visible).toContain('forensics_timeline')
-  expect(after.visible).not.toContain('ctf_scan_binary')
-  expect(after.visible).not.toContain('bash')
-})
-
-it('keeps the Router to the same surface when no module is mounted at all', () => {
-  const scope = chain([])
+it('never shows a mounted module tool, whatever the module is', () => {
+  const scope = chain(['ctf_scan_binary', 'ctf_dump'])
   const { visible } = visibleWithRouterBoundary(scope)
   expect(visible).toEqual([...ROUTER_TOOLS, ...scope.own].sort())
+  expect(visible).not.toContain('ctf_scan_binary')
+  expect(visible).not.toContain('ctf_dump')
 })
 
-it('denies nothing extra when the registry cannot project schemas, so the Session still composes', () => {
-  const scope = chain(['ctf_scan_binary'])
-  // A host double without `schemas`: the derivation must degrade to the old surface rather than throw during decoration.
-  expect(routerDeniedToolsForTest({} as typeof scope.tools, scope.key)).toEqual([])
+it('still shows nothing after a module is mounted later, which is the reported tool-surface update', async () => {
+  const scope = chain([])
+  const before = visibleWithRouterBoundary(scope).visible
+  expect(before).toEqual([...ROUTER_TOOLS, ...scope.own].sort())
+
+  // Mount a module after the Router was decorated: the case a deny-list could not cover, because the tool did not exist when
+  // the list was computed. The allow-list needs no recomputation, and the late tool stays hidden.
+  const next = createScope(scope.root, { kind: 'module', id: 'late-module' })
+  next.ctx.tools.register(tool('forensics_timeline'))
+  const after = visibleWithRouterBoundary(scope)
+  expect([...after.allow].sort()).toEqual([...ROUTER_TOOLS].sort())
+  expect(after.visible).not.toContain('forensics_timeline')
 })
 
-it('leaves out the reserved PTC transport, which `restrict` refuses to name at all', () => {
-  // Under PTC mode `run_code` is part of the global view this derivation reads, and naming it in ANY restriction throws
-  // ("cannot name reserved PTC mode presentation transport"), which would leave the Router undecorated.
-  const scope = chain(['ctf_scan_binary'])
-  const deny = routerDeniedToolsForTest(scope.tools, scope.key)
-  expect(deny).not.toContain('run_code')
-  // The whole list must also be nameable: `restrict` validates against this scope's own inheritable surface.
-  const restrictable = (scope.tools as unknown as { view(key: ScopeKey): { restrictableNames: Set<string> } })
-    .view(scope.key).restrictableNames
-  expect(deny.filter(name => !restrictable.has(name))).toEqual([])
-  expect(() => scope.sessionScope.ctx.tools.restrict({ deny })).not.toThrow()
+it('names only the Router tools the profile really provides, so `restrict` cannot refuse the list', () => {
+  // A profile without `read_image`: the name must be omitted rather than named, or `restrict` throws and the Router is left
+  // undecorated.
+  const scope = chain([], ['skill', 'read'])
+  const { allow } = visibleWithRouterBoundary(scope)
+  expect([...allow].sort()).toEqual(['read', 'skill'])
+  expect(() => scope.sessionScope.ctx.tools.restrict({ allow })).not.toThrow()
 })

@@ -16,16 +16,33 @@ const absolute = (description: string) => s.string().pattern(ABSOLUTE).descripti
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+  routerDir: s.string().pattern(/^(?:$|\/|[A-Za-z]:[\\/]|\\\\)/).default('')
+    .description('Directory the Router\'s own conversation and its material live in, as its own Workspace. Empty keeps the default beside the state directory. Absolute path.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
     .description('Pages of thread context one assessment may read.').volatile(),
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
+  /**
+   * The repository a missing `execution.workspace` directory is cloned from, with the configured GitHub account.
+   * Empty keeps the old behaviour: the Workspace directory is created empty. Set it, and the first Ticket launch
+   * clones this repository into that directory and gives every Ticket its own git worktree there.
+   */
+  workspaceRepository: s.string().pattern(/^(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/)
+    .description('owner/name of the repository the Workers\' Workspace is cloned from with the configured GitHub account, when that directory does not exist yet. Empty disables the clone.').default(''),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
   stateDir: string
+  /** Where the Router's own Workspace lives: the configured directory, or `stateDir/router-workspace` when unset. */
+  routerDir: string
+  /**
+   * owner/name of the repository a missing `execution.workspace` is cloned from, or `''` for no provisioning.
+   * Optional on the type only so a host fixture written before this field existed still builds a Machine;
+   * `machineOf` always supplies it. Read by the Executor at launch.
+   */
+  workspaceRepository?: string
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -40,8 +57,11 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  const { stateDir, routerDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, workspaceRepository } = config
+  // An empty `routerDir` is the documented default, not a missing value: the Router keeps living beside the state
+  // directory. Resolving it here means every reader names one absolute directory and never re-decides the fallback.
+  return { stateDir, routerDir: routerDir === '' ? join(stateDir, 'router-workspace') : routerDir, workspaceRepository,
+    promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
 export const GithubAccountsSchema = z.object({

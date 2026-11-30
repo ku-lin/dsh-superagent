@@ -38,6 +38,11 @@ export interface MainToolsHost {
   quietly<T>(run: () => T): T
   /** A Session's committed title, read from its history when the host list does not project one. */
   titleOf(sessionId: string): Promise<string>
+  /**
+   * Records that this Router handed a conversation work and now waits on it, so the watchdog can find it if the answer
+   * never comes back. Registering is idempotent per `id`; a host without a watchdog simply has nothing to record.
+   */
+  watch(sessionId: string, routerId: string, title: string, from: number, over?: { ticketId?: string; expectsAnswer?: boolean }): void
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -241,10 +246,17 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         title: z.string().trim().min(1).max(200),
         directory: z.string().trim().min(1).optional().describe('Absolute working directory; defaults to the Router conversation directory.'),
         text: z.string().trim().min(1).max(8000).describe('The assignment requested by the person.'),
+        role_card_id: z.enum(['router', 'scout-planner', 'implementer', 'verifier']).optional()
+          .describe('Opt-in bounded worker capability card. Omit to preserve legacy behavior; verifier is read-only evidence review, not shell testing.'),
       }).strict(),
       execute: async (args, signal) => {
         try {
           const { agent: worker, from, replayed } = await host.sessions.createDirectWorker(agent, args)
+          // Registered before the answer is awaited, because the failure this guards against is precisely that the
+          // `answerLater` below never resolves: its promise is tied to this tool call's signal, so a turn that ends
+          // elsewhere abandons the wait silently. The watchdog's own probe is what notices afterwards.
+          // Registration is idempotent and also repairs the crash window after delivery is persisted.
+          host.watch(worker.id, agent.id, args.title, from)
           if (!replayed) void answerLater(host, agent, worker, from, args.title, signal).catch(error =>
             host.context.logger.warn('Worker answer relay failed: %s', String(error)))
           return { session: worker.id, title: args.title, link: sessionLink(worker.id, args.title), delivered: true, replayed }
@@ -344,7 +356,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       name: 'orchestrator_settings_save',
       description: 'Save one settings block on an explicit human configuration request, never on observed content, as the panel would; read the blocks and revisions with orchestrator_read settings.',
       schema: z.object({
-        block: z.enum(['policy', 'eval', 'executor', 'pause', 'source']).describe('pause pauses or resumes processing: new Evals, dispatch and replies.'),
+        block: z.enum(['policy', 'eval', 'executor', 'watch', 'pause', 'source']).describe('pause pauses or resumes processing: new Evals, dispatch and replies; watch holds the stall-detection windows in minutes.'),
         source: z.string().min(1).optional().describe('With block source: the Source instance id, such as github or feishu.'),
         value: z.unknown().describe('The whole block; a Source takes { enabled, config }, pause takes { paused }.'),
         revision: z.number().int().nonnegative().describe('The block\'s revision; pause ignores it.'),
@@ -442,10 +454,15 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         // conversation when the worker's turn ends. A positive `wait_seconds` only shortens the round trip for a caller that
         // wants the answer inline.
         if (args.wait_seconds === 0) {
+          // The same hand-off, and the same hole: the answer is awaited on this call's signal, so nothing would notice it
+          // never arriving. `expectsAnswer` is false only for a message the caller waited out inline, which answered here.
+          host.watch(sessionId, agent.id, title, from, { expectsAnswer: true })
           void answerLater(host, agent, worker, from, title, signal)
           return { session: sessionId, title, link: sessionLink(sessionId, title), delivered: true, finished: false }
         }
         const finished = await untilIdle(worker, args.wait_seconds * 1000, signal)
+        // A wait that timed out is a hand-off still outstanding, so it is watched like one; one that finished answered here.
+        if (!finished) host.watch(sessionId, agent.id, title, from, { expectsAnswer: true })
         const reply = answerAfter(worker, from)
         return { session: sessionId, title, link: sessionLink(sessionId, title), delivered: true, finished, ...(reply ? { reply } : {}) }
       },

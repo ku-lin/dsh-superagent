@@ -1,0 +1,200 @@
+/**
+ * The watchdog's production wiring: the facts a running dsh-superagent can actually measure, and the durable
+ * record that survives the pass that found them.
+ *
+ * Two things this file refuses to invent.
+ *
+ * **A timeout is not a missing conversation.** `observe` resolves the conversation through the same
+ * `sessionController` the rest of the plugin uses, and every call is bounded. A resolution that is slow, or
+ * that fails while the host is busy, answers `unknown` — a verdict the watchdog records but never acts on, so a
+ * loaded host cannot be mistaken for a worker that died.
+ *
+ * **A worker still running is never touched.** `running`, queued messages, and shell jobs that outlive its
+ * turn are reported as active. The watchdog's only interventions are a status request to an idle worker and, if
+ * that goes unanswered, one resume message. It never cancels, never drains and never re-spawns: a long task that
+ * is making progress is exactly the case that must not be interrupted.
+ *
+ * Completion comes from the hand-off's own committed log: a matching completed turn and its final assistant
+ * message. Older answers, interrupted prefixes and commentary while tools run are never a finished hand-off.
+ * @module dsh-superagent/src/app/watch-host
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type { WatchObservation, WatchRun } from './worker-watchdog.ts'
+import type { WatchOptions } from './worker-watchdog.ts'
+import { PATROL_DEFAULTS } from './patrol.ts'
+import type { Settings } from '../policy.ts'
+import type { Store } from './store.ts'
+
+/**
+ * Bounds reply inspection to recent events from the hand-off's snapshot. Turn-start lookup may reach farther back
+ * within the same hand-off; a final message outside this window leaves completion unproven.
+ */
+const TAIL_EVENTS = 400
+
+/** The result of one bounded read of a conversation's state. */
+export interface Probed {
+  readonly state: WatchObservation['state']
+  /** Whether shell jobs of its own outlive the turn, which counts as still running. */
+  readonly activeBackground?: boolean
+  /** Epoch ms of the newest committed event, when one was seen. */
+  readonly lastActivity?: number
+  /** Text of the final assistant message of the completed current turn, empty when completion is unproven. */
+  readonly answer?: string
+  readonly turnCompleted?: boolean
+  readonly detail?: string
+}
+
+/** What the wiring needs to observe, message and notify. All three are already built when the Runtime starts. */
+export interface WatchHostDeps {
+  readonly context: Context
+  readonly store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>
+  readonly settings: () => Settings
+  /** The one path a message takes into a conversation, idempotent per request id. */
+  prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer'): Promise<void>
+  /** A durable notice for the Router that owns the run; it waits in the queue while that Router is stopped. */
+  notify(routerId: string, name: string, value: Record<string, unknown>, summary: string): void
+  /** A ticket's Assignment, ended as failed with this reason. Absent for an ordinary conversation. */
+  failTicket?(run: WatchRun, reason: string): void
+  stopped(): boolean
+  closing(): boolean
+  now?: () => number
+}
+
+/**
+ * Reads one conversation's state from the host, within `timeoutMs`.
+ *
+ * Distinguishes the four states by what the host itself says, never by absence of evidence:
+ * - `missing` — the controller answered with `session/not-found`.
+ * - `running` — the live agent's status, or background work of its own still in flight.
+ * - `idle` — the agent is known and is not running.
+ * - `unknown` — any other failure, and any timeout.
+ */
+export async function probeAgent(deps: Pick<WatchHostDeps, 'context'>, run: WatchRun, timeoutMs: number): Promise<Probed> {
+  const ctx = deps.context
+  let timer: ReturnType<typeof setTimeout> | undefined
+  // The timeout resolves with its own tag rather than a fabricated observation, so the two outcomes of the race stay
+  // distinguishable by type: a real host answer can never be mistaken for "the host did not answer".
+  const timeout = new Promise<{ timedOut: true }>(resolve => {
+    timer = setTimeout(() => resolve({ timedOut: true }), Math.max(1, timeoutMs))
+  })
+  try {
+    const raced = await Promise.race([
+      ctx.sessionController.resolveAgent(run.sessionId as SessionId).then(resolved => ({ timedOut: false as const, resolved })),
+      timeout,
+    ])
+    if (raced.timedOut) return { state: 'unknown', detail: 'the host did not answer in time' }
+    const resolved = raced.resolved
+    if ('error' in resolved) {
+      const code = (resolved.error as { code?: unknown }).code
+      return {
+        // Only the host's own "no such Session" is `missing`; every other refusal is a host that could not answer.
+        state: code === 'session/not-found' ? 'missing' : 'unknown',
+        detail: typeof code === 'string' ? code : String(resolved.error),
+      }
+    }
+    const agent = resolved.agent as Agent
+    if (agent.status !== 'running' && agent.status !== 'idle') return { state: 'unknown', detail: 'the host returned an invalid agent status' }
+    const seen = tailOf(agent, run)
+    // A queued hand-off has not entered its turn yet. Leave it alone just like a live turn or shell job.
+    const queued = (agent.inbox?.nextTurn.length ?? 0) > 0 || (agent.inbox?.nextStep.length ?? 0) > 0
+    const background = backgroundOf(ctx, agent)
+    const busy = agent.status === 'running' || queued || background
+    return {
+      state: busy ? 'running' : 'idle',
+      ...background ? { activeBackground: true } : {},
+      ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
+      answer: busy ? '' : seen.answer,
+      turnCompleted: !busy && seen.turnCompleted,
+    }
+  } catch (error) {
+    // A thrown resolution is a host that could not answer, which is `unknown` and never `missing`.
+    return { state: 'unknown', detail: String(error).slice(0, 200) }
+  } finally { clearTimeout(timer) }
+}
+
+/** A single immutable snapshot binds the reply, its turn boundaries and activity to this hand-off's seq. */
+function tailOf(agent: Agent, run: WatchRun): { lastActivity?: number; answer: string; turnCompleted: boolean } {
+  const events = agent.session.snapshotEvents()
+  if (!Number.isSafeInteger(run.from) || run.from < 0 || run.from > events.length)
+    throw new Error('The session snapshot cannot prove the hand-off boundary')
+  const first = Math.max(run.from, events.length - TAIL_EVENTS)
+  const tail = events.slice(first)
+  // Session seq is the zero-based log offset. Reject a partial or replaced snapshot instead of borrowing its history.
+  for (let index = 0; index < tail.length; index++) {
+    if (tail[index]!.seq !== first + index) throw new Error('The session snapshot has a discontinuous seq')
+  }
+  const last = tail.at(-1)
+  const lastActivity = typeof last?.time === 'number' && Number.isFinite(last.time) ? last.time : undefined
+  // A long tool-heavy turn can start before the bounded message window. Look back only as far as this hand-off to
+  // identify that turn; no answer or activity before `from` is ever used.
+  let start = events.length - 1
+  while (start >= run.from && events[start]!.type !== 'turn/start') start--
+  const opened = start >= run.from ? events[start] : undefined
+  let message: SessionEvent<'assistant/message'> | undefined
+  let turnCompleted = false
+  if (opened?.type === 'turn/start') {
+    if (opened.seq !== start || !Number.isSafeInteger(opened.data.turn)) throw new Error('Invalid turn start in snapshot')
+    for (const event of tail) {
+      if (event.seq <= opened.seq) continue
+      if (event.type === 'assistant/message') {
+        message = event.data.turn === opened.data.turn ? event : undefined
+        turnCompleted = false
+      } else if (event.type === 'turn/end') {
+        turnCompleted = event.data.turn === opened.data.turn && event.data.reason.kind === 'completed'
+      } else if (event.type === 'user/message' || event.type === 'step/start' || event.type === 'assistant/attempt') {
+        message = undefined
+        turnCompleted = false
+      } else if (event.type === 'tool/call' || event.type === 'tool/result') {
+        message = undefined
+        turnCompleted = false
+      }
+    }
+  }
+  turnCompleted = turnCompleted && message !== undefined && !message.data.interrupted
+    && !message.data.message.content.some(block => block.type === 'tool-call')
+  const text = turnCompleted && message
+    ? message.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
+    : ''
+  return { ...lastActivity === undefined ? {} : { lastActivity }, answer: text, turnCompleted }
+}
+
+/** A failed read is unknown, not an idle worker. An absent optional jobs service means there are no shell jobs. */
+function backgroundOf(ctx: Context, agent: Agent): boolean {
+  const jobs = (ctx as unknown as { jobs?: { list(caller: string): readonly { status?: string }[] } }).jobs
+  return jobs?.list(agent.id).some(job => job.status === 'running' || job.status === 'stopping') ?? false
+}
+
+/**
+ * The thresholds in force, derived from the settings the deployment already has plus the watchdog's own defaults.
+ *
+ * The three durations that matter operationally are configurable where an operator already looks — the Executor
+ * settings — so nobody has to edit a source file to change a threshold. The two that only bound a probe's own
+ * cost are not: a host that cannot answer in ten seconds has a different problem.
+ */
+export function watchOptions(settings: Settings): WatchOptions {
+  const watch = settings.watch
+  return {
+    ...WATCH_FALLBACKS,
+    ...PATROL_ALIGNMENT,
+    idleGraceMs: watch.idleGraceMinutes * 60_000,
+    quietMs: watch.quietMinutes * 60_000,
+  }
+}
+
+/** The thresholds that follow the patrol's own, so one operator setting moves both. */
+const PATROL_ALIGNMENT = { quietMs: PATROL_DEFAULTS.stallMs }
+/** Bounds not exposed as settings, because they describe the probe's own cost rather than the work's patience. */
+const WATCH_FALLBACKS = { intervalMs: 15_000, probeTimeoutMs: 10_000, responseMs: 60_000, maxRecoveries: 1 } as const
+
+/**
+ * A watched run as the Router reads it in a notice: who stopped, where, and which Ticket it was for.
+ *
+ * A plain field list rather than the internal record, so a notice never carries the watchdog's own bookkeeping (attempt
+ * counters, pending intents) into a model's context.
+ */
+export function watchedRun(run: WatchRun): Record<string, unknown> {
+  return { watch: run.id, session: run.sessionId, title: run.title, ...run.ticketId === undefined ? {} : { ticket_id: run.ticketId },
+    ...run.assignmentId === undefined ? {} : { assignment_id: run.assignmentId }, handed_at: new Date(run.startedAt).toISOString() }
+}

@@ -239,7 +239,12 @@ export interface Assignment {
   sessionId?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  /**
+   * The latest report on this Assignment. `by: 'executor'` marks one the Executor wrote on the worker's behalf because its
+   * turn ended with nothing from the worker — a stand-in, not the worker's own word. Only the stand-in that says nothing
+   * (`unreported`) means the turn ended silently; one that carries the worker's last message is that message.
+   */
+  report?: { state: ReportState; summary: string; at: string; by?: 'executor'; unreported?: true }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**

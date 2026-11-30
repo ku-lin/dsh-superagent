@@ -35,6 +35,10 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
+export { DEFAULT_ROLE_CARDS, RoleCardSchema, filterAllowedTools, nextRound, parseRoleCard, roleCardById } from './app/role-cards.ts'
+export type { RoleCard, RoundState } from './app/role-cards.ts'
+export { ROLE_CARDS, ROUND_PLANS, ROLE_CARD_VERSION, ROUND_PLAN_VERSION, RouterRolePlan } from './app/router-role-plan.ts'
+export type { RouterRole, RouterRound, RouterHandoff, RouterRoleStore, PlanRevision, RouterPlanState, RoundUsage, RoundEvidence } from './app/router-role-plan.ts'
 export * from './core/index.ts'
 // Workspace coordination and GitHub-backed provisioning: exported so a host (or an out-of-band check against the
 // built library) can drive the allocator and the worktree creation without a running management panel.

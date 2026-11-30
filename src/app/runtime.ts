@@ -16,7 +16,6 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { sameDirectory } from '../infra/environment.ts'
 import { Engine, key, reasonText, type DomainEvent, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -51,6 +50,9 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Patrol, PATROL_DEFAULTS } from './patrol.ts'
+import { probeAgent, watchOptions, watchedRun, type Probed } from './watch-host.ts'
+import { WorkerWatchdog } from './worker-watchdog.ts'
+import { LoopGuard } from './loop-guard.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -210,6 +212,24 @@ export class Runtime extends Service implements SourceHost {
    */
   readonly patrol!: Patrol
   /**
+   * The watchdog for conversations the patrol cannot see.
+   *
+   * A Ticket has an Assignment, and the patrol reads that Assignment's report. A conversation the Router opened or
+   * messaged directly has none: its only record is the moment it was handed the work, so a worker that ends its turn
+   * without answering leaves behind nothing any timer would notice. This watches those conversations, asks an idle one
+   * for its status, and reports to the Router. It never cancels a running worker.
+   */
+  readonly watchdog!: WorkerWatchdog
+  /**
+   * The loop guard for the Router's own conversation: it counts repeated tool calls, repeated failures and turns of talk
+   * with no action, and — at most once per Router Session — cancels the spiralling turn and steers a directive that names
+   * the counted evidence. It exists because the model stuck in a loop is the least able to notice it.
+   *
+   * Only the main Session is watched. A worker's silence is the watchdog's concern, and a worker's repeated attempts are its
+   * own assignment's business; interrupting one from here would hide a failure the Router still has to judge.
+   */
+  readonly loopGuard?: LoopGuard
+  /**
    * The managed-Router binding and its project knowledge. Neither exists before the database is open: a host waiting for
    * another process's state directory lock has no store to bind into, and the three managed routes answer 503 there.
    */
@@ -343,20 +363,17 @@ export class Runtime extends Service implements SourceHost {
         persistence: { flush: () => ctx.sessionPersistence.flush(),
           stat: async sessionId => await ctx.sessionPersistence.stat(sessionId as SessionId) },
         /**
-         * The replacement joins the Workspace the Session it replaces runs in, found from that Session's own header
-         * rather than from the process directory: a deployment whose Router sits elsewhere must not stage its new
-         * generation in a folder the person never opened. The Workspace is created for that directory when none covers
-         * it, exactly as opening the directory would; a replaced Session with no `cwd` refuses instead of guessing.
+         * The Workspace the replacement Router joins.
+         *
+         * First choice is the Router's own Workspace (`routerWorkspace`): the person asked for the Router's conversations
+         * and material to live together, and a replacement is the moment that placement is decided — deriving it from the
+         * replaced Session's folder instead meant every generation inherited whatever directory its predecessor happened to
+         * sit in, so the Router could never move to its own place without the same edit being undone by the next refresh.
+         *
+         * Preparation failure must refuse the refresh: silently inheriting the old directory defeats the configured
+         * placement and makes an unavailable target appear to have migrated successfully.
          */
-        workspace: async replacing => {
-          // `workspaceRegistry.list()` is synchronous (an in-memory table), so a failure here is a real refusal rather
-          // than a promise rejection; the try keeps an unavailable registry from breaking the refresh path silently.
-          let listed: readonly { readonly id: string; readonly path: string }[] = []
-          try { listed = ctx.workspaceRegistry.list() } catch { listed = [] }
-          const directory = ctx.agents.get(replacing as SessionId)?.session.header.cwd
-          if (directory === undefined) return undefined
-          return listed.find(item => sameDirectory(item.path, directory)) ?? await ctx.workspaceRegistry.create(directory)
-        },
+        workspace: async () => runtime.sessions?.routerWorkspace(),
         logger: { warn: (message, ...args) => ctx.logger.warn(message, ...args) },
       })
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
@@ -371,10 +388,12 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId: this.masterId, context: ctx,
+      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId: this.masterId,
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'),
+        // Resolve at delivery time: a committed refresh changes the master without rebuilding Sessions.
+        get masterId() { return runtime.masterId },
         lifetime: this.lifetime,
         closing: () => this.closing(), routerStopped: () => routerStopped(store),
         // A managed (project) Router is decorated like the master one, but its authority comes from the registry rather
@@ -387,9 +406,9 @@ export class Runtime extends Service implements SourceHost {
         // what stops it from acting on the project afterwards.
         managedRouterAllowed: sessionId => routers.list().some(identity => identity.sessionId === sessionId),
         environment,
-        // Beside the state directory and outside the project's checkout: the Router talks about the deployment, so its
-        // conversation is not one of the deployment's own source-tree conversations.
-        routerDirectory: () => join(machine.stateDir, 'router-workspace'),
+        // Configured, or beside the state directory and outside the project's checkout: the Router talks about the
+        // deployment, so its conversation is not one of the deployment's own source-tree conversations.
+        routerDirectory: () => machine.routerDir,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       // The failure log exists before the executor, which records into it, and pushes each record to every open panel.
       const stream = this.stream
@@ -443,6 +462,37 @@ export class Runtime extends Service implements SourceHost {
       // events below are what keep it current between thresholds.
       const patrol = this.patrol = new Patrol({ store, effects, health: board.claim('patrol', { state: 'ready', detail: 'Nothing to report' }),
         stopped: () => routerStopped(store), closing: () => this.closing() }, PATROL_DEFAULTS)
+      // The watchdog for conversations the patrol cannot see. Three deliberate choices: `observe` is the real host probe,
+      // bounded by the settings' timeout, so a slow host answers `unknown` and nothing acts on it; `notify` runs inside the
+      // watchdog's own transaction, so a notice and the state change that produced it survive a crash together or not at
+      // all; and `stopped` is the same switch every other Router-bound delivery obeys, so a stopped Router holds the notice.
+      const watchdog = this.watchdog = new WorkerWatchdog({
+        store,
+        observe: async run => {
+          const seen: Probed = await probeAgent({ context: ctx }, run, watchOptions(store.settings()).probeTimeoutMs)
+          return { state: seen.state, ...seen.activeBackground === undefined ? {} : { activeBackground: seen.activeBackground },
+            ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
+            ...seen.answer === undefined ? {} : { answer: seen.answer },
+            ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
+        },
+        send: (run, id, text) => sessions.prompt(run.sessionId, id, text, 'queue'),
+        notify: (run, name, text) => { sessions.routerMessage(name,
+          name.startsWith('worker-answer:') ? text : JSON.stringify({ kind: 'worker_stalled', ...watchedRun(run), detail: text }), run.routerId) },
+        stopped: () => routerStopped(store), closing: () => this.closing(),
+      }, () => watchOptions(store.settings()))
+      // The loop guard: one Router conversation, watched from its own committed events, so a spiral is broken by counted
+      // evidence rather than by the model noticing. It steers through the same `Sessions.prompt` path every other message
+      // takes, so the directive is idempotent per request id and lands in the next turn even after the cancel.
+      this.loopGuard = new LoopGuard({ context: ctx,
+        steer: async (sessionId, text) => {
+          await sessions.prompt(sessionId, key('router-loop-guard', sessionId), text, 'queue')
+          return true
+        },
+         spent: sessionId => store.get(KV.runtime.loopGuardSpent(sessionId)) ?? 0,
+         saveSpent: (sessionId, spent) => { store.set(KV.runtime.loopGuardSpent(sessionId), spent) },
+        record: entry => { ctx.logger.warn('dsh-superagent broke a Router loop: %s (%s×%d, interrupted=%s)', entry.subject,
+          entry.signal, entry.count, String(entry.interrupted)) },
+      })
       // The operator's control over the Router conversation: the stop/start switch, its audit trail, and deletions of the
       // conversations this plugin owns. It reads the switch from the store on every delivery, so a stop takes effect on the
       // next handoff and a start releases what the stop held.
@@ -466,7 +516,17 @@ export class Runtime extends Service implements SourceHost {
           const events = (await runtime.ctx.sessionController.inspect(sessionId as SessionId)).events as readonly Titled[]
           return events.filter(event => event.type === 'session/title').at(-1)?.data?.title ?? ''
         },
-        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } },
+        /**
+         * Register one hand-off for the watchdog. `from` is the conversation's event count when the work was handed
+         * over, which is what makes the run's identity stable: the same hand-off replayed keeps the same id, so the
+         * watchdog's durable record is the same record rather than a second one.
+         */
+        watch: (sessionId, routerId, title, from, over) => {
+          watchdog.track({ id: key(routerId, sessionId, String(from)), sessionId, routerId, title, from, startedAt: Date.now(),
+            ...over?.ticketId === undefined ? {} : { ticketId: over.ticketId },
+            ...over?.expectsAnswer === undefined ? {} : { expectsAnswer: over.expectsAnswer } })
+        } }
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -641,12 +701,14 @@ export class Runtime extends Service implements SourceHost {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       // The Router conversation is the panel's way in, so it exists even while setup blocks dispatch.
       await this.ensureRouterSession()
+      await this.replayRouterTrace()
       return
     }
     this.sessions.install()
     this.executor.install()
     await this.ensureRouterSession()
-    for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
+    await this.replayRouterTrace()
+     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
     this.executor.resume()
@@ -656,7 +718,25 @@ export class Runtime extends Service implements SourceHost {
     // wait there until something else kicked it. Its own first tick is what establishes the baseline, so a
     // restart re-derives the same set and says nothing.
     this.patrol.start()
+    // The loop guard listens last and only to the Router's own committed events: it reads a finished record, so it never has to
+    // guess at state a turn in flight will still change.
+    this.disposers.push(this.ctx.on('session/event', (session, event) => {
+      if (session.id !== this.masterId) return
+      this.loopGuard?.observe(session.id, event)
+    }))
+    // The watchdog starts with the queue too, for the same reason: its notices travel as `relay` rows. It reads its own
+    // durable records, so a restart resumes watching exactly the hand-offs that were still unanswered — nothing is
+    // forgotten by restarting, and nothing is announced twice.
+    this.watchdog.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+  }
+  private async replayRouterTrace(): Promise<void> {
+    try {
+      const history = await this.ctx.sessionController.inspect(this.masterId as SessionId)
+      for (const event of history.events) this.loopGuard?.observe(this.masterId, event, true)
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not replay Router trace: %s', String(error))
+    }
   }
   private httpHost(): HttpHost {
     const runtime = this
@@ -758,6 +838,21 @@ export class Runtime extends Service implements SourceHost {
         const found = events.find(event => event.type === type)
         return { found: found ? JSON.stringify(found).slice(0, 1200) : null }
       },
+      /** The Router's latest action trace, bounded and read-only; the UI can say what is actually being tried and whether help was spent. */
+      routerTrace: () => {
+        const snapshot = runtime.loopGuard?.snapshot(runtime.masterId)
+        const current = snapshot?.current
+        return { sessionId: runtime.masterId,
+          intervention: { spent: snapshot?.spent ?? 0, budget: snapshot?.budget ?? 1, busy: snapshot?.busy ?? false,
+            exhausted: runtime.loopGuard?.exhausted(runtime.masterId) ?? false, retired: snapshot?.retired ?? false },
+          actions: snapshot?.actions.map(action => ({ name: action.name, arguments: action.arguments, done: action.done,
+            ...(action.failure === undefined ? {} : { failure: action.failure }),
+            ...('callId' in action && typeof (action as { callId?: unknown }).callId === 'string' ? { callId: (action as { callId: string }).callId } : {}) })) ?? [],
+          ...(current === undefined ? {} : { current: { name: current.name, arguments: current.arguments, done: current.done,
+            ...(current.failure === undefined ? {} : { failure: current.failure }),
+            ...('callId' in current && typeof (current as { callId?: unknown }).callId === 'string' ? { callId: (current as { callId: string }).callId } : {}) } }),
+          silentTurns: snapshot?.silentTurns ?? 0 }
+      },
       /** Delivers one message into the router conversation; its reply arrives as the conversation runs. A stopped Router
        * holds it in the durable queue instead of waking, and a start hands it over in arrival order. */
       routerSend: async text => {
@@ -783,6 +878,9 @@ export class Runtime extends Service implements SourceHost {
       // The patrol's timer goes first and a tick in flight is waited for: it writes the store and closes
       // nothing itself, but a tick still running while the database closed underneath it would throw.
       await this.patrol?.dispose()
+      // The watchdog's timer and any probe or message in flight go the same way, and for the same reason: a pass that
+      // outlived the database would throw, and a pass that outlived the effect queue would lose its notice.
+      await this.watchdog?.dispose()
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)

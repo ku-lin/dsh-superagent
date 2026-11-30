@@ -48,6 +48,11 @@ export interface HttpHost {
   routerSessions(): Promise<{ masterId: string; items: RouterSessionRow[] }>
   /** The router conversation's last exchanges (newest last). */
   routerChat(limit: number): Promise<{ sessionId: string; items: { role: 'user' | 'assistant'; text: string; dispatched: string[] }[] }>
+  /** Read-only Router Session event fold; the panel's status rows cite these entries, never a re-parsed tool source. */
+  routerTrace(): { sessionId: string
+    actions: readonly { readonly name: string; readonly arguments: string; readonly done: boolean; readonly failure?: string }[]
+    silentTurns: number
+    intervention: { spent: number; budget: number; busy: boolean; exhausted: boolean; retired: boolean } }
   /** Delivers one message into the router conversation. */
   routerSend(text: string): Promise<{ sent: true }>
   /** True when no Source is enabled: nothing can open a Ticket, but the Router still works. */
@@ -62,7 +67,7 @@ export interface HttpHost {
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'routerWorkspace' | 'routerDirectory'>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount' | 'bindingInProgress'>
@@ -94,6 +99,8 @@ export interface HttpHost {
    * the three managed routes answer that the feature is absent instead of throwing during registration.
    */
   readonly managed?: ManagedRouters
+  /** The loop guard watching the current Router conversation: read-only `snapshot` for the panel's status rows. */
+  readonly loopGuard?: Pick<import('./loop-guard.ts').LoopGuard, 'snapshot' | 'exhausted'>
 }
 /**
  * The durable services behind `managed-routers/*`: the registry owns the explicit Router/Project/Session binding and
@@ -298,7 +305,7 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
 const count = z.coerce.number().int().nonnegative()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
-const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
+const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'watch']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 /**
  * A failure report from an external process. Every field the alert is built from is required except the ones a
@@ -446,11 +453,17 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET router-events': () => runtime.routerEventTypes(),
     'GET router-event-sample': ({ query }) => runtime.routerEventSample(query.type ?? 'user/message'),
+    'GET router-workspace': async () => {
+      const workspace = await runtime.sessions.routerWorkspace()
+      if (!workspace) throw new Error('Router Workspace is unavailable')
+      return { id: workspace.id, path: workspace.path ?? runtime.sessions.routerDirectory() }
+    },
     'GET router-sessions': () => runtime.routerSessions(),
     'GET router-chat': async ({ query }) => {
       const limit = Math.min(Math.max(Number(query.limit ?? 40) || 40, 1), 200)
       return runtime.routerChat(limit)
     },
+    'GET router-trace': () => runtime.routerTrace(),
     'POST router-chat': async ({ body }) => {
       const { text } = z.object({ text: z.string().trim().min(1).max(8000) }).strict().parse(await body())
       return runtime.routerSend(text)

@@ -1680,35 +1680,32 @@ it('ignores a job that settled in a conversation no ticket owns', async () => {
   expect(runtime.store.get(KV.runtime.failures) ?? []).toHaveLength(0)
 })
 
-it('refuses the main Session a bash command that runs sleep and a long job wait, as reports arrive by themselves, and no worker', async () => {
+it('refuses the Router shell and job tools outright, and advises the standard main Session about waiting', async () => {
   const bash = (command: string) => ({ name: 'bash', arguments: { command, description: 'x' } })
   const main = guards.get(runtime.masterId)!
+  // A Router routes; it holds no shell and no job control, so every one of these is refused before any advice about
+  // waiting could apply. The refusal names the surface it does have.
+  for (const command of ['sleep 60; echo done', 'gh api repos/acme/widgets/pulls', 'echo "sleep"'])
+    expect(main(bash(command)), command).toMatch(/^This Router routes rather than works/)
+  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toMatch(/^This Router routes rather than works/)
+  // The main Session created before runs under standard, whose shell waits 60 seconds by default: the sleep detection and
+  // the wait advice belong to that preset, and this is where they are exercised.
+  ;(agents.get(runtime.masterId) as unknown as { session: { header: { agentPreset: string } } }).session.header = { agentPreset: 'standard' }
   for (const command of ['sleep 60; echo done', 'cd x && sleep 5', 'gh pr checks 7 || sleep 30', 'echo a\nsleep 90', 'while true; do sleep 30; done',
     '(sleep 5)', '/bin/sleep 240', 'while sleep 30; do gh pr checks 7; done', 'if sleep 5; then gh pr view 7; fi', '{ sleep 60; }', '! sleep 5',
     'nohup sleep 60', 'exec sleep 60', 'time sleep 60', 'until sleep 1; do :; done', 'command sleep 5', 'env sleep 5'])
     expect(main(bash(command)), command).toMatch(/^Reports, follow_up notices, new candidates and a background job's end/)
-  // A command that names sleep as data, not at a command position, runs.
+  // A command that names sleep as data, not at a command position, is not detected as a wait.
   for (const command of ['gh api repos/acme/widgets/pulls', 'echo "sleep"', 'grep sleep file', 'sleeper --help', 'command -v sleep'])
-    expect(main(bash(command)), command).toBeUndefined()
+    expect(main(bash(command)) ?? '', command).not.toMatch(/^Reports, follow_up notices/)
   // A command that asks to hold the step longer than 30 seconds, however it waits, under any preset.
   const timed = (command: string, args: { timeoutMs?: number; run_in_background?: boolean } = {}) =>
     ({ name: 'bash', arguments: { command, description: 'x', ...args } })
   expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 120_000 }))).toMatch(/^Reports/)
   expect(main(timed("python3 -c 'import time;time.sleep(240)'", { timeoutMs: 600_000 }))).toMatch(/^Reports/)
   expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
-  // Under the router preset, the shell moves a command without a timeout to a background job after 5 seconds, and a job
-  // wait without one ends after 5 seconds too; a longer job wait waits for nothing that arrives that way.
-  expect(main(timed('gh pr checks 7 --watch'))).toBeUndefined()
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toBeUndefined()
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 30_000 } })).toMatch(/^Reports/)
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
-  expect(main({ name: 'job_output', arguments: { job_id: 'j' } })).toBeUndefined()
-  // A main Session created before runs under standard, whose shell waits 60 seconds by default and whose job waits last 30:
-  // a command without a timeout runs in the background or names one, and a job wait names one.
-  ;(agents.get(runtime.masterId) as unknown as { session: { header: { agentPreset: string } } }).session.header = { agentPreset: 'standard' }
   expect(main(timed('gh pr checks 7 --watch'))).toMatch(/^This shell waits up to 60 seconds by default: pass timeoutMs of at most 30000/)
   expect(main(timed('gh pr checks 7 --watch', { run_in_background: true }))).toBeUndefined()
-  expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toMatch(/^Reports/)
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
   // A worker waits for its own work as it needs.
@@ -1961,9 +1958,11 @@ it('reads the main Session\'s preset from a registry with or without presetForSe
   let main = await guard({ select: vi.fn() }, { stateOf: vi.fn((_session: unknown, key: string) => key === 'agentPreset' ? 'standard' : undefined) })
   expect(main(route)).toBeUndefined()
   expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
-  // Without the projection either, the preset it was created with counts: the router preset.
+  // Without the projection either, the preset it was created with counts: the router preset, whose surface has no shell —
+  // so the command is refused as not the Router's own tool rather than advised about a wait.
   main = await guard({ select: vi.fn() })
-  expect([main(route), main(watch)]).toEqual([undefined, undefined])
+  expect(main(route)).toBeUndefined()
+  expect(main(watch)).toMatch(/^This Router routes rather than works/)
   // The registry says standard though the Session was created with the router preset: standard's caps apply.
   main = await guard({ select: vi.fn(), presetForSession: () => 'standard' })
   expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
@@ -1978,10 +1977,10 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(guards.get(sessionId)!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  // The router DENIES the profile's tools and the preset's own tools rather than allow-listing a fixed set: a mounted
-  // module's tools sit above the preset generation, so they stay visible without being named and without going stale when
-  // a module is swapped. This double projects no schemas, so the derived list is empty and nothing is masked.
-  expect(restricts.get(runtime.masterId)).toEqual([{ deny: [] }])
+  // The router keeps a closed ALLOW-list — its own `ROUTER_TOOLS` plus the tools it registers itself — so a profile tool or a
+  // module mounted later can never join its surface. This double projects no schemas, so the retained names are the three
+  // it always keeps and the mask admits nothing else.
+  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'read', 'read_image'] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
@@ -2209,7 +2208,7 @@ describe('the Router conversation keeps its own Workspace', () => {
     expect(created).toContain(wanted)
     expect(existsSync(wanted)).toBe(true)
     // The same directory is what the route hands the client, so a row's `cwd` can be recognised as already at home.
-    expect(fresh.sessions.routerDirectory()).toBe(wanted)
+    expect(fresh.sessions.routerDirectory().replaceAll('\\', '/').toLowerCase()).toBe(wanted.replaceAll('\\', '/').toLowerCase())
   })
 
   it('reuses a Router Workspace the host already has instead of registering a second one', async () => {

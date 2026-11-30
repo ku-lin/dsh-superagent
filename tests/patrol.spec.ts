@@ -68,6 +68,27 @@ describe('findings', () => {
     expect(relaunched.map(item => item.key)).toEqual([`long-run:ticket-1:${now - at(90)}`])
   })
 
+  it('reports a worker whose Executor-written waiting report stands for a silent end', () => {
+    // The false negative this covers was the worst kind: the record that proves the worker said nothing was itself
+    // exempting it. A turn that ends with no report makes the Executor write `waiting`, and `waiting` means "waiting on
+    // something else on purpose" to every other rule here — so the quietest stop produced no finding at all.
+    const silent = findings({ workers: [worker({ lastReportMs: now - at(30), state: 'waiting', expectsReports: false, unreported: true })] }, options, now)
+    expect(silent.map(item => item.key)).toEqual([`unreported:ticket-1:${now - at(30)}`])
+    expect(silent[0]?.text).toContain('without reporting anything')
+    // It says the worker is reachable, because that is the difference between this and a stall: it is idle, so a status
+    // request is the cheap first move.
+    expect(silent[0]?.text).toContain('idle and reachable')
+    expect(silent[0]?.text).not.toMatch(/stuck|broken|failed to/i)
+  })
+
+  it('stays quiet about a waiting report the worker wrote itself, and about a silent end still inside its grace', () => {
+    // A deliberate hand-off must keep its exemption: the same state, without the Executor's mark, is not a silence.
+    const handedOff = findings({ workers: [worker({ lastReportMs: now - at(30), state: 'waiting', expectsReports: false })] }, options, now)
+    expect(handedOff).toEqual([])
+    const fresh = findings({ workers: [worker({ lastReportMs: now - at(2), state: 'waiting', expectsReports: false, unreported: true })] }, options, now)
+    expect(fresh).toEqual([])
+  })
+
   it('gives each open question its own key, and no key before the grace period', () => {
     // Concatenating ids meant answering one question changed the key and re-announced the others.
     const fresh = findings({ ...empty, waiting: [{ ticket: 't1', id: 'a1', question: 'which db', since: now - at(5) }] }, options, now)

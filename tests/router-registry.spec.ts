@@ -38,7 +38,7 @@ it('rolls back pointer and archive together on failure and allows abort without 
  r.abort(prep.id); expect(r.read('r1', 's1').identity.sessionId).toBe('s1')
  expect(() => r.commit(prep.id, [wrong], 'state', prep.nextSessionId)).toThrow('verified')
 })
-it('protects the live, staged and unarchived Sessions, and releases an archived one a refresh replaced', () => {
+it('protects every Router generation, including an archived predecessor after refresh', () => {
  const { registry: r, knowledge: k } = open()
  const prep = r.prepare('r1', 's1', 1)
  // Live generation, staged replacement and a history-only Session with no archive all stay protected.
@@ -46,10 +46,10 @@ it('protects the live, staged and unarchived Sessions, and releases an archived 
  expect(r.protectsSession(prep.nextSessionId)).toBe(true)
  expect(r.protectsSession('s2')).toBe(true)
  expect(r.successorOf('s1')).toBeUndefined()
- // Committing the archive is what releases the old generation.
+ // An archive preserves provenance; it never authorizes deleting the original conversation.
  const next = r.commit(prep.id, [{ projectId: 'p1', sessionId: 's1', sourceId: 'events:1-9', raw: 'archived text' }], 'state', prep.nextSessionId)
  expect(r.successorOf('s1')).toMatchObject({ sessionId: next.sessionId, generation: 2 })
- expect(r.protectsSession('s1')).toBe(false)
+ expect(r.protectsSession('s1')).toBe(true)
  expect(r.protectsSession(next.sessionId)).toBe(true)
  // Another Router's Sessions are unaffected by this release.
  expect(r.protectsSession('s2')).toBe(true)

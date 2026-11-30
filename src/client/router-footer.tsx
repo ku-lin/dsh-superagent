@@ -46,14 +46,26 @@ export function RouterFooterAction({ t, wide = true, openSession, openPanel }: R
     return () => { live = false; clearInterval(timer) }
   }, [])
   const label = t('routerFooterOpen')
-  return <button type="button" className="dt-footer-router" title={label} aria-label={label}
-    onClick={() => { if (masterId === undefined) openPanel(); else openSession(masterId) }}>
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25"
-      strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-      <circle cx="3.1" cy="8" r="1.6" /><circle cx="12.9" cy="3.6" r="1.6" /><circle cx="12.9" cy="12.4" r="1.6" />
-      <path d="M4.7 8h2.6" /><path d="M7.3 8 11.3 4.6" /><path d="M7.3 8l4 3.4" />
-    </svg>
-    {/* Collapsed to the rail there is no room for text, and the label stays on the title/aria-label. */}
-    {wide ? <span className="dt-footer-router-text">{label}</span> : null}
-  </button>
+  const workspaceLabel = t('routerFooterWorkspace')
+  const openWorkspaceHere = (): void => { openPanel() }
+  return <div className="dt-footer-router-group">
+    <button type="button" className="dt-footer-router" title={label} aria-label={label}
+      onClick={() => {
+        if (masterId === undefined) { openPanel(); return }
+        openSession(masterId)
+      }}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+        <circle cx="3.1" cy="8" r="1.6" /><circle cx="12.9" cy="3.6" r="1.6" /><circle cx="12.9" cy="12.4" r="1.6" />
+        <path d="M4.7 8h2.6" /><path d="M7.3 8 11.3 4.6" /><path d="M7.3 8l4 3.4" />
+      </svg>
+      {wide ? <span className="dt-footer-router-text">{label}</span> : null}
+    </button>
+    <button type="button" className="dt-footer-router dt-footer-workspace" title={workspaceLabel} aria-label={workspaceLabel}
+      onClick={openWorkspaceHere}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+        <path d="M2 4.5h4l1.5 1.7H14v6.8H2z" /><path d="M2 4.5V3h4l1.5 1.5" />
+      </svg>
+      {wide ? <span className="dt-footer-router-text">{workspaceLabel}</span> : null}
+    </button>
+  </div>
 }

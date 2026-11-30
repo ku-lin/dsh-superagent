@@ -189,6 +189,30 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 5. 点击该行，**以页头标题**判断会话是否切换；不要用 `[data-session-id]`，那是 Router 分组自己的行。
 6. 对一个受管 Router 点"归档并刷新"，确认归档成功才切换代际；失败时旧会话与其记录都保留。
 
+## 待办：worker 的工作区归属可配置（AC11）
+
+**要求**：worker 会话创建时落在哪个工作区，必须可配置，不能是代码里写死的 `process.cwd()` 或"包含工单目录的那个工作区"；当前应指向 `dsh_work_space`。
+
+**为什么**：`executionRoot()` 默认是 `<stateDir>/work`，而 stateDir 通常就落在部署仓库里，于是每个 worker 都被记进部署自身的仓库工作区，和项目自己的会话混在一起。实测证据：worker `worker-3e7503559090ac72f7c4d26f95654fee` 与 `worker-a7ef0ab406893d03e711847088c44fa9` 的 `session.v4.jsonl.zstd` 首行 header 都是 `cwd = S:\deepseek_harness`，而它们的工单目录是 `S:\deepseek_harness\.dsh\work\worker-demo-3e750355`。
+
+**现状**：已在 `executor.workspace` 实现（面板：设置 → Superagent → 执行 →「Worker 会话的工作区」），空值保持旧行为。两条创建路径都覆盖：Ticket worker（`ensureWorker`）与 Router 直开的普通会话（`createDirectWorker`，显式 `directory` 优先）。
+
+**目标已定**：`S:\share\dsh_work_place`（注册表标题 `dsh_work_place`，44 个会话）。用户口中的 `dsh_work_space` 即此工作区；`dsh_superagent`（`S:\share\dsh_work_place\dsh_superagent`）是另一条要求里专用放「Router 修改与更新对话」的迁移目标，**不是** worker 的去处，两者不混。已核实该目录存在且已登记，无需新建。
+
+**写入路径**：经与管理面板相同的一条严格校验路径写入（`PUT settings/executor`，`revision` 乐观锁，`ExecutorConfigSchema` 解析），相对路径仍被拒（HTTP 400 `Invalid settings: workspace`）。**生产 3080 的配置尚未写入该值**——不改 3080，待宿主自然重启后由使用者在面板确认写入。
+
+**实测证据（隔离实例：另端口 3099、独立 DSH_HOME，未动 3080）**：
+
+| 工单目录 | `executor.workspace` | worker `header.cwd` | 注册表归属 |
+| --- | --- | --- | --- |
+| `…\state\work\verify-worker-workspace` | `S:/share/dsh_work_place` | `S:\share\dsh_work_place` | `dsh_work_place` |
+| `S:\share\_dsh_verify_final\worker-final`（**在配置值之外**） | `S:/share/dsh_work_place` | `S:\share\dsh_work_place` | `dsh_work_place` |
+| `S:\share\_dsh_verify_third\worker-third` | 空 | `S:\share\_dsh_verify_third\worker-third` | `worker-third` |
+
+第二行是关键对照：工单目录在配置值之外，worker 仍落在配置值，说明设置真的生效而不是巧合。第三行证明空值仍回退旧规则（包含工单目录的那个工作区）。三条 worker 的 header 均为 `origin: null`、`parentSession: null`、`delegationDepth: 0`、`agentPreset: dsh-superagent-worker`。
+
+**复验**：在管理页把该字段填成目标目录 → 新建一个工单 → 用 `node scripts/session-header.mjs <session-dir>` 读新 worker 的 `session.v4.jsonl.zstd` 首行 `cwd`，应为该目录，且该 `sessionId` 出现在 `workspace.json` 中该工作区的 `sessionIds` 里。要证明回退仍有效，把字段清空再跑一个工单，其 `cwd` 应回到包含工单目录的那个工作区。
+
 ## 被推翻的结论（勿重犯）
 
 - **"`tools.restrict({ allow })` 会屏蔽插件自己的 scoped 工具"** —— 半错，曾在本轮被错用到模块工具上。`restrict` 只收窄作用域**继承**来的工具面，**本层** scoped 注册仍然可见（派工工具因此还在）；但模块工具注册在会话层的**上层**（`[session, generation, module]`），属于"继承"一侧，会被 `allow` 白名单整体挡住。所以"scoped 注册不受影响"只对会话自己注册的工具成立。

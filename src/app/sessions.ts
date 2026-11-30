@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
-import { scopeChainOf, scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
+import { scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import { mkdir, realpath, stat } from 'node:fs/promises'
@@ -21,6 +21,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { ROUTER_PRESET, WORKER_PRESET } from './router-sessions.ts'
+import { filterAllowedTools, roleCardById, type RoleCard } from './role-cards.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /**
@@ -89,7 +90,8 @@ export interface SessionsHost {
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
-  readonly masterId: string
+  /** Read at delivery time so notices follow the committed Router generation. */
+  get masterId(): string
   /** Server-authoritative project Router binding; absent keeps the legacy single Router behavior. */
   managedRouter?(sessionId: string): { projectId: string; summary: string } | undefined
   /** Rechecked at execution time, including for an Agent decorated before a refresh. */
@@ -164,57 +166,43 @@ const ROUTER_TOOLS = ['skill', 'read', 'read_image']
  * they stay visible in a scope that restricts them. The guard below runs per execution and covers every registration.
  */
 const ROUTER_FORBIDDEN = ['subagent', 'subagent_fork', 'workflow', 'delegate', 'spawn_teammate'] as const
-/** The reserved PTC presentation transport, which `restrict` refuses to name and which is never a module tool. */
-const RUN_CODE = 'run_code'
+
+/** A role card is opt-in and bound to a durable direct-worker record. */
+function cardAllows(card: RoleCard | undefined, name: string): boolean {
+  return card === undefined || filterAllowedTools(card, [name]).includes(name)
+}
 /**
- * Tool names a Router must NOT inherit, so a mounted module's tools can reach it without widening the boundary.
+ * The tools a Router inherits, so its surface is a closed set rather than "everything except a list".
  *
- * `restrict` masks everything a Session INHERITS, so superagent's flat `ROUTER_TOOLS` allow-list hid every tool a
- * mounted module contributed — the module layer measured exactly that as `reached-but-policy-denied`. The tools were
- * always reachable; only the mask was wrong.
+ * `restrict` masks what a Session INHERITS. An allow-list is therefore the only form that stays correct while the profile
+ * changes: anything not named here is hidden, including a tool whose module is mounted later. A deny-list cannot do that —
+ * it only hides what it names at decoration time, so a module mounted mid-conversation adds its whole catalogue, which the
+ * client reports as a "工具更新" and the Router then has to choose from.
  *
- * A deny-list is used rather than an allow-list naming the module's tools, because the set to hide does not depend on
- * WHICH module is mounted. `dsh-module-layer` emits no `tools/change`, so anything computed once at decoration time and
- * naming module tools goes stale: switching `ctf` → `forensics` left the `ctf` names admitted and the `forensics`
- * names hidden. This list only ever names what must stay out, so a module mounted or swapped later is visible
- * immediately, with nothing to recompute.
- *
- * Both terms come from layers at or BELOW the preset generation, which is precisely why no module can appear in them:
- * - the global layer, so no profile-wide tool (`bash`, `write`, `subagent`…) is ever reachable;
- * - the generation's OWN contribution (`schemas(generation) \ schemas(parent(generation))`), so a preset's own tools
- *   stay as restricted as they were — but `ROUTER_TOOLS` inside it is spared, since the Router keeps those.
- * A module layer sits ABOVE the generation in `[session, generation, module, …]`, so it is never subtracted.
+ * Only the profile's own names are filtered by presence: naming one the profile lacks makes `restrict` throw and leaves the
+ * Router undecorated. A Session's OWN registrations (`orchestrator_*`) are not inherited and are never masked, so they need
+ * no entry here.
  *
  * @param tools - the tool registry (`ctx.tools`).
  * @param agent - the Router's scope key (the Agent object, which DSH also uses as the scope key).
- * @returns the names to deny; never names a module tool.
+ * @returns the inherited names the Router may keep.
  */
-function routerDeniedTools(tools: { schemas(scope?: ScopeKey): { name: string }[] }, agent: ScopeKey): string[] {
-  // A host without schema projection denies nothing extra, so the Router keeps `ROUTER_TOOLS` and its own registrations
-  // exactly as before instead of losing tools to a derivation it cannot perform.
-  if (typeof tools.schemas !== 'function') return []
-  const names = (scope: ScopeKey | undefined): Set<string> => new Set(tools.schemas(scope).map(schema => schema.name))
-  const denied = new Set<string>(names(undefined))
-  // Index 1 of `[session, generation, module, …]`: the preset's generation, whose own tools the Router must not gain.
-  const generation = scopeChainOf(agent)[1]
-  if (generation !== undefined) {
-    const above = names(generation)
-    const below = names(scopeParentOf(generation))
-    for (const name of above) if (!below.has(name)) denied.add(name)
-  }
-  for (const name of ROUTER_TOOLS) denied.delete(name)
-  // `restrict` refuses to name the reserved PTC transport at all, and under PTC mode it is present in the global view this
-  // derivation read, so it has to be dropped here or the whole restriction throws and the Session goes undecorated.
-  denied.delete(RUN_CODE)
-  return [...denied].sort()
+function routerAllowedTools(tools: { get(name: string, scope?: ScopeKey): unknown }, agent: ScopeKey): string[] {
+  const parent = scopeParentOf(agent)
+  return ROUTER_TOOLS.filter(name => {
+    try { return tools.get(name, parent) !== undefined } catch { return false }
+  })
 }
 /**
- * The Router's deny list, exposed for the test that pins the scope-chain interaction.
+ * The Router's allowed list, exposed for the test that pins the scope-chain interaction.
  * @param tools - the tool registry.
  * @param agent - the Router's scope key.
- * @returns the names a Router must not inherit.
+ * @returns the inherited names a Router may keep.
  */
-export const routerDeniedToolsForTest = routerDeniedTools
+export const routerAllowedToolsForTest = routerAllowedTools
+/** What a Router is told when it reaches for a tool that is not its own: its surface is the routing set only. */
+const ROUTE_NOT_YOUR_TOOL = 'This Router routes rather than works: it may only use its own orchestrator_* tools, '
+  + 'plus skill, read and read_image. A mounted module\'s tools belong to the worker that was given that work.'
 /** What a Router is told when it reaches for delegation: the route that keeps the work manageable. */
 const ROUTE_NOT_DELEGATE = 'This Router dispatches work instead of spawning it: call orchestrator_worker_create to open '
   + 'an ordinary worker conversation, orchestrator_worker_message to talk to an existing one, or orchestrator_route '
@@ -411,9 +399,40 @@ export class Sessions {
     try { listed = [...await this.ctx.workspaceRegistry.list()] } catch { listed = [] }
     return nearestWorkspace(listed, wanted) ?? await this.ctx.workspaceRegistry.create(wanted)
   }
-  /** Ensures a worker Session inside the Workspace for `directory`, so the conversation sits where its work is. */
+  /**
+   * The Workspace every worker Session joins: the Executor's configured `workspace` directory, exactly.
+   *
+   * Membership is exact — a Workspace accounts for a Session only when the Session's stored `cwd` equals the
+   * Workspace's `path` — so this resolves an exact match rather than the deepest containing one. That is the point of
+   * the setting: a configured directory has to be its own Workspace, or its Workers would be filed under whichever
+   * ancestor the registry happens to hold (typically the deployment's checkout). Creating it is the same act as a
+   * person opening that directory, and it is idempotent: a path the registry already holds answers its existing record.
+   * @param directory - the configured directory; already absolute, as the settings schema requires.
+   * @returns the existing or newly registered Workspace.
+   */
+  private async configuredWorkerWorkspace(directory: string): Promise<{ id: string; path?: string }> {
+    const wanted = await canonicalPath(directory)
+    // A configured directory may not exist yet; creating it is what opening it in the client would do, and the Worker
+    // Session cannot run in a directory that is not there.
+    try { await mkdir(wanted, { recursive: true }) }
+    catch (error) { this.ctx.logger.warn('dsh-superagent could not create the configured worker workspace directory: %s', String(error)) }
+    let listed: readonly { id: string; path?: string }[] = []
+    try { listed = [...await this.ctx.workspaceRegistry.list()] } catch { /* A host that cannot list still gets it registered below. */ }
+    const exact = listed.find(item => item.path !== undefined && samePath(item.path, wanted))
+    return exact ?? await this.ctx.workspaceRegistry.create(wanted)
+  }
+  /**
+   * Ensures a worker Session inside the Workspace its conversation belongs to, so the conversation sits where its work is.
+   *
+   * When the Executor names a `workspace` directory, every Worker joins that one, so Workers are no longer scattered by
+   * ticket and no longer land in the deployment's own checkout. With the setting empty this is the legacy rule: the
+   * Workspace that contains the ticket's directory.
+   */
   async ensureWorker(id: string, title: string, directory: string): Promise<Agent> {
-    const workspace = await this.workspaceFor(directory)
+    const configured = this.host.store.settings().executor.workspace
+    const workspace = configured === ''
+      ? await this.workspaceFor(directory)
+      : await this.configuredWorkerWorkspace(configured)
     return this.ensure(id, title, 'worker', workspace.id)
   }
   /**
@@ -461,23 +480,58 @@ export class Sessions {
   }
   private readonly directLaunches = new Map<string, Promise<{ agent: Agent; from: number; replayed: boolean }>>()
 
+  /** Find the opt-in role card bound to a direct worker, including after a restart. */
+  private roleCardForSession(sessionId: string): RoleCard | undefined {
+    for (const name of this.host.store.keys(KV.sessions.directWorker)) {
+      const state = this.host.store.get(name as ReturnType<typeof KV.sessions.directWorker>)
+      if ((state?.sessionId === sessionId || state?.requestedId === sessionId) && state.roleCardId !== undefined) {
+        const card = roleCardById(state.roleCardId)
+        if (state.roleCardVersion !== card.version || state.roleCardGeneration !== 1) throw new Error('Stale role-card binding; create a new worker')
+        return card
+      }
+    }
+    return undefined
+  }
+
   /** Open a normal conversation without entering the ticket executor or inheriting Router authority. */
-  async createDirectWorker(router: Agent, input: { request_id: string; title: string; directory?: string | undefined; text: string }) {
-    const directory = input.directory ?? router.session.header.cwd
+  async createDirectWorker(router: Agent, input: {
+    request_id: string
+    title: string
+    directory?: string | undefined
+    text: string
+    role_card_id?: string | undefined
+  }) {
+    const roleCard = input.role_card_id === undefined ? undefined : roleCardById(input.role_card_id)
+    // An explicit directory is the person's choice and wins; then the Executor's configured Workers' Workspace, so a
+    // Router-started conversation lands with the rest; then the Router's own workspace, which is the legacy rule.
+    // Empty means unset at every step, so these are `||` rather than `??`.
+    const configured = this.host.store.settings().executor.workspace
+    const directory = input.directory || configured || router.session.header.cwd
     if (!directory || !isAbsolute(directory)) throw new Error('Provide an absolute working directory or open the Router in a workspace')
+    // A directory this setting names is the configuration's, not the caller's, so it is created rather than refused:
+    // a worker cannot run in a directory that is not there, and the Router is not the one who mistyped it.
+    if (!input.directory && configured) {
+      try { await mkdir(configured, { recursive: true }) }
+      catch (error) { this.ctx.logger.warn('dsh-superagent could not create the configured worker workspace directory: %s', String(error)) }
+    }
     const request = key(router.id, input.request_id)
     const record = KV.sessions.directWorker(request)
-    const signature = key(directory, input.title, input.text)
+    // Bind the card identity into idempotency. A retry may not silently change the worker's authority.
+    const signature = key(directory, input.title, input.text, roleCard?.id ?? '', roleCard?.version ?? '')
+    const roleCardGeneration = roleCard === undefined ? undefined : 1
     const pending = this.directLaunches.get(request)
     if (pending) {
       // Check the durable signature even if a concurrent caller is still resolving the workspace.
       const result = await pending
-      if (this.host.store.get(record)?.signature !== signature) throw new Error('This request_id already names a different task')
+       const existing = this.host.store.get(record)
+       if (existing?.signature !== signature || existing?.roleCardId !== roleCard?.id || existing?.roleCardVersion !== roleCard?.version)
+         throw new Error('This request_id already names a different task or role card')
       return { ...result, replayed: true }
     }
     const launch = async () => {
       let state = this.host.store.get(record)
-      if (state && state.signature !== signature) throw new Error('This request_id already names a different task')
+       if (state && (state.signature !== signature || state.roleCardId !== roleCard?.id || state.roleCardVersion !== roleCard?.version))
+         throw new Error('This request_id already names a different task or role card')
       if (!state) {
         // The person names a directory, so a missing one is their mistake to correct: report it as that, not as the
         // native `ENOENT` a bare realpath would throw into the Router's reply.
@@ -486,7 +540,7 @@ export class Sessions {
         if (!(await stat(path)).isDirectory()) throw new Error(`The working directory is not a directory: ${directory}`)
         const registry = this.ctx.workspaceRegistry
         const workspace = (await registry.list()).find(item => samePath(item.path, path)) ?? await registry.create(path)
-        state = { signature, requestedId: `session-${randomUUID()}`, workspaceId: workspace.id }
+       state = { signature, requestedId: `session-${randomUUID()}`, workspaceId: workspace.id, ...(roleCard ? { roleCardId: roleCard.id, roleCardVersion: roleCard.version, roleCardGeneration } : {}) }
         this.host.store.set(record, state)
       }
       if (!state.sessionId) {
@@ -503,9 +557,17 @@ export class Sessions {
       const resolved = await this.ctx.sessionController.resolveAgent(state.sessionId as SessionId)
       if ('error' in resolved) throw resolved.error
       const agent = resolved.agent
+      if (roleCard) {
+        const bound = this.roleCardForSession(agent.id)
+        if (!bound || bound.version !== roleCard.version) throw new Error('Role-card binding not found for resolved worker')
+        await this.decorate(agent)
+      }
       if (agent.id === router.id || agent.session.header.origin === 'subagent' || agent.session.header.parentSession != null)
         throw new Error('The host did not return an independent worker conversation')
-      const from = agent.session.snapshotEvents().length
+      // Persist the original watch boundary before delivery. A retried request must not open a fresh recovery budget
+      // simply because the worker has appended events since its first launch. Legacy delivered records start at zero.
+      const from = state.from ?? (state.delivered ? 0 : agent.session.snapshotEvents().length)
+      if (state.from === undefined) { state = { ...state, from }; this.host.store.set(record, state) }
       const replayed = state.delivered === true
       if (!replayed) {
         await this.name(agent, input.title)
@@ -658,14 +720,57 @@ export class Sessions {
     const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
+  /** Opt-in direct workers have no Ticket and must never register main/router tools. */
+  private decorateDirectRole(agent: Agent, card: RoleCard): void {
+    const disposers: (() => void)[] = []
+    try {
+      const parent = scopeParentOf(agent)
+      const allow = card.allowed_tools.filter(name => {
+        try { return cardAllows(card, name) && agent.ctx.tools.get(name, parent) !== undefined } catch { return false }
+      })
+      disposers.push(agent.ctx.tools.presentAs('native'))
+      disposers.push(agent.ctx.tools.restrict({ allow }))
+      disposers.push(agent.ctx.tools.guard(execution => {
+        const current = this.roleCardForSession(agent.id)
+        return !current || current.version !== card.version || !cardAllows(current, execution.name)
+          ? 'Tool is outside the bound role-card capability set' : undefined
+      }))
+      // Own-layer registrations bypass inherited masks: refuse delivery rather than claim isolation.
+      const leaked = agent.ctx.tools.schemas(agent).filter(tool => !cardAllows(card, tool.name))
+      if (leaked.length) throw new Error(`Role-card isolation unavailable for local tools: ${leaked.map(t => t.name).join(', ')}`)
+      // A plugin can register a new own-layer tool later. Recheck after other pre-step
+      // middleware, before admitting any model request; a call guard alone saves no schema tokens.
+      disposers.push(this.ctx.on('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        if (payload.agent !== agent || decision.kind === 'reject') return decision
+        try {
+          const current = this.roleCardForSession(agent.id)
+          if (!current || current.version !== card.version
+            || agent.ctx.tools.schemas(agent).some(tool => !cardAllows(current, tool.name))) return { kind: 'reject' as const }
+        } catch { return { kind: 'reject' as const } }
+        return decision
+      }))
+      disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-role-card', order: 9999,
+        interpolate: false, text: JSON.stringify(card) }))
+      this.bindings.set(agent, { disposers })
+    } catch (error) {
+      for (const dispose of disposers.reverse()) dispose()
+      throw error
+    }
+  }
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
     const projectRouter = host.managedRouter?.(agent.id)
     // Manually selecting Router in the conversation picker must install dispatch tools and execution guards too.
     const master = agent.id === host.masterId || projectRouter !== undefined || this.routed(agent)
-    const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent); return }
+     const ticket = master ? undefined : this.ticketOf(agent)
+     const roleCard = master ? undefined : this.roleCardForSession(agent.id)
+     if (!master && !ticket) {
+        if (roleCard) this.decorateDirectRole(agent, roleCard)
+        else this.limitSubagent(agent)
+        return
+      }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -693,29 +798,39 @@ export class Sessions {
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
-    const toolset = host.tools(agent, ticket)
-    for (const tool of toolset) register(tool.name, tool.description, tool.schema, tool.execute)
+     const rawToolset = host.tools(agent, ticket)
+     // Filter before registration: the model never receives tools outside the explicit card.
+     const toolset = roleCard === undefined ? rawToolset : rawToolset.filter(tool => cardAllows(roleCard, tool.name))
+     for (const tool of toolset) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      // The Router denies the profile's own tools and the preset's own tools, and keeps `ROUTER_TOOLS` plus its own
-      // `orchestrator_*` registrations. Everything a mounted module contributes sits ABOVE the preset generation, so it is
-      // inherited and visible without being named here — which is the fix: a deny-list cannot go stale when a module is
-      // mounted or swapped, and `dsh-module-layer` emits no `tools/change` to recompute an allow-list on.
-      //
-      // Every name here came from this scope's own view, so `restrict` — which validates names against exactly that view —
-      // accepts the whole list.
-      binding.disposers.push(agent.ctx.tools.restrict({ deny: routerDeniedTools(agent.ctx.tools, agent) }),
-        agent.ctx.tools.guard(execution => {
+      // The Router keeps `ROUTER_TOOLS` plus its own `orchestrator_*` registrations and nothing else: not the profile's
+      // tools, not the preset's, and not a mounted module's catalogue. An ALLOW-list is what keeps that true for tools
+      // that arrive later — a deny-list only names what exists at decoration time, so a module mounted mid-conversation
+      // added its whole catalogue and the client showed it as a "工具更新".
+      const ownTools = new Set(toolset.map(tool => tool.name))
+      try {
+        binding.disposers.push(agent.ctx.tools.restrict({ allow: routerAllowedTools(agent.ctx.tools, agent) }))
+      } catch (error) {
+        // A refused restriction must not cost the Router its whole decoration: the execution guard below still enforces
+        // the same boundary per call, so the surface stays correct even when the mask cannot be installed.
+        this.ctx.logger.warn('dsh-superagent could not mask the Router tool surface: %s', String(error))
+      }
+      binding.disposers.push(agent.ctx.tools.guard(execution => {
           // A managed Router's authority can be revoked by a committed refresh while this Agent object is still alive.
           if (projectRouter !== undefined && host.managedRouterAllowed?.(agent.id) === false)
             return 'This Router Session has been replaced by a refresh; continue in the new Session'
           // Delegation is refused by execution, not by the allow-list: `restrict` cannot mask a scope-registered tool,
           // and a Router that spawns children works outside the ticket pipeline this plugin exists to keep.
           if ((ROUTER_FORBIDDEN as readonly string[]).includes(execution.name)) return ROUTE_NOT_DELEGATE
+          // The mask above is computed once, so a module mounted afterwards would otherwise become reachable. This check
+          // is by name and runs per execution, so the Router's surface stays its own dispatch tools whatever is mounted.
+          if (this.routed(agent) && !ownTools.has(execution.name)
+            && !(ROUTER_TOOLS as readonly string[]).includes(execution.name)) return ROUTE_NOT_YOUR_TOOL
           return noWait(execution, () => this.routed(agent))
         }))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
-      binding.disposers.push(...this.workOnly(agent, ticket!.id))
+      binding.disposers.push(...this.workOnly(agent, ticket!.id, roleCard))
     }
   }
   /**
@@ -747,10 +862,10 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
-  private workOnly(agent: Agent, ticketId: string): (() => void)[] {
+  private workOnly(agent: Agent, ticketId: string, roleCard?: RoleCard): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent) && cardAllows(roleCard, name))
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined

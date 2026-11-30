@@ -59,9 +59,20 @@ export interface Api {
    * preset registry composed it).
    */
   'GET router-sessions': { response: { masterId: string; items: RouterSessionRow[] } }
+   /** The host-owned Workspace containing Router conversations, for direct navigation from the sidebar. */
+   'GET router-workspace': { response: { id: string; path: string } }
   /** The permanent router conversation: its last exchanges, and the route that speaks into it. `queued` marks a message a
    * stopped Router holds instead of delivering. */
   'GET router-chat': { query?: { limit?: number }; response: { sessionId: string; items: { role: 'user' | 'assistant'; text: string; dispatched: string[] }[] } }
+  /** The Router's current visual trace: bounded, event-backed data, never a re-rendered Python or tool source listing. */
+  'GET router-trace': { response: {
+    sessionId: string
+    intervention: { spent: number; budget: number; busy: boolean; exhausted: boolean; retired: boolean }
+    current?: { name: string; arguments: string; done: boolean; failure?: string }
+    actions: readonly { name: string; arguments: string; done: boolean; failure?: string }[]
+    silentTurns: number
+  } }
+  /** Delivers one message into the router conversation. */
   'POST router-chat': { body: { text: string }; response: { sent: true; queued?: true } }
   /** Stop the Router: its conversation keeps its history, and further messages wait in the queue. Tickets keep running. */
   'POST router/stop': { body: { reason?: string }; response: RouterSwitch }

@@ -222,7 +222,10 @@ export class Patrol {
           runningSinceMs: running ? at(running.startedAt) || at(ticket.updatedAt) || now : 0,
           // Only a running assignment with no report yet, or a `progress` one, is expected to keep
           // reporting. Anything else is waiting on a person or a Source and is covered by that finding.
-          expectsReports: running !== undefined && (report === undefined || !WAITING.has(report.state)) })
+          expectsReports: running !== undefined && (report === undefined || !WAITING.has(report.state)),
+          // A `waiting` report the Executor wrote for a turn that ended with nothing is a silence, not a hand-off: the
+          // `waiting` exemption above must not swallow it, or the quietest failure becomes the one never reported.
+          unreported: report?.unreported === true })
       }
       if (ticket.attention) {
         waiting.push({ ticket: ticket.id, id: ticket.attention.id, question: ticket.attention.question,

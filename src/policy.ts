@@ -2,7 +2,6 @@
  * Runtime settings schemas, assessment validation, and policy gate evaluation.
  * Who may originate work is configured per Source in that Source's own identities; the Policy never maps a person across Sources.
  */
-import { isAbsolute } from 'node:path'
 import { LIMITS } from './limits.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
@@ -10,6 +9,7 @@ import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffe
   type Trigger, type ActorRef, type GateResult } from './core/index.ts'
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
+import { ABSOLUTE_PATH } from './infra/paths.ts'
 
 export const RuleIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
 export const RuleMatchSchema = z.object({ rule_id: RuleIdSchema, reason: z.string().trim().min(1).max(500) }).strict()
@@ -91,13 +91,38 @@ export const EvalConfigSchema = z.object({
 }).strict()
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
-/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
+/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), the Workers' Workspace, `prepare` command, and blocked commands. */
 export const ExecutorConfigSchema = z.object({
   model: RoleModelSchema.nullable().default(null),
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
-  directory: z.string().trim().refine(path => path === '' || isAbsolute(path), 'An absolute path, or empty for <stateDir>/work').default(''),
+  directory: z.string().trim().refine(path => path === '' || ABSOLUTE_PATH.test(path), 'An absolute path, or empty for <stateDir>/work').default(''),
+  /**
+   * The directory whose Workspace every worker Session joins; empty keeps the legacy rule.
+   *
+   * The legacy rule files a worker under the Workspace that contains its ticket directory, found by exact match and then
+   * by the deepest registered parent. Since the ticket directory defaults to `<stateDir>/work`, and a state directory
+   * usually sits inside the deployment's own checkout, that rule puts every worker among the project's conversations.
+   * Naming one directory here puts them all in that directory's Workspace instead — separate from the deployment, and
+   * shared by workers on different tickets. Empty means the deepest registered parent still decides, so an installation
+   * that never sets this keeps its existing behaviour.
+   */
+  workspace: z.string().trim().refine(path => path === '' || ABSOLUTE_PATH.test(path), 'An absolute path, or empty for the Workspace that contains the ticket directory').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
   blockedCommands: z.array(CommandNameSchema).default([]),
+}).strict()
+/**
+ * The silent-worker watchdog's windows: how long an idle conversation may stay unanswered, and how long an *active* one may
+ * produce nothing before the Router hears that its progress is uncertain.
+ *
+ * Deliberately its own block rather than fields on `executor`. These are not execution settings — an operator reasoning
+ * about them is reasoning about patience, not about how work runs — and adding fields to `executor` would change the shape
+ * every saved settings snapshot and every migration fixture already has, for no gain to either.
+ */
+export const WatchConfigSchema = z.object({
+  /** Minutes a conversation that ended its turn may stay idle with no answer before the watchdog acts on it. */
+  idleGraceMinutes: z.number().int().min(1).max(720).default(5),
+  /** Minutes an active worker may produce nothing before the Router is told its progress is uncertain. */
+  quietMinutes: z.number().int().min(5).max(1440).default(20),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
 export const SettingsSchema = z.object({
@@ -106,9 +131,15 @@ export const SettingsSchema = z.object({
   policy: PolicyConfigSchema.default(() => PolicyConfigSchema.parse({})),
   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
+  /**
+   * The silent-worker watchdog's patience. Its own top-level block, because it governs neither work nor authorization:
+   * it decides only how long the system waits before telling the Router that a conversation it handed work to has gone
+   * quiet, and a deployment whose workers legitimately run for hours needs different numbers from one that does not.
+   */
+  watch: WatchConfigSchema.default(() => WatchConfigSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
+export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'watch' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 

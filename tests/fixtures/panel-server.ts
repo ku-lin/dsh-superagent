@@ -186,7 +186,8 @@ const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890',
   blocks: { policy: { value: server.settings.policy, revision: server.revisions.policy ?? 0 },
     eval: { value: server.settings.eval, revision: server.revisions.eval ?? 0 },
-    executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 } },
+    executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 },
+    watch: { value: server.settings.watch, revision: server.revisions.watch ?? 0 } },
   sources: sourceSettings(),
   environment: { root: '/srv/dsh-superagent/work', variables: [
     { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录',
@@ -364,7 +365,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'GET dsh-sessions': { answer: () => ({ items: server.workerSessions }) },
   'GET router-chat': { query: ['limit'], answer: () => server.routerChat },
+  'GET router-trace': { answer: () => ({ sessionId: server.routerChat.sessionId,
+    intervention: { spent: 0, budget: 1, busy: false, exhausted: false, retired: false }, actions: [], silentTurns: 0 }) },
   'GET router-events': { answer: () => ({ counts: [{ type: 'user/message', count: 1 }] }) },
+  'GET router-workspace': { answer: () => ({ id: 'router-workspace', path: 'S:/share/dsh_work_place/dsh_superagent' }) },
   'GET router-sessions': { answer: () => server.routerSessions },
   'GET tasks': { query: ['project'], answer: ({ query }) => query.project
     ? { ...server.tasks, projects: server.tasks.projects.filter(project => project.key === query.project) } : server.tasks },

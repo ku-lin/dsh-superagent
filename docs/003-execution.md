@@ -50,6 +50,17 @@ The Router reaches a worker with `orchestrator_worker_list` (the conversations i
 
 A person can open the same conversation and type into it; the Ticket keeps its slot while the turn runs, exactly as for a message the Router sent.
 
+### Which Workspace a worker joins
+
+A worker Session is created with a `workspaceId` and no `cwd`: the Workspace names its directory, and that is what makes the conversation visible in the sidebar and resumable. Which Workspace it uses comes from the Execution settings' **Workers' Workspace** (`executor.workspace`):
+
+- **Set** — every worker joins that one directory's Workspace, registered on first use exactly as opening the directory would register it. Two Tickets still get directories of their own; only the Workspace is shared. Their conversations therefore sit together, away from the deployment's own checkout.
+- **Empty (the default)** — a worker joins the Workspace that contains its Ticket's directory: an exact match, otherwise the deepest registered parent, otherwise the Ticket directory is registered. Because the Ticket directory defaults to `<stateDir>/work` and a state directory usually sits inside the deployment's checkout, this is what files every worker among the project's own conversations. Leaving it empty preserves existing installations' behaviour.
+
+A configured directory that does not exist yet is created first; a Worker Session cannot run in a directory that is not there.
+
+A conversation the Router starts with `orchestrator_worker_create` follows the same setting: a `directory` the person names wins, then the configured **Workers' Workspace**, then the Router's own Workspace. So a Router-started conversation lands with the Ticket workers unless someone asks for somewhere else.
+
 ### Preparing a Ticket directory
 
 Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.

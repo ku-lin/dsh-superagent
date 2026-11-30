@@ -80,6 +80,11 @@ export function ExecutionSettings() {
   const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
     value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+  // The stall-detection block is saved against its own revision, so working on one group never invalidates the other's
+  // open draft — the same reason `pause` has its own block rather than riding along with the executor.
+  const stalled = useBlockDraft('watch', blocks.watch.value, blocks.watch.revision, value => ({ ...value,
+    idleGraceMinutes: numberOf(String(value.idleGraceMinutes)) ?? 5, quietMinutes: numberOf(String(value.quietMinutes)) ?? 20 }))
+  const stall = stalled.value
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
@@ -105,8 +110,12 @@ export function ExecutionSettings() {
           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>
           <Field label={t('executionDirectory')} hint={t('executionDirectoryHint')} note={value.directory ? undefined
             : t('executionDirectoryDefault', { root: environment.root })}>
-            <Input className="dt-mono" value={value.directory} placeholder={t('executionDirectoryEmpty')} spellCheck={false} pattern="/.*"
+            <Input className="dt-mono" value={value.directory} placeholder={t('executionDirectoryEmpty')} spellCheck={false}
               onChange={event => edit({ directory: event.target.value })} />
+          </Field>
+          <Field label={t('workerWorkspace')} hint={t('workerWorkspaceHint')}>
+            <Input className="dt-mono" value={value.workspace} placeholder={t('workerWorkspaceEmpty')} spellCheck={false}
+              onChange={event => edit({ workspace: event.target.value })} />
           </Field>
           <Field label={t('prepareCommand')} hint={t('prepareCommandHint')}>
             <textarea ref={prepare} className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.prepareCommand} spellCheck={false}
@@ -119,9 +128,21 @@ export function ExecutionSettings() {
               onChange={event => edit({ blockedCommands: event.target.value })} />
           </Field>
         </div>
+        <div className="dt-form dt-block">
+          <h2 className="dt-block-title">{t('watchTitle')}<InfoTip text={t('watchIntro')} /></h2>
+          <Field label={t('watchIdleGrace')} hint={t('watchIdleGraceHint')}>
+            <Input type="number" min={1} max={720} required value={stall.idleGraceMinutes}
+              onChange={event => stalled.edit({ ...stall, idleGraceMinutes: numberOf(event.target.value) ?? 5 })} />
+          </Field>
+          <Field label={t('watchQuiet')} hint={t('watchQuietHint')}>
+            <Input type="number" min={5} max={1440} required value={stall.quietMinutes}
+              onChange={event => stalled.edit({ ...stall, quietMinutes: numberOf(event.target.value) ?? 20 })} />
+          </Field>
+          <SaveBar {...stalled} onDiscard={stalled.discard} onSave={() => { void stalled.submit() }} />
+        </div>
       </Fields>
       <SaveBar {...draft} onDiscard={draft.discard} />
     </form>
-    <ConfigHistory blocks={['executor', 'pause']} />
+    <ConfigHistory blocks={['executor', 'watch', 'pause']} />
   </div>
 }

@@ -16,6 +16,11 @@ import { Later, type Effects } from '../app/effects.ts'
 import { exitCodeOf, type FailureKind, type FailureLog } from '../app/failures.ts'
 import type { StreamTopic } from '../app/stream.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
+import { WorkspaceCoordinator, type Admission } from '../app/coordination.ts'
+import { ensureWorktree, ensureWorkspace as provisionWorkspace, type ProvisionHost } from '../app/workspace-provision.ts'
+import type { SourceHost } from '../sources/host.ts'
+import { z } from 'zod'
+import type {} from '@deepseek-ai/dsh-workspace'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
@@ -102,7 +107,7 @@ export interface ExecutorHost {
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
-  readonly machine: Pick<Machine, 'stateDir'>
+  readonly machine: Pick<Machine, 'stateDir' | 'workspaceRepository'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'ensureWorker' | 'workspaceFor' | 'borrow' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
@@ -320,8 +325,31 @@ export class DshExecutor implements Executor {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /** Launches parked because another worker already holds their Workspace, oldest first per Workspace key. */
   private readonly parking = new WorkspaceParking()
+  /**
+   * Who may write where, when several workers share one Workspace.
+   *
+   * Owned here rather than handed in: the Executor is the one place that knows both the ticket about to
+   * start and the Session that will write, so allocation and enforcement cannot disagree about which
+   * Workspace they mean. It also keeps the wiring out of the composition root, which other work in this
+   * repository is editing concurrently.
+   */
+  readonly coordination: WorkspaceCoordinator
+  /** Shared Workspaces this process already verified or cloned, so a launch does not re-run git per ticket. */
+  private readonly workspaces = new Map<string, Promise<void>>()
+  /** The disposer of each worker's `orchestrator_region` registration, so it cannot outlive its Agent. */
+  private readonly regionTools = new WeakMap<Agent, () => void>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
+    this.coordination = new WorkspaceCoordinator({
+      store: host.store,
+      stateDir: host.machine.stateDir,
+      // The configured Workspace, or the ticket's own directory: with none configured every ticket keeps
+      // its old isolation, and a claim then names a path inside that private directory only.
+      workspaceOf: ticket => host.store.settings().executor.workspace.trim() || ticket.execution?.directory || process.cwd(),
+      // A notice rides the same durable queue every other Router message does; a stopped Router holds it.
+      notify: (id, text) => { host.effects.enqueue('notice', `coordination:${id}`,
+        { value: { coordination: { key: id, text } }, summary: text.slice(0, 160) }) },
+    })
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => host.store.settings().executor.maxWorkers)
     // Each launch reserves a worker slot so launches run concurrently while slots are free.
@@ -352,6 +380,21 @@ export class DshExecutor implements Executor {
     const directory = ticket.execution?.directory ?? ''
     await mkdir(dirname(directory), { recursive: true })
     const command = this.host.store.settings().executor.prepare.trim()
+    // With no operator prepare command, a git-backed Workspace gives the ticket its own worktree: the branch is
+    // the ticket's, and its edits map onto the same logical paths the region guard measures. The operator's own
+    // command always wins, because a deployment that wrote one knows something this fallback does not.
+    if (!command) {
+      const workspace = this.host.store.settings().executor.workspace.trim()
+      const provision = workspace === '' ? undefined : this.provisioner()
+      if (provision !== undefined) {
+        const made = await ensureWorktree(provision, { workspace, directory,
+          branch: `dsh/${ticket.execution?.name ?? ticket.id}` }).catch((error: unknown) => {
+          throw new PrepareFailed(`The ticket worktree could not be created: ${error instanceof Error ? error.message : String(error)}`,
+            { cause: error })
+        })
+        if (made) { await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime); return }
+      }
+    }
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
@@ -367,6 +410,86 @@ export class DshExecutor implements Executor {
     await mkdir(directory, { recursive: true })
     await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
   }
+  /**
+   * The provisioning host, or `undefined` when there is nothing to provision from.
+   *
+   * It reads the GitHub Source's resolved deployment and its `Commands`, which is the account setup already
+   * verified at startup: cloning through a second account would put the Workspace's remote out of reach of the
+   * CLI the rest of the plugin uses. A Source that is disabled or still waiting for setup answers `undefined`
+   * instead of throwing, so a deployment without GitHub keeps running its tickets in plain directories.
+   */
+  private provisioner(): ProvisionHost | undefined {
+    if (this.host.store.settings().executor.workspace.trim() === '') return undefined
+    const orchestrator = this.host.context.get('orchestrator') as SourceHost | undefined
+    let github: ReturnType<SourceHost['context']> | undefined
+    try { github = orchestrator?.context({ kind: 'github', health: ['github'] }) } catch { return undefined }
+    if (github === undefined || !github.configured()) return undefined
+    const source = github
+    return {
+      commands: { gh: args => source.commands.run(source.deployment.github.cli, args),
+        git: (args, cwd) => source.commands.git(args, cwd) },
+      registry: this.host.context.workspaceRegistry,
+      // Empty unless the deployment opted in: a Workspace an operator cloned themselves still gets worktrees,
+      // it just never needs this module to clone anything.
+      repository: () => this.host.machine.workspaceRepository?.trim() ?? '',
+    }
+  }
+  /**
+   * Verify or clone the configured Workspace once per process.
+   *
+   * Concurrent launches share one attempt: a second `gh repo clone` into the same directory would race the
+   * first. A failure is forgotten so a retry can succeed once the operator fixes the account or the path.
+   */
+  private async ensureWorkspace(): Promise<void> {
+    const directory = this.host.store.settings().executor.workspace.trim()
+    if (directory === '') return
+    const provision = this.provisioner()
+    // A deployment that named a Workspace but no repository wants that directory as it is (usually because a
+    // person cloned it themselves); only the explicit opt-in clones one.
+    if (provision === undefined || provision.repository() === '') return
+    let pending = this.workspaces.get(directory)
+    if (pending === undefined) {
+      pending = provisionWorkspace(provision, directory).then(() => undefined)
+        .catch((error: unknown) => { this.workspaces.delete(directory); throw error })
+      this.workspaces.set(directory, pending)
+    }
+    await pending
+  }
+  /**
+   * Give a worker its region tool, once per Agent.
+   *
+   * Registered on the Agent's own scope rather than through the shared tool host: an own-layer registration is
+   * exempt from the inherited allow-list the worker runs under, so this needs no edit to the surface every
+   * other worker tool is assembled in. A host that refuses a late registration loses the tool, not the
+   * assignment — the region is already stated in the assignment message, so the worker can still work.
+   */
+  private registerRegionTool(agent: Agent, ticket: Ticket): void {
+    if (this.regionTools.has(agent)) return
+    const schema = z.object({ op: z.enum(['status', 'request']), paths: z.array(z.string().min(1)).max(20).optional() }).strict()
+    try {
+      const dispose = agent.ctx.tools.register({
+        name: 'orchestrator_region',
+        description: 'Read the paths this ticket may write, or ask for more while working. A request that cannot be '
+          + 'granted names who holds it; report blocked rather than routing around the refusal.',
+        parameters: z.toJSONSchema(schema),
+        output: { schema: { type: 'object', additionalProperties: true },
+          render: (_args: unknown, value) => [{ type: 'text' as const, text: JSON.stringify(value) }] },
+        execute: async (args, execution) => {
+          const parsed = schema.parse(args)
+          execution.signal.throwIfAborted()
+          const current = this.host.store.tickets.get(ticket.id)
+          if (current === undefined) throw new Error('This ticket no longer exists')
+          return parsed.op === 'status' ? this.coordination.view(current) : this.coordination.request(current, parsed.paths ?? [])
+        },
+      })
+      // Kept rather than dropped: the host returns a disposer for the registration, and the Executor runs it on
+      // `agent/disposed`, so the tool cannot outlive its Agent on a host that does not tear down the scope's own
+      // registrations by itself.
+      this.regionTools.set(agent, dispose)
+    } catch (error) {
+      this.host.context.logger.warn('dsh-superagent could not register orchestrator_region: %s', String(error))
+    }
+  }
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
   start(ticket: Ticket, assignment: Assignment): void {
     this.host.effects.enqueue('launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
@@ -376,12 +499,19 @@ export class DshExecutor implements Executor {
   /** Launches a queued assignment unless its ticket ended or a newer assignment replaced it meanwhile. */
   private async launchQueued({ ticketId, assignmentId }: { ticketId: string; assignmentId: string }): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
-    const assignment = ticket && latestAssignment(ticket)
-    if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
+    // A ticket that ended (or was swept) holds nothing: the next look at its Workspace is the cheapest place
+    // to notice, and it keeps a claim from outliving the ticket that owns it.
+    if (ticket === undefined || !liveTicket(ticket)) { this.coordination.release(ticketId); return }
+    const assignment = latestAssignment(ticket)
+    if (assignment?.id !== assignmentId || assignment.state !== 'pending') return
     // One worker per Workspace: a launch waits its turn there instead of holding a global slot, so other Workspaces
     // keep running. Parking also means a long worker cannot starve the queue for unrelated directories.
     const key = this.workspaceKey(ticketId)
     if (this.workspaceBusy(key, ticketId)) { this.park(key, ticketId, assignmentId); return }
+    // A ticket whose declared paths are all held waits in that same queue: starting it would run it with an
+    // empty region under its own declaration. Admission is recomputed on every retry and prunes holders whose
+    // ticket ended, so the wait releases itself without a timer of its own.
+    if (this.coordination.admit(ticket).kind === 'parked') { this.park(key, ticketId, assignmentId); return }
     this.slots.reserve(ticketId, 'launch')
     this.launching.add(ticketId)
     try {
@@ -547,6 +677,9 @@ export class DshExecutor implements Executor {
       await Promise.allSettled(running.map(agent => agent.whenIdle()))
     }
     await until(stop(), undefined, SHUTDOWN_STOP_MS)
+    // Every claim describes work in flight; a stopped host has none. Dropping the guard here also means a
+    // worker still settling cannot be refused on the way out by a claim held for a ticket that is ending.
+    this.coordination.dispose()
   }
   /** Number of open tickets whose worker holds a worker slot: its turn runs, or its shell jobs or subagents still run after its turn ended. */
   activeCount(): number { return this.host.store.tickets.open().filter(ticket => this.running(ticket)).length }
@@ -607,6 +740,15 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
+    // The shared Workspace is cloned from the deployment's GitHub account once, before the first ticket needs
+    // a worktree in it. A no-op when `execution.workspace` is empty, already verified, or has no GitHub account.
+    // A provisioning failure is terminal, like a failed prepare command: retrying a clone into a directory a failed
+    // attempt already created would treat the partial checkout as ready, and a wrong repository will not fix itself.
+    await this.ensureWorkspace().catch((error: unknown) => {
+      throw new PrepareFailed(`The Workspace could not be prepared: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error })
+    })
+    if (!current()) return
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
     if (!await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)
@@ -622,6 +764,8 @@ export class DshExecutor implements Executor {
       : await this.host.sessions.ensureWorker(sessionId, workerTitle(ticket), workspace)
     if (!current()) return
     if (ticket.execution?.borrowedSession) await this.host.sessions.borrow(agent, ticket)
+    // Registered before the assignment message: the worker's first step already asks what its region is.
+    this.registerRegionTool(agent, ticket)
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
     if (!current()) return
@@ -640,10 +784,12 @@ export class DshExecutor implements Executor {
     const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
-    const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
+    const region = this.coordination.note(ticket)
+    const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length,
+      ...(region ? { region } : {}), ...retried })
       : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
-        ...(batch.length ? { batch } : {}), ...retried })
+        ...(batch.length ? { batch } : {}), ...(region ? { region } : {}), ...retried })
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
     await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
@@ -670,6 +816,14 @@ export class DshExecutor implements Executor {
   /** Subscribes to host `agent/status`, `agent/inbox/claimed`, `session/event` and `agent/error` events for worker sessions. Call once at startup. */
   install(): void {
     const ctx = this.host.context
+    // The write guard is installed before any worker can exist, so a claim is never enforced late.
+    this.coordination.install(ctx)
+    // A disposed Agent's region tool goes with it: the registration belongs to this Executor, so nothing else
+    // holds the disposer the host handed back.
+    this.disposers.push(ctx.on('agent/disposed', ({ agent }) => {
+      this.regionTools.get(agent)?.()
+      this.regionTools.delete(agent)
+    }))
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
       if (status === 'running') { this.settling.get(this.ticketOf(agent)?.id ?? '')?.abort(); return }
@@ -885,8 +1039,14 @@ export class DshExecutor implements Executor {
       const report = runningAssignment(before)?.report
       if (handedOff(before)) return
       if (text && report?.summary !== text) this.host.store.atomic(() => {
-        const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: text })
+        const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: text, standIn: true })
         this.relay(resultRelay(updated, 'waiting', text))
+      })
+      // A borrowed conversation's turn can end with no text and no report either. Leaving it that way is a silent stop the
+      // Router is never told about: the Assignment stays running and nothing later changes it, since no further turn comes.
+      else if (!text && report === undefined) this.host.store.atomic(() => {
+        const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: '', standIn: true, unreported: true })
+        this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
       })
       return
     }
@@ -934,7 +1094,12 @@ export class DshExecutor implements Executor {
     const said = [text, stopped].filter(Boolean).join('\n\n')
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''
-      const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
+      // Whether this Assignment already carries a report of its own. One means the worker spoke at some point during it, so
+      // any word forward is real. None means the turn ended and the worker never reported at all — the silence the patrol
+      // reports as `unreported`, which a plain `waiting` report would otherwise disguise as a deliberate hand-off.
+      const spoke = runningAssignment(current)?.report !== undefined
+      const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before, standIn: true,
+        ...said || spoke ? {} : { unreported: true } })
       // A quiet final after orchestrator_report is not a new status or an empty handoff.
       if (said) this.relay(resultRelay(updated, 'waiting', said))
       else if (!before.trim()) {

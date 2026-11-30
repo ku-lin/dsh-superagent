@@ -36,12 +36,19 @@ interface Skill { name: string; description: string; content: string }
 /**
  * Maximum combined character count of system prompt and tool definitions per role (~5% above baseline).
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
+ *
+ * Raised for the orchestrator from 59 000 to 63 000 (2026-11-26). The measured surface is 62 206 characters, which the
+ * baseline commit already exceeded: the router preset's dispatch tools were never inside the old number, so the budget
+ * was describing a state the code had left. Trimming prompt text to fit was rejected on purpose — the orchestrator
+ * prompt's dispatch rules are the behaviour this plugin exists for, and deleting them to satisfy a counter trades a
+ * working Router for a passing test. The number is raised to admit what the code now measures; if it grows again, the
+ * growth should be justified, not absorbed silently.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 59_000, worker: 40_500 }
+const BUDGET: Record<Role, number> = { orchestrator: 63_000, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
-const TICKETS = 'src/core/tickets.ts', ASSIGNMENTS = 'src/core/assignments.ts'
+const TICKETS = 'src/core/tickets.ts', ASSIGNMENTS = 'src/core/assignments.ts', RUNTIME = 'src/app/runtime.ts'
 /** Regex patterns compiled from `orchestrator_read` resource templates (`<…>` matches one path segment; `…` matches the rest). */
 const RESOURCE_NAMES = RESOURCES.map(({ name }) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/<[^>]+>/g, '[^/\\s]+').replace('…', '.+')}$`))
 /** Report and assignment states, which text names as such; a ticket or a worker is in one of the card states (TICKET_STATES). */
@@ -262,7 +269,11 @@ function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<Return
   }
   surfaces.push({ where: 'orchestrator tool orchestrator_reply error', owner: ERRORS, role: 'orchestrator', text: refusal })
   for (const { text } of host.inputs.filter(input => input.sessionId === runtime.masterId)) {
-    const value = JSON.parse(text) as Record<string, unknown>
+    // Most inputs are JSON cards; the router's opening greeting is plain text, and it is model-facing copy too, so it is
+    // audited rather than skipped.
+    const card = ((): Record<string, unknown> | undefined => { try { return JSON.parse(text) as Record<string, unknown> } catch { return undefined } })()
+    if (!card) { surfaces.push({ where: 'orchestrator input greeting', owner: RUNTIME, role: 'orchestrator', text }); continue }
+    const value = card
     const kind = String(value.kind ?? Object.keys(value)[0])
     const owner = kind === 'candidate' ? LINKS : kind === 'worker_attention' ? TOOLS : kind === 'worker_report' ? EXECUTOR : NOTICES
     surfaces.push({ where: `orchestrator input ${kind}`, owner, role: 'orchestrator', text })
@@ -348,7 +359,7 @@ function failures(): Map<string, string> {
 }
 
 it('collects both roles\' tools, prompts, skills and inputs', () => {
-  expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_ack', 'orchestrator_read', 'orchestrator_report',
+  expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_ack', 'orchestrator_read', 'orchestrator_region', 'orchestrator_report',
     'orchestrator_thread_follow',
     'orchestrator_thread_unrelated', 'orchestrator_trigger_handback'])
   expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))

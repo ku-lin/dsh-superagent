@@ -1,0 +1,210 @@
+/**
+ * The task rail's data: the work the board holds, read from the taskboard itself, with its real dependency edges.
+ *
+ * The board's `snapshot` RPC answers ONE project — `snapshot(projectId?)` falls back to `projects[0]` — and its payload
+ * carries no relations at all (see `TaskboardSnapshot` in the board's own service types). So a read here is:
+ *
+ * 1. one `snapshot` per project, merged, deduplicated;
+ * 2. one `task.detail` per row that is still open, because that is the only call that returns `relations`.
+ *
+ * Step 2 is what makes this an iteration rather than a list: `blocks` edges are real ("this cannot start until that is
+ * done"), so the order can follow them instead of guessing from status bands. It is cheap — measured at ~4 ms per call,
+ * ~130 ms for 32 open rows on a 6-project board — and it runs every 30 s, so the cost is irrelevant next to being right.
+ *
+ * Nothing here invents work. A project whose read failed is named in `unreadable`; a project the board itself cut at its
+ * task limit is named in `truncated`; a row whose relations could not be read is named in `relationsUnread`, because
+ * treating it as having no dependencies would silently invent an ordering.
+ * @module dsh-superagent/src/client/task-rail-data
+ */
+
+/** One task as the rail shows it. */
+export interface RailTask {
+  /** The board's own identifier (`KALIFOR-22`), or the raw id when a row carries none. */
+  readonly identifier: string
+  /** The board's stable id, which is what relations refer to. */
+  readonly id?: string
+  readonly title: string
+  /** The board's status verbatim: `todo`, `in_progress`, `blocked`, `in_review`, `done`, `canceled`, `backlog`. */
+  readonly status: string
+  /** The owning project's short key, e.g. `KALIFOR`; absent when the row's project did not resolve. */
+  readonly project?: string
+  readonly priority?: string
+  /** Ids this row BLOCKS: work that cannot start until this one is done. */
+  readonly blocksIds: readonly string[]
+  /** Ids that block this row: all of them must be done before it can start. */
+  readonly blockedByIds: readonly string[]
+}
+
+/** What one read produced, including why it produced nothing and how complete it is. */
+export interface RailResult {
+  readonly tasks: readonly RailTask[]
+  /** Set only when the board could not be read at all. */
+  readonly error?: string
+  /** How many projects the board listed, so the rail can say the list is a merge rather than a filter. */
+  readonly projects?: number
+  /** Projects whose read failed, by key; their tasks are absent from `tasks` rather than absent from the board. */
+  readonly unreadable?: readonly string[]
+  /** Projects whose snapshot the board cut at its task limit, so their rows here may be short. */
+  readonly truncated?: readonly string[]
+  /** Rows whose relations could not be read, so their edges are unknown rather than absent. */
+  readonly relationsUnread?: readonly string[]
+  /** Whether any row carried a real `blocks` edge, i.e. whether the order below is grounded in the board or in status. */
+  readonly hasEdges: boolean
+}
+
+/** The board's statuses, and the order the rail falls back to when the board carries no edges. */
+const RANK: Record<string, number> = {
+  in_progress: 0, blocked: 1, in_review: 2, todo: 3, backlog: 4, done: 5, canceled: 6,
+}
+
+/** The taskboard's client-request envelope, as its own web client sends it. */
+interface Envelope<T> {
+  readonly type: 'server-response'
+  readonly result: { readonly ok: boolean; readonly value?: T; readonly error?: { readonly message?: string } }
+}
+
+interface Project { readonly id: string; readonly key?: string; readonly name?: string }
+
+interface Row {
+  readonly id?: string
+  readonly identifier?: string
+  readonly title?: string
+  readonly status?: string
+  readonly priority?: string
+  readonly projectId?: string
+}
+
+interface Relation { readonly sourceTaskId?: string; readonly targetTaskId?: string; readonly kind?: string }
+
+interface Snapshot {
+  readonly projects?: readonly Project[]
+  readonly tasks?: readonly Row[]
+  /** The board's own report that it stopped at its task limit, so this answer is a prefix, not the whole board. */
+  readonly tasksTruncated?: boolean
+}
+
+/** One `task.detail` answer; only `relations` is read, and its shape differs by board version, so both are accepted. */
+interface Detail {
+  readonly relations?: readonly Relation[]
+  readonly task?: { readonly relations?: readonly Relation[] }
+}
+
+/** The project's short key when it has one, otherwise its name, otherwise its id. */
+const label = (project: Project): string => project.key ?? project.name ?? project.id
+
+/**
+ * Call one taskboard RPC.
+ *
+ * The board answers a business failure inside a 200 with `result.ok === false`, so the envelope is what decides success;
+ * a non-200 or an unreadable body is a transport failure.
+ * @param method - the RPC method, e.g. `snapshot`.
+ * @param payload - its parameters, `{}` for the whole-board read.
+ * @returns the envelope's value.
+ * @throws when the transport fails or the board refuses the call.
+ */
+async function rpc<T>(method: string, payload: Record<string, unknown>): Promise<T> {
+  const response = await fetch(`/taskboard/${method}`, { method: 'POST', credentials: 'same-origin',
+    signal: AbortSignal.timeout(15_000), headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'client-request', rpcId: `${method}-${Date.now()}`, method, payload }) })
+  if (!response.ok) throw new Error(`taskboard ${method} ${response.status}`)
+  const envelope = await response.json() as Envelope<T>
+  if (!envelope.result.ok || envelope.result.value === undefined) {
+    throw new Error(envelope.result.error?.message ?? `taskboard ${method} refused`)
+  }
+  return envelope.result.value as T
+}
+
+/**
+ * Read the board's tasks across every project, with their real `blocks` edges.
+ *
+ * A project that fails to answer is skipped rather than failing the whole list, so one broken board does not hide the
+ * others' work; but it is named in `unreadable`, so the list never claims to be complete when it is only partial.
+ * @returns the merged rows in status order (the caller orders by edges), with what the read could not cover.
+ */
+export async function loadRailTasks(): Promise<RailResult> {
+  let board: Snapshot
+  try { board = await rpc<Snapshot>('snapshot', {}) }
+  catch (failure) { return { tasks: [], error: failure instanceof Error ? failure.message : String(failure), hasEdges: false } }
+  const projects = board.projects ?? []
+  const keys = new Map(projects.map(project => [project.id, label(project)]))
+  const unreadable: string[] = []
+  const truncated: string[] = []
+  const rows: Row[] = []
+  // The first snapshot already answered one project (the board's default), so only the rest need asking.
+  const first = projects[0]
+  const others = projects.filter(project => project.id !== first?.id)
+  if (first !== undefined) {
+    if (board.tasks === undefined) unreadable.push(label(first))
+    else {
+      rows.push(...board.tasks)
+      if (board.tasksTruncated === true) truncated.push(label(first))
+    }
+  }
+  const answers = await Promise.all(others.map(async project => {
+    try { return { project, snapshot: await rpc<Snapshot>('snapshot', { projectId: project.id }) } }
+    catch { return { project } }
+  }))
+  for (const answer of answers) {
+    if (answer.snapshot === undefined) { unreadable.push(label(answer.project)); continue }
+    rows.push(...answer.snapshot.tasks ?? [])
+    if (answer.snapshot.tasksTruncated === true) truncated.push(label(answer.project))
+  }
+
+  const seen = new Set<string>()
+  const base: RailTask[] = []
+  for (const row of rows) {
+    const status = row.status ?? ''
+    if (RANK[status] === undefined) continue
+    const identifier = row.identifier ?? row.id
+    if (identifier === undefined || seen.has(identifier)) continue
+    seen.add(identifier)
+    const project = row.projectId === undefined ? undefined : keys.get(row.projectId)
+    base.push({ identifier, ...row.id === undefined ? {} : { id: row.id }, title: row.title ?? '', status,
+      ...project === undefined ? {} : { project }, ...row.priority === undefined ? {} : { priority: row.priority },
+      blocksIds: [], blockedByIds: [] })
+  }
+
+  // Only open rows carry edges that matter: a finished row's dependencies are historical, and asking about every row
+  // would multiply the calls by nothing useful.
+  const open = base.filter(task => task.status !== 'done' && task.status !== 'canceled' && task.id !== undefined)
+  const relationsUnread: string[] = []
+  const edges = new Map<string, { blocks: string[]; blockedBy: string[] }>()
+  await Promise.all(open.map(async task => {
+    try {
+      const detail = await rpc<Detail>('task.detail', { taskId: task.id })
+      const relations = detail.relations ?? detail.task?.relations ?? []
+      const entry = { blocks: [] as string[], blockedBy: [] as string[] }
+      for (const relation of relations) {
+        if (relation.kind !== 'blocks') continue
+        // `sourceTaskId` blocks `targetTaskId`: the source must finish first, so the target waits on it.
+        if (relation.sourceTaskId === task.id && relation.targetTaskId !== undefined) entry.blocks.push(relation.targetTaskId)
+        else if (relation.targetTaskId === task.id && relation.sourceTaskId !== undefined) entry.blockedBy.push(relation.sourceTaskId)
+      }
+      edges.set(task.id!, entry)
+    } catch { relationsUnread.push(task.identifier) }
+  }))
+  // An edge is stored once, on whichever row declares it: the board does not mirror `A blocks B` onto `B`. Reading only
+  // that row's own answer would leave B looking like it waits on nothing, which would put it ahead of the step that gates
+  // it. So every collected edge is mirrored onto the other end before the caller orders anything.
+  for (const [id, edge] of edges) {
+    for (const target of edge.blocks) {
+      const other = edges.get(target)
+      if (other !== undefined && !other.blockedBy.includes(id)) other.blockedBy.push(id)
+    }
+    for (const source of edge.blockedBy) {
+      const other = edges.get(source)
+      if (other !== undefined && !other.blocks.includes(id)) other.blocks.push(id)
+    }
+  }
+  const tasks = base.map(task => {
+    const edge = task.id === undefined ? undefined : edges.get(task.id)
+    return edge === undefined ? task : { ...task, blocksIds: edge.blocks, blockedByIds: edge.blockedBy }
+  })
+  const hasEdges = tasks.some(task => task.blocksIds.length > 0 || task.blockedByIds.length > 0)
+  tasks.sort((left, right) => (RANK[left.status] ?? 9) - (RANK[right.status] ?? 9)
+    || left.identifier.localeCompare(right.identifier))
+  return { tasks, projects: projects.length, hasEdges,
+    ...unreadable.length === 0 ? {} : { unreadable },
+    ...truncated.length === 0 ? {} : { truncated },
+    ...relationsUnread.length === 0 ? {} : { relationsUnread } }
+}

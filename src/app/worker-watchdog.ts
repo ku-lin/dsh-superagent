@@ -1,0 +1,334 @@
+/** Durable, independent supervision of worker runs; no worker is interrupted by this component. */
+import { family, type Key } from '../kv.ts'
+import type { Store } from './store.ts'
+
+export interface WatchOptions {
+  intervalMs: number
+  idleGraceMs: number
+  quietMs: number
+  probeTimeoutMs: number
+  responseMs: number
+  maxRecoveries: number
+}
+export const WATCH_DEFAULTS: WatchOptions = {
+  intervalMs: 15_000, idleGraceMs: 30_000, quietMs: 20 * 60_000,
+  probeTimeoutMs: 10_000, responseMs: 60_000, maxRecoveries: 1,
+}
+export interface WatchRun {
+  id: string; sessionId: string; routerId: string; title: string; from: number; startedAt: number
+  ticketId?: string; assignmentId?: string
+  /**
+   * Whether the Router is actually waiting for an answer. A message whose answer came back inline, or a note that asks
+   * nothing of the worker, has no answer that could be late — watching it would manufacture a stall out of a question
+   * nobody asked. Absent means yes: a hand-off registered by a caller that did not think about it is one that expects one.
+   */
+  expectsAnswer?: boolean
+}
+export interface WatchObservation {
+  state: 'running' | 'idle' | 'missing' | 'unknown'
+  activeBackground?: boolean; lastActivity?: number; answer?: string; reported?: boolean
+  /** The answer belongs to a completed turn after this run's hand-off boundary, proven by the host's session log. */
+  turnCompleted?: boolean
+}
+export interface WatchHost {
+  store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>
+  observe(run: WatchRun): Promise<WatchObservation>
+  /** Must deduplicate this stable message ID, including retries after an ambiguous delivery failure. */
+  send(run: WatchRun, id: string, text: string): Promise<void>
+  /** Synchronously enqueue a durable notice in this store's current transaction; must not perform external IO. */
+  notify(run: WatchRun, id: string, text: string): void
+  /** Synchronously persist terminal assignment failure in the current transaction. */
+  fail?(run: WatchRun, reason: string): void
+  stopped(): boolean
+  closing(): boolean
+  now?: () => number
+}
+export type WatchState = 'tracking' | 'probing' | 'recovering' | 'stalled' | 'completed' | 'failed'
+type Send = { id: string; text: string; kind: 'probe' | 'resume'; attempts: number; error?: string }
+export interface WatchRecord {
+  run: WatchRun
+  state: WatchState
+  recoveries: number
+  history: { at: number; state: WatchState; reason: string }[]
+  idleSince?: number
+  missingSince?: number
+  lastActivity: number
+  quietNotified?: boolean
+  /** When the last watchdog message reached the worker, kept for evidence. */
+  responseAt?: number
+  /** A watchdog message is outstanding: the response window runs while the worker is *seen* idle, never while blind. */
+  awaitingAnswer?: boolean
+  /** Idle time accumulated since that message; only passes that actually saw the worker idle contribute. */
+  idleAfterSendMs?: number
+  /** The previous pass saw this run idle with an intervention outstanding, so this pass may add its gap. */
+  idleAwaiting?: boolean
+  /** When this run was last observed at all; a gap is only credited between two consecutive idle sightings. */
+  seenAt?: number
+  pending?: Send
+}
+const records = family<WatchRecord>('worker-watch:')
+const terminal = (state: WatchState) => state === 'completed' || state === 'failed'
+
+/** A completed turn still needs a non-empty result rather than an explicit announcement of future work. */
+function meaningful(answer: string | undefined): boolean {
+  const text = answer?.trim()
+  if (!text) return false
+  const planned = /^(?:plan\s*[:：]|next steps?[:：]|计划\s*[:：]|接下来(?:我)?(?:会|将)|i(?:['’]ll| will) (?:now )?(?:start|begin|proceed|first|take a look|look|inspect|check|read|continue|work on)\b)/iu
+  return !planned.test(text)
+}
+
+/**
+ * Persists observations, incident transitions and outgoing intents per run.
+ *
+ * Every decision is taken on what a probe actually saw, and two rules keep absent evidence from becoming a verdict:
+ * `unknown` neither starts nor concludes a sighting, and the post-message response window accumulates only idle time
+ * witnessed at both ends — a worker the watchdog could not see is not a worker that stayed idle.
+ *
+ * Reads and writes are transactional and re-read before they land, so several instances over one store (a restart
+ * overlapping its predecessor) agree on which run is terminal. One instance serves one host and serializes everything:
+ * concurrent `run()` calls share the same pass, and the timer and a caller never interleave two passes.
+ *
+ * Two limits are deliberate. An async `send` is at-least-once — the intent is persisted first and retried with the same
+ * stable ID, so a host must deduplicate it — and a pass never overlaps its own send. An unresolved `observe` is bounded
+ * by `probeTimeoutMs` but cannot be cancelled through this API; its late result is discarded.
+ * @module dsh-superagent/src/app/worker-watchdog
+ */
+export class WorkerWatchdog {
+  private timer?: ReturnType<typeof setTimeout>
+  private running?: Promise<void>
+  private disposed = false
+  private started = false
+  private readonly now: () => number
+  constructor(private readonly host: WatchHost, private readonly options: () => WatchOptions = () => WATCH_DEFAULTS) {
+    this.now = host.now ?? (() => Date.now())
+  }
+
+  /**
+   * Registers a run for supervision, in the caller's transaction when there is one, so a launch and its watch commit
+   * together. A second call for the same ID keeps the original record, including everything the watchdog learned.
+   */
+  track(run: WatchRun): void {
+    this.host.store.atomic(() => {
+      if (this.host.store.get(records(run.id))) return
+      this.host.store.set(records(run.id), { run: { ...run }, state: 'tracking', recoveries: 0,
+        lastActivity: run.startedAt, history: [{ at: this.now(), state: 'tracking', reason: 'Run registered' }] })
+    })
+  }
+
+  /** Detached durable snapshots in key order, including terminal runs and all incident history. */
+  list(): WatchRecord[] {
+    return this.host.store.keys(records.prefix).sort().flatMap(name => {
+      const record = this.host.store.get(name as Key<WatchRecord>)
+      return record ? [{ ...record, run: { ...record.run }, history: record.history.map(item => ({ ...item })),
+        pending: record.pending && { ...record.pending } }] : []
+    })
+  }
+
+  /** Start periodic passes once; the interval is re-read before each pass, so a settings change applies without a restart. */
+  start(): void {
+    if (this.started || this.disposed) return
+    this.started = true
+    this.arm()
+  }
+  private arm(): void {
+    if (!this.started || this.disposed || this.host.closing()) return
+    const delay = Math.min(2 ** 31 - 1, Math.max(1, this.options().intervalMs))
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      void this.run().catch(() => { /* Nothing was half-recorded; the next timer clears the backlog. */ }).finally(() => this.arm())
+    }, delay)
+    this.timer.unref?.()
+  }
+
+  /** Stop scheduling and await the current bounded pass, including a send already in flight, so a shutdown closes the store under nobody. */
+  async dispose(): Promise<void> {
+    this.disposed = true
+    clearTimeout(this.timer)
+    this.timer = undefined
+    await this.running?.catch(() => { /* A pass that threw recorded nothing; shutdown must not rethrow it. */ })
+  }
+
+  /** Exactly one pass in flight, however many callers ask: a second caller waits for the one already running. */
+  run(): Promise<void> {
+    if (this.running) return this.running
+    if (this.held()) return Promise.resolve()
+    this.running = this.pass().finally(() => { this.running = undefined })
+    return this.running
+  }
+  private held(): boolean { return this.disposed || this.host.stopped() || this.host.closing() }
+
+  private async observe(run: WatchRun, timeout: number): Promise<WatchObservation> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      // The call is made now, not in a later microtask, so a pass has one observation in flight per run from its start.
+      const pending = this.host.observe(run)
+      return await Promise.race([
+        pending,
+        new Promise<WatchObservation>(resolve => { timer = setTimeout(() => resolve({ state: 'unknown' }), Math.max(1, timeout)) }),
+      ])
+    } catch { return { state: 'unknown' } }
+    finally { clearTimeout(timer) }
+  }
+  private transition(record: WatchRecord, state: WatchState, reason: string): void {
+    record.state = state
+    record.history.push({ at: this.now(), state, reason })
+  }
+  private notice(record: WatchRecord, suffix: string, text: string): void {
+    this.host.notify(record.run, `worker-watch:${record.run.id}:${suffix}`, text)
+  }
+  private failure(record: WatchRecord, reason: string): void {
+    delete record.pending
+    delete record.awaitingAnswer
+    delete record.idleAfterSendMs
+    delete record.idleAwaiting
+    this.transition(record, 'failed', reason)
+    this.host.fail?.(record.run, reason)
+    this.notice(record, 'failed', `${record.run.title}: ${reason}`)
+  }
+  /**
+   * Credit idle time that both ends of the gap actually observed: the previous pass saw this run idle, so the interval
+   * since then was idle too. Blinding the worker for a while therefore cannot run the response window down, which is
+   * what keeps an `unknown` pass from becoming evidence of a stall.
+   */
+  private creditIdle(record: WatchRecord, now: number): void {
+    if (!record.idleAwaiting || record.seenAt === undefined) return
+    record.idleAfterSendMs = (record.idleAfterSendMs ?? 0) + Math.max(0, now - record.seenAt)
+  }
+  private async pass(): Promise<void> {
+    const options = this.options()
+    for (const entry of this.list()) {
+      if (this.held()) return
+      if (terminal(entry.state)) continue
+      const observation = await this.observe(entry.run, options.probeTimeoutMs)
+      if (this.held()) return
+      const now = this.now()
+      this.host.store.atomic(() => {
+        const record = this.host.store.get(records(entry.run.id))
+        if (!record || terminal(record.state)) return
+        // An answer cannot close a live turn, a queued hand-off or background work.
+        if (observation.state === 'running' || observation.activeBackground) {
+          // A busy worker is left alone whatever messages are outstanding: it may be reading the last one right now.
+          delete record.idleSince
+          delete record.missingSince
+          // Work pauses the response clock; it must not erase an unanswered intervention or its persisted budget.
+          delete record.idleAwaiting
+          if (record.state !== 'tracking') this.transition(record, 'tracking', 'Worker is active; no intervention')
+          if (Number.isFinite(observation.lastActivity)) record.lastActivity = Math.max(record.lastActivity, Math.min(now, observation.lastActivity!))
+          if (!record.quietNotified && now - record.lastActivity >= options.quietMs) {
+            record.quietNotified = true
+            this.notice(record, 'quiet', `${record.run.title}: worker remains active but has been quiet; progress is uncertain. No recovery was attempted.`)
+          }
+          record.seenAt = now
+        } else if (observation.state === 'idle' && (observation.reported
+          || (!record.run.ticketId && observation.turnCompleted === true && meaningful(observation.answer)))) {
+          delete record.pending
+          delete record.awaitingAnswer
+          delete record.idleAfterSendMs
+          delete record.idleAwaiting
+          this.transition(record, 'completed', 'Worker supplied a completed-turn answer or completion report')
+          if (!record.run.ticketId && observation.turnCompleted === true && meaningful(observation.answer))
+           this.host.notify(record.run, `worker-answer:${record.run.routerId}:${record.run.sessionId}:${record.run.from}`, observation.answer!.trim())
+          record.seenAt = now
+        } else if (observation.state === 'missing') {
+          delete record.idleSince
+          delete record.pending
+          delete record.awaitingAnswer
+          delete record.idleAfterSendMs
+          delete record.idleAwaiting
+          if (record.missingSince === undefined) {
+            record.missingSince = now
+            this.transition(record, 'probing', 'Worker session missing; awaiting a second observation')
+            this.notice(record, `missing:${record.history.length}`, `${record.run.title}: worker session is missing; checking again before declaring failure.`)
+          } else if (now - record.missingSince >= options.responseMs) this.failure(record, 'Worker session was confirmed missing twice')
+          record.seenAt = now
+        } else if (observation.state === 'unknown') {
+          // Unknown confirms nothing: it neither starts a missing/idle sighting nor concludes one, and the pass is blind,
+          // so no response-window time is credited to it.
+          delete record.missingSince
+          delete record.idleSince
+          delete record.idleAwaiting
+        } else {
+          delete record.missingSince
+          // A hand-off that asks for nothing has no answer to be late. Once the conversation is seen idle with no
+          // outstanding message of ours, the watch has done its job: treating it as silent would invent a stall from a
+          // message the Router never waited on.
+          if (record.run.expectsAnswer === false && !record.pending && !record.awaitingAnswer) {
+            record.seenAt = now
+            this.transition(record, 'completed', 'Hand-off does not expect an answer; conversation is idle')
+            this.host.store.set(records(record.run.id), record)
+            return
+          }
+          record.idleSince ??= now
+          if (record.pending) {
+            // The intent is persisted and retried below; its response window starts only once delivery succeeds.
+          } else if (record.awaitingAnswer) {
+            this.creditIdle(record, now)
+            if ((record.idleAfterSendMs ?? 0) >= options.responseMs) {
+              const window = Math.round((record.idleAfterSendMs ?? 0) / 1000)
+              record.awaitingAnswer = false
+              delete record.idleAfterSendMs
+              delete record.idleAwaiting
+              if (record.recoveries >= options.maxRecoveries) {
+                this.transition(record, 'stalled', `Worker idle ${window}s after a watchdog message with no result; recovery budget spent`)
+                this.failure(record, 'Watchdog recovery budget exhausted')
+              } else {
+                this.transition(record, 'stalled', `Worker idle ${window}s after a watchdog message with no result`)
+                this.notice(record, `stalled:${record.recoveries}`, `${record.run.title}: worker is stalled after an unanswered watchdog message.`)
+                record.recoveries++
+                record.pending = { kind: 'resume', attempts: 0, id: `worker-watch:${record.run.id}:resume:${record.recoveries}`,
+                  text: `Resume your original assignment${record.run.assignmentId ? ` ${record.run.assignmentId}` : ''} for ${record.run.title}. Continue from the existing work and report the actual result. Do not start a different assignment.` }
+              }
+            } else record.idleAwaiting = true
+          } else if (now - record.idleSince >= options.idleGraceMs) {
+            this.transition(record, 'probing', 'Worker idle without an answer beyond grace')
+            this.notice(record, `idle:${record.history.length}`, `${record.run.title}: worker is idle without a result; requesting status first.`)
+            record.pending = { kind: 'probe', attempts: 0, id: `worker-watch:${record.run.id}:probe:${record.history.length}`,
+              text: 'Status only: report the current status of your original assignment, any completed result, and any blocker. This message does not authorize resuming or starting work.' }
+          }
+          record.seenAt = now
+        }
+        this.host.store.set(records(record.run.id), record)
+      })
+      // Revalidate every asynchronous retry using this pass's fresh observation. Never send to busy/unknown/missing workers.
+      if (observation.state === 'idle' && !observation.activeBackground && !this.held()) await this.deliver(entry.run.id)
+    }
+  }
+  private async deliver(id: string): Promise<void> {
+    const record = this.host.store.get(records(id))
+    const pending = record?.pending
+    if (!record || !pending || terminal(record.state)) return
+    // The attempt is recorded before the send, so a crash between the two leaves evidence rather than silence.
+    this.host.store.atomic(() => {
+      const current = this.host.store.get(records(id))
+      if (!current?.pending || current.pending.id !== pending.id || terminal(current.state)) return
+      current.pending.attempts++
+      this.host.store.set(records(id), current)
+    })
+    try {
+      await this.host.send(record.run, pending.id, pending.text)
+    } catch (error) {
+      // Re-read before recording the failure: a pass that observed a reply meanwhile may have completed the run.
+      this.host.store.atomic(() => {
+        const current = this.host.store.get(records(id))
+        if (!current?.pending || current.pending.id !== pending.id) return
+        current.pending.error = String(error)
+        this.host.store.set(records(id), current)
+      })
+      return
+    }
+    this.host.store.atomic(() => {
+      const current = this.host.store.get(records(id))
+      // Only the intent this attempt carried is retired; a completed record must not be rewritten.
+      if (!current || terminal(current.state) || current.pending?.id !== pending.id) return
+      delete current.pending
+      current.responseAt = this.now()
+      // The response window starts at this observation, and only later passes that also see the worker idle extend it.
+      current.awaitingAnswer = true
+      current.idleAfterSendMs = 0
+      current.idleAwaiting = true
+      if (pending.kind === 'resume') this.transition(current, 'recovering', 'Original assignment resume message delivered')
+      else if (current.state !== 'probing') current.state = 'probing'
+      this.host.store.set(records(id), current)
+    })
+  }
+}
