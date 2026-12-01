@@ -5,7 +5,7 @@
  */
 import { expect, it } from 'vitest'
 import {
-  latestOf, messageTarget, normalizeDraft, orderGroups, taskSessionLink,
+  groupByProject, latestOf, messageTarget, normalizeDraft, orderGroups, startsCollapsed, taskSessionLink,
   type IterationGroup, type IterationTask,
 } from '../src/app/task-iteration.ts'
 
@@ -55,4 +55,26 @@ it('normalizes a create request: trims, defaults the status, refuses an empty or
   expect(normalizeDraft({ title: 'x', status: '  ' })).toEqual({ ok: true, title: 'x', status: 'todo' })
   expect(normalizeDraft({ title: '   ' })).toEqual({ ok: false, reason: 'emptyTitle' })
   expect(normalizeDraft({ title: 'x'.repeat(201) })).toEqual({ ok: false, reason: 'tooLong' })
+})
+
+it('groups by project, not by workspace: a project row lands under that project, an unbound row under Router', () => {
+  const groups = groupByProject([
+    task({ id: 'worker:a', projectId: 'p-ark', projectKey: 'ARK', projectName: 'ark', updatedAt: '2026-11-01T00:00:00.000Z' }),
+    task({ id: 'worker:b', projectId: 'p-kal', projectKey: 'KALIFOR', projectName: 'kali', updatedAt: '2026-12-01T09:00:00.000Z' }),
+    task({ id: 'manual:c', updatedAt: '2026-11-20T00:00:00.000Z' }),
+  ])
+  // Router's own work is pinned first even though its newest row is older than KALIFOR's.
+  expect(groups.map(item => item.id)).toEqual(['router', 'project:p-kal', 'project:p-ark'])
+  expect(groups[0]!.tasks.map(row => row.id)).toEqual(['manual:c'])
+  expect(groups[1]!.key).toBe('KALIFOR')
+  expect(groups[2]!.tasks.map(row => row.id)).toEqual(['worker:a'])
+  // Two rows of one project never split into two groups, and an id-only project still gets a heading.
+  const same = groupByProject([task({ id: 'x1', projectId: 'p-1' }), task({ id: 'x2', projectId: 'p-1' })])
+  expect(same).toHaveLength(1)
+  expect(same[0]!.key).toBe('p-1'.slice(0, 8))
+})
+
+it('folds project groups by default and leaves the Router group open', () => {
+  expect(startsCollapsed({ id: 'router' })).toBe(false)
+  expect(startsCollapsed({ id: 'project:p-ark' })).toBe(true)
 })

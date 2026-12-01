@@ -34,6 +34,16 @@ export interface IterationTask {
   readonly ticketId?: string
   /** The Router's idempotent request key, when it published the row. */
   readonly workerId?: string
+  /**
+   * The **project** this row belongs to, as the Router knows it: the `managed_router.project_id` of the Router binding
+   * that published it. Deliberately a project, not a Workspace: a Workspace groups conversations by directory, while a
+   * project groups the work itself, and the workbench groups by project.
+   */
+  readonly projectId?: string
+  /** The project's short key (`ARK`, `KALIFOR`) when the board supplied one, for the group heading. */
+  readonly projectKey?: string
+  /** The project's display name when the board supplied one. */
+  readonly projectName?: string
 }
 
 /** A project group as the panel lists it. */
@@ -117,4 +127,45 @@ export function normalizeDraft(draft: TaskDraft): { ok: true; title: string; sta
   if (title === '') return { ok: false, reason: 'emptyTitle' }
   if (title.length > 200) return { ok: false, reason: 'tooLong' }
   return { ok: true, title, status: (draft.status ?? 'todo').trim() || 'todo' }
+}
+
+/** The group the Router's own work lives in: work it published with no project binding. */
+export const ROUTER_GROUP = { id: 'router', key: 'ROUTER', name: 'Router' } as const
+
+/**
+ * Group the rows by **project**, not by Workspace.
+ *
+ * The person asked for a page-top board where a project's workers are folded away under that project; so every row that
+ * names a project becomes that project's group, and a row the Router published without a project binding stays in the
+ * Router's own group, which is pinned first. Ids are derived from the project id so a rename never splits a group.
+ * @param tasks - every row to show.
+ * @returns the groups, ordered by {@link orderGroups}: Router first, then most recent activity, stale projects last.
+ */
+export function groupByProject(tasks: readonly IterationTask[]): IterationGroup[] {
+  const groups = new Map<string, { id: string; key: string; name: string; tasks: IterationTask[] }>()
+  for (const task of tasks) {
+    const id = task.projectId === undefined || task.projectId === '' ? ROUTER_GROUP.id : `project:${task.projectId}`
+    const existing = groups.get(id)
+    if (existing !== undefined) { existing.tasks.push(task); continue }
+    const key = task.projectId === undefined || task.projectId === ''
+      ? ROUTER_GROUP.key
+      : (task.projectKey ?? task.projectId.slice(0, 8))
+    const name = task.projectId === undefined || task.projectId === ''
+      ? ROUTER_GROUP.name
+      : (task.projectName ?? task.projectKey ?? task.projectId)
+    groups.set(id, { id, key, name, tasks: [task] })
+  }
+  return orderGroups([...groups.values()].map(group => ({ ...group, latestAt: latestOf(group.tasks) })))
+}
+
+/**
+ * Whether a group starts folded.
+ *
+ * A project's workers are the detail under its heading, so they start hidden — that is what keeps a page-top board short
+ * while the Router's own group, which is the work in hand, starts open.
+ * @param group - the group about to render.
+ * @returns true for a project group, false for the Router's own.
+ */
+export function startsCollapsed(group: Pick<IterationGroup, 'id'>): boolean {
+  return group.id !== ROUTER_GROUP.id
 }
