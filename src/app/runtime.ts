@@ -793,6 +793,8 @@ export class Runtime extends Service implements SourceHost {
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
       get masterId() { return runtime.masterId },
       control: this.control, tasks: this.tasks, stream: this.stream,
+      // The Router's own rows, so `dsh-sessions` can name a Session the host catalog omits.
+      get routerTasks() { return runtime.routerTasks },
       // Read through getters on the runtime, not on this object: neither service exists until the database is open,
       // which a host awaiting another process's lock never reaches.
       get managed() {
