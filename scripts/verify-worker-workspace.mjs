@@ -18,6 +18,11 @@ const arg = name => { const i = args.indexOf(`--${name}`); return i < 0 ? undefi
 const base = (arg('base') ?? 'http://127.0.0.1:3080').replace(/\/$/, '')
 const home = resolve(arg('home') ?? process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '~', '.dsh'))
 const expected = arg('expect')
+/**
+ * The committed value, when the caller already knows it. `--workspace` exists for two honest uses: checking a host
+ * whose management API is not reachable, and self-testing this script against a synthetic home.
+ */
+const supplied = arg('workspace')
 
 const same = (left, right) => {
   const norm = value => { try { return realpathSync.native(value).replace(/[\\/]+$/, '').toLowerCase() } catch { return resolve(value).replace(/[\\/]+$/, '').toLowerCase() } }
@@ -31,8 +36,7 @@ const call = async path => {
   return await response.json()
 }
 
-const settings = await call('settings')
-const configured = settings?.blocks?.executor?.value?.workspace ?? ''
+const configured = supplied ?? (await call('settings'))?.blocks?.executor?.value?.workspace ?? ''
 console.log(`executor.workspace = ${configured === '' ? '(empty)' : configured}`)
 if (configured === '') {
   console.log('Nothing to verify yet: the panel has not written executor.workspace.')
