@@ -183,7 +183,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
     list: vi.fn(async () => ({ items: [...agents.keys()].map(sessionId => ({ sessionId, running: agents.get(sessionId)!.status === 'running',
       agentAvailable: true })) })),
     create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
-      if (agents.has(sessionId)) return
+      if (agents.has(sessionId)) return { sessionId }
       const agentCtx = new Context()
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
@@ -224,7 +224,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
         turn++
         take(true)
       })
-      const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+      const session = { id: sessionId, header: { id: sessionId }, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
@@ -242,6 +242,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
         get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
         // Once its turn ended, as DSH's does.
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) } as never)
+      return { sessionId }
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault), rename: vi.fn(async () => {}),
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),

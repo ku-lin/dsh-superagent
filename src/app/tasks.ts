@@ -19,6 +19,16 @@ export interface TaskEntry {
   priority: TaskPriority
   /** ISO timestamp of the task's last change. */
   updatedAt: string
+  /** Stable id of the Router's own row; absent on a Taskboard row, whose `identifier` is its stable key. */
+  id?: string
+  /** Which board produced the row: the Router's own store, or an optional mounted Taskboard. */
+  source?: 'router' | 'taskboard'
+  /** The conversation this task was published to, when the Router knows one. */
+  sessionId?: string
+  /** The ticket this task represents, when it came from the Router's engine. */
+  ticketId?: string
+  /** The Router's idempotent request key for a published worker task. */
+  workerId?: string
 }
 export interface TaskProjectEntry { id: string; key: string; name: string; tasks: TaskEntry[] }
 /**
@@ -26,6 +36,27 @@ export interface TaskProjectEntry { id: string; key: string; name: string; tasks
  * a locked database): the panel shows the sentence instead of an error, and nothing throws.
  */
 export interface TasksView { available: boolean; detail: string; at: string; projects: TaskProjectEntry[] }
+
+/** One row of the right pane's iteration contract: the task plus the edges it was ordered by. */
+export interface RailTaskView {
+  readonly id: string
+  readonly identifier: string
+  readonly title: string
+  readonly status: string
+  readonly source: 'router' | 'taskboard'
+  readonly sessionId?: string
+  readonly ticketId?: string
+  readonly workerId?: string
+  readonly blocksIds: readonly string[]
+  readonly blockedByIds: readonly string[]
+}
+/** The rail's answer: its rows in iteration order, and which source decided that order. */
+export interface RailView {
+  readonly at: string
+  readonly order: 'rounds' | 'status'
+  readonly tasks: readonly RailTaskView[]
+  readonly detail?: string
+}
 
 /** Most tasks one project shows; a board with thousands of rows still answers within a poll. */
 export const TASKS_PER_PROJECT = 200

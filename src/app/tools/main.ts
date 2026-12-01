@@ -18,6 +18,7 @@ import { sessionLink } from '../session-link.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
+import type { RouterTasks } from '../router-tasks.ts'
 import { ensureWorkspace, type ProvisionHost } from '../workspace-provision.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
@@ -30,6 +31,8 @@ export interface MainToolsHost {
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'prompt' | 'routerMessage' | 'createDirectWorker'>
+  /** The Router's own task board, so a message to a published worker marks its row active. */
+  readonly routerTasks?: Pick<RouterTasks, 'touchSession'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   /** The Router switch and conversation deletion (`orchestrator_router_*`, `orchestrator_session_delete`). */
   readonly control: Pick<Control, 'router' | 'stopRouter' | 'startRouter' | 'deleteSession' | 'sessionKind'>
@@ -476,6 +479,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         // shared id would make the second look like a retry of the first and be dropped. `prompt` is still idempotent for a
         // genuine retry, because a retry re-sends the same call with the same id rather than minting a new one.
         await host.sessions.prompt(sessionId, key('router-message', agent.id, randomUUID()), args.text, 'queue')
+        // The Router published this task; a message to its conversation marks the row active on the workbench.
+        host.routerTasks?.touchSession(sessionId)
         // The Router does not sit on a timer: by default it hands the message over and the answer comes back to this
         // conversation when the worker's turn ends. A positive `wait_seconds` only shortens the round trip for a caller that
         // wants the answer inline.

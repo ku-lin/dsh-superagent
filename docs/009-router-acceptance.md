@@ -186,6 +186,38 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 - **仍待外部动作**：迁移的 3 条 heldBack（`session-41781a8d…` 第 6 代、`session-5bffd5aa…`、`session-53768d05…`）仍在 `--S-deepseek_harness--` 桶；`executor.workspace` 的生产值仍为空（`GET settings` → `executor.value.workspace = ""`）；`router.paused = false`。
 - **结论**：P1 收口只剩两项不在本仓库代码内的动作——(a) 在宿主停写窗口内运行 `finalize-when-down.mjs` + `ledger-while-down.mjs`，迁移 3 条 heldBack；(b) 用户在 3080 管理页把 `executor.workspace` 写成目标目录（`S:/share/dsh_work_place`）。这两项完成前，Router 改动仍不推 GitHub。
 
+## 2026-12-01 工作台脱离 Taskboard
+
+**要求**：Router 每次发布任务或更新时自己维护任务板；工作台的会话显示不再以 taskboard 为显示前提（board 可作可选数据源）。
+
+**数据契约**（`src/app/router-tasks.ts`）
+
+- `router_task` 表落在本插件自己的 Store（`orchestrator.sqlite`）里，列：`id / identifier / title / status / priority / source / created_at / updated_at / session_id / ticket_id / worker_id`。
+- 行身份：worker 用 `worker:<请求键哈希>`，ticket 用 `ticket:<ticketId>`。**upsert 幂等**：同一 id 重复写入只更新标题/状态/时间与可空绑定，`identifier` 与 `createdAt` 保持不变。
+- 状态来源不走 board：ticket 由 `ticketTaskStatus()` 从自身生命周期推导——`ended.merged|completed → done`，其他结案 → `canceled`，有 `attention` → `blocked`，末条 assignment `running → in_progress`、`pending → todo`，否则 `backlog`。
+
+**写入点**（都在本插件内，不经 board）
+
+| 触发 | 位置 | 结果 |
+| --- | --- | --- |
+| 发布 worker（真实 `orchestrator_worker_create`） | `Sessions.createDirectWorker`（首派与重放两条路径） | 落 `worker:*` 行，带 `sessionId`、`title`、`workerId` |
+| 发消息（真实 `orchestrator_worker_message`） | `src/app/tools/main.ts` 投递后 `touchSession` | 同一行被置 `in_progress` 并刷新 `updatedAt`，不新增行 |
+| ticket 生命周期 | `runtime.ts` 的领域事件 emit 钩子：`ticket.created / resumed / ended`、`assignment.started / ended` | `ticket:*` 行随之推进（经 `store.afterCommit`，回滚不落盘） |
+
+**rail 契约**（`GET tasks/rail`，形状先定、客户端暂不切）
+
+- `{ at, order: 'rounds' | 'status', tasks: RailTaskView[], detail? }`；每行含 `id/identifier/title/status/source/sessionId?/ticketId?/workerId?/blocksIds/blockedByIds`。
+- 顺序来源：有 round id（`runtime.roundOrder()` 取最近一次 run 的 round 序列）时按 rounds 优先、其余按状态序，`order='rounds'`；无则纯状态序 `order='status'`。
+- **客户端未切换**：`src/client/task-rail-data.ts` 仍读 `/taskboard/snapshot` 与 `/taskboard/task.detail`，切换留到前端阶段。
+
+**验证方式与限制**
+
+- 端到端：`tests/router-tasks-e2e.spec.ts` 用**真实 Runtime + 真实 Store + 真实工具**跑一遍——发布 worker → 发消息 → `ticket.created → assignment.started → ticket.ended(done) → ticket.resumed(todo) → ticket.stopped(canceled)` → 无 board 时 `GET tasks` 为 `available:true`（`detail` 写明 Router tasks only）→ 挂 board 后合并出 `ROUTER` + `FIXTURE` 且分别标 `source: router / taskboard` → `GET tasks/rail` 返回 `order=status`。证据落盘 `.artifacts/router-tasks-e2e.json`（8 个步骤，逐步记录行状态）。
+- 单测：`tests/router-tasks.spec.ts` 覆盖无 board 可用、可选合并、幂等、ticket 状态推导、`touchSession`、rail 两种顺序（7 条）。
+- 隔离实例：独立 `DSH_HOME` + 端口 3097 的旁路宿主上，无 taskboard 时 `GET tasks` 返回 `available:true` 且 `projects=[ROUTER]`；手工种一行后同路由返回该行（含 `sessionId`），`GET tasks/rail` 同步可见。实例用完即停并删除目录。
+- **限制**：`executor.workspace` 仍为空（由用户在面板写入，本轮不代写）；3 条迁移会话在 `dsh-sessions` 列表不可见的问题未处理；前端未切换。
+- **全量测试**：本轮只跑 `(runtime|router-*|panel-*|http|tasks)` 共 32 文件 410 条全绿，未重跑全量。已知 Windows 平台套件失败 38 条（`deployment/environment/commands/service-script/sources`：`EPERM symlink`、无 `sleep`/`sh` 等），与 11-29 基线同类，非本轮引入。
+
 ## 复验步骤
 
 宿主自然重启后：

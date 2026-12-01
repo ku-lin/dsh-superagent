@@ -39,6 +39,8 @@ import { ProjectKnowledge } from './project-knowledge.ts'
 import { RouterRegistry } from './router-registry.ts'
 import { RouterSessionHost, refreshRouterSession, type RouterSessionIo } from './router-session-host.ts'
 import { TaskboardReader, taskboardDatabase } from './tasks.ts'
+import { RouterTasks, TaskBoard } from './router-tasks.ts'
+import { roundIteratorKey } from './round-iterator.ts'
 import { Control, routerStopped, sessionRoot } from './control.ts'
 import { acquireStateLock, describeLock, lockPath, type LockAttempt, type LockPolicy, type LockRefusal } from './state-lock.ts'
 import { selectRouterSessions, sessionTitle } from './router-sessions.ts'
@@ -247,7 +249,9 @@ export class Runtime extends Service implements SourceHost {
    * The Router panel's task list, read out of the Taskboard plugin's store. Built even while another process holds
    * the state directory: it needs no state of its own, and the panel then keeps its list instead of losing it.
    */
-  readonly tasks: TaskboardReader
+  readonly tasks: TaskBoard
+  /** The Router's own task board; absent only while another process holds the state directory. */
+  readonly routerTasks?: RouterTasks
   /** The panel's live channel: every change a person can see is announced here instead of being polled for. */
   readonly stream = new StreamHub()
   /**
@@ -263,6 +267,17 @@ export class Runtime extends Service implements SourceHost {
   private initialMasterId!: string
   get masterId(): string {
     return this.routers?.successorOf(this.initialMasterId)?.sessionId ?? this.initialMasterId
+  }
+  /** The current round iterator run's round ids, in order, for the rail's contract; undefined when no run is stored. */
+  roundOrder(): readonly string[] | undefined {
+    if (!this.store) return undefined
+    let best: { revision: number; rounds: readonly { id: string }[] } | undefined
+    for (const key of this.store.keys(roundIteratorKey)) {
+      const state = this.store.get(key) as { revision?: number; rounds?: readonly { id: string }[] } | undefined
+      if (state?.rounds === undefined) continue
+      if (best === undefined || (state.revision ?? 0) > best.revision) best = { revision: state.revision ?? 0, rounds: state.rounds }
+    }
+    return best?.rounds.map(round => round.id)
   }
   private readonly sourceLinks = new TextCache(200_000)
   /**
@@ -303,8 +318,10 @@ export class Runtime extends Service implements SourceHost {
     // late is picked up without restarting this plugin; nothing here reads or writes dsh-superagent's own state.
     // The service is unwrapped as `unknown` because this package has no dependency on the Taskboard package.
     const taskboard = () => (ctx as unknown as { get(name: string): unknown }).get('taskboard')
-    this.tasks = new TaskboardReader(() => taskboardDatabase({
+    const taskboardReader = new TaskboardReader(() => taskboardDatabase({
       service: taskboard() as { config?: { databasePath?: unknown } } | undefined }))
+    // The Router's own rows are the board's authoritative half; a mounted Taskboard is optional enrichment.
+    this.tasks = new TaskBoard(() => this.routerTasks, taskboardReader)
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     // A predecessor killed a moment ago still holds its lock directory for the stale window, so the attempts wait it out:
     // giving up here used to throw out of the constructor, which left the plugin unmounted, every route 404, and the
@@ -331,6 +348,8 @@ export class Runtime extends Service implements SourceHost {
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      // The Router's own task board shares the Store's transaction boundary and announces every committed change.
+      const routerTasks = this.routerTasks = new RouterTasks(store, () => { this.stream.publish('tasks') })
       // Project knowledge and the managed-Router registry share the one Store transaction boundary: a receipt is minted
       // and consumed inside `store.atomic`, so an operation cannot commit against a snapshot that moved underneath it.
       const knowledge = this.knowledge = new ProjectKnowledge(store)
@@ -412,6 +431,7 @@ export class Runtime extends Service implements SourceHost {
         // what stops it from acting on the project afterwards.
         managedRouterAllowed: sessionId => routers.list().some(identity => identity.sessionId === sessionId),
         environment,
+        routerTasks,
         // Configured, or beside the state directory and outside the project's checkout: the Router talks about the
         // deployment, so its conversation is not one of the deployment's own source-tree conversations.
         routerDirectory: () => machine.routerDir,
@@ -454,6 +474,16 @@ export class Runtime extends Service implements SourceHost {
           // commits. A rolled-back transaction announces nothing, which is why this waits for `afterCommit`.
           const topic = streamTopicOf(event)
           if (topic) store.afterCommit(() => { stream.publish(topic) })
+          // The Router's own task board follows the tickets it publishes: created, resumed or ended, and either edge of
+          // an assignment. Written after the engine transaction commits, so a rolled-back change never lands.
+          if (event.type === 'ticket.created' || event.type === 'ticket.resumed' || event.type === 'ticket.ended'
+            || event.type === 'assignment.started' || event.type === 'assignment.ended') {
+            const ticketId = (event.data as { ticketId?: string }).ticketId
+            if (ticketId !== undefined) store.afterCommit(() => {
+              const ticket = store.tickets.get(ticketId)
+              if (ticket !== undefined) runtime.routerTasks?.upsertTicket(ticket)
+            })
+          }
           // What the patrol watches moved: a ticket appeared, ended, resumed, or one of its assignments
           // ended. Its own thresholds cover time; these are the changes a clock cannot predict.
           if (PATROL_EVENTS.has(event.type)) store.afterCommit(() => { runtime.patrol?.request() })
@@ -517,7 +547,7 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
       get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+      this.toolHost = { context: ctx, engine, store, prompts, sessions, routerTasks, settings: this.settings, assessor, resources,
         control: this.control,
         // A worker's own failed/blocked report enters the failure log in the same transaction as the report itself.
         get failures() { return runtime.failures },

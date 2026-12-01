@@ -21,6 +21,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { ROUTER_PRESET, WORKER_PRESET } from './router-sessions.ts'
+import type { RouterTasks } from './router-tasks.ts'
 import { filterAllowedTools, roleCardById, type RoleCard } from './role-cards.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
@@ -112,6 +113,8 @@ export interface SessionsHost {
    * stops the Router from being accounted to the deployment's Workspace, where every other conversation already sits.
    */
   routerDirectory(): string
+  /** The Router's own task board, so a published worker and later messages become task rows. */
+  readonly routerTasks?: Pick<RouterTasks, 'upsertWorker' | 'touchSession'>
 }
 
 /**
@@ -526,6 +529,7 @@ export class Sessions {
        const existing = this.host.store.get(record)
        if (existing?.signature !== signature || existing?.roleCardId !== roleCard?.id || existing?.roleCardVersion !== roleCard?.version)
          throw new Error('This request_id already names a different task or role card')
+      this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, sessionId: result.agent.id })
       return { ...result, replayed: true }
     }
     const launch = async () => {
@@ -574,6 +578,7 @@ export class Sessions {
         await this.prompt(agent.id, key('direct-worker-input', request), input.text, 'queue')
         this.host.store.set(record, { ...state, delivered: true })
       }
+      this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, sessionId: agent.id })
       return { agent, from, replayed }
     }
     const operation = launch()

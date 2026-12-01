@@ -1,0 +1,185 @@
+/**
+ * The Router's own task board.
+ *
+ * The workbench used to read only another plugin's Taskboard store, so a profile without that plugin showed
+ * "no Taskboard database" and the Router's own published work was invisible. This module makes the Router the
+ * authoritative owner: every task it publishes or updates is persisted here, `GET tasks` always reads it, and a
+ * mounted Taskboard is an optional enrichment rather than a prerequisite.
+ *
+ * The table is local to this plugin's Store and written only through `upsert*`, so a repeated publish is idempotent
+ * (same id, updated fields) and every committed write announces the `tasks` topic.
+ */
+import type { Store } from './store.ts'
+import type { Ticket } from '../core/index.ts'
+import { taskPriority, taskStatus, type TaskPriority, type TaskStatus } from './task-status.ts'
+import type { RailTaskView, RailView, TaskEntry, TasksView, TaskboardReader } from './tasks.ts'
+
+export type RouterTaskSource = 'worker' | 'ticket'
+export interface RouterTask {
+  id: string
+  identifier: string
+  title: string
+  status: TaskStatus
+  priority: TaskPriority
+  source: RouterTaskSource
+  createdAt: string
+  updatedAt: string
+  sessionId?: string
+  ticketId?: string
+  workerId?: string
+}
+
+interface Row {
+  id: string; identifier: string; title: string; status: string; priority: string; source: string
+  created_at: string; updated_at: string; session_id: string | null; ticket_id: string | null; worker_id: string | null
+}
+
+export interface WorkerTaskInput {
+  workerId: string
+  title: string
+  sessionId?: string | undefined
+  status?: TaskStatus | undefined
+}
+
+const RANK: Record<TaskStatus, number> = {
+  in_progress: 0, blocked: 1, in_review: 2, todo: 3, backlog: 4, done: 5, canceled: 6,
+}
+const iso = (ms = Date.now()): string => new Date(ms).toISOString()
+/** A short, stable identifier for a task the Router created itself. */
+const identifierOf = (id: string): string => `T-${id.slice(id.indexOf(':') + 1).replace(/-/g, '').slice(0, 8).toUpperCase()}`
+
+/** The status a ticket currently reads as, from its own lifecycle. */
+export function ticketTaskStatus(ticket: Ticket): TaskStatus {
+  if (ticket.ended !== undefined) return ticket.ended.outcome === 'completed' || ticket.ended.outcome === 'merged' ? 'done' : 'canceled'
+  if (ticket.attention !== undefined) return 'blocked'
+  const last = ticket.assignments.at(-1)
+  if (last?.state === 'running') return 'in_progress'
+  if (last?.state === 'pending') return 'todo'
+  return 'backlog'
+}
+
+/** The durable Router-owned task rows. */
+export class RouterTasks {
+  constructor(private readonly store: Pick<Store, 'db' | 'atomic'>, private readonly onChange: () => void = () => {}) {
+    store.atomic(() => store.db.exec(`
+      CREATE TABLE IF NOT EXISTS router_task (
+        id TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'none', source TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        session_id TEXT, ticket_id TEXT, worker_id TEXT);
+      CREATE INDEX IF NOT EXISTS router_task_session ON router_task(session_id);
+      CREATE INDEX IF NOT EXISTS router_task_updated ON router_task(updated_at);`))
+  }
+
+  /** Every row, newest change first. */
+  read(): RouterTask[] {
+    return (this.store.db.prepare('SELECT * FROM router_task ORDER BY updated_at DESC').all() as unknown as Row[]).map(row => this.of(row))
+  }
+
+  get(id: string): RouterTask | undefined {
+    const row = this.store.db.prepare('SELECT * FROM router_task WHERE id=?').get(id) as Row | undefined
+    return row === undefined ? undefined : this.of(row)
+  }
+
+  /** Insert or update one row; the identifier and createdAt of an existing row are kept. Idempotent by `id`. */
+  upsert(input: { id: string; title: string; status: TaskStatus; source: RouterTaskSource
+    sessionId?: string | undefined; ticketId?: string | undefined; workerId?: string | undefined
+    priority?: TaskPriority | undefined }): RouterTask {
+    const now = iso()
+    const existing = this.get(input.id)
+    const identifier = existing?.identifier ?? identifierOf(input.id)
+    const createdAt = existing?.createdAt ?? now
+    this.store.atomic(() => this.store.db.prepare(`
+      INSERT INTO router_task (id, identifier, title, status, priority, source, created_at, updated_at, session_id, ticket_id, worker_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET title=excluded.title, status=excluded.status, priority=excluded.priority,
+        updated_at=excluded.updated_at, session_id=COALESCE(excluded.session_id, router_task.session_id),
+        ticket_id=COALESCE(excluded.ticket_id, router_task.ticket_id), worker_id=COALESCE(excluded.worker_id, router_task.worker_id)`)
+      .run(input.id, identifier, input.title, input.status, input.priority ?? 'none', input.source, createdAt, now,
+        input.sessionId ?? null, input.ticketId ?? null, input.workerId ?? null))
+    this.onChange()
+    return this.get(input.id)!
+  }
+
+  /** A worker the Router published, keyed by the request key that makes retries idempotent. */
+  upsertWorker(input: WorkerTaskInput): RouterTask {
+    return this.upsert({ id: `worker:${input.workerId}`, title: input.title, status: input.status ?? 'in_progress',
+      source: 'worker', sessionId: input.sessionId, workerId: input.workerId })
+  }
+
+  /** A ticket, keyed by its id; its title, status and worker binding follow the ticket's own lifecycle. */
+  upsertTicket(ticket: Ticket): RouterTask {
+    const sessionId = ticket.assignments.at(-1)?.sessionId
+    return this.upsert({ id: `ticket:${ticket.id}`, title: ticket.title, status: ticketTaskStatus(ticket),
+      source: 'ticket', ticketId: ticket.id, sessionId })
+  }
+
+  /** A message went to a conversation the Router published; mark that task active. Returns false when no row matched. */
+  touchSession(sessionId: string, status: TaskStatus = 'in_progress'): boolean {
+    const rows = this.store.db.prepare('SELECT id FROM router_task WHERE session_id=?').all(sessionId) as unknown as { id: string }[]
+    if (rows.length === 0) return false
+    const now = iso()
+    this.store.atomic(() => {
+      const update = this.store.db.prepare('UPDATE router_task SET status=?, updated_at=? WHERE session_id=?')
+      for (const row of rows) update.run(status, now, sessionId)
+    })
+    this.onChange()
+    return true
+  }
+
+  private of(row: Row): RouterTask {
+    return { id: row.id, identifier: row.identifier, title: row.title, status: taskStatus(row.status),
+      priority: taskPriority(row.priority), source: row.source === 'ticket' ? 'ticket' : 'worker',
+      createdAt: row.created_at, updatedAt: row.updated_at,
+      ...row.session_id === null ? {} : { sessionId: row.session_id },
+      ...row.ticket_id === null ? {} : { ticketId: row.ticket_id },
+      ...row.worker_id === null ? {} : { workerId: row.worker_id } }
+  }
+}
+
+/** `GET tasks`: the Router's own rows always, plus a mounted Taskboard's rows as an optional enrichment. */
+export class TaskBoard {
+  constructor(private readonly routerTasks: () => RouterTasks | undefined, private readonly board: TaskboardReader) {}
+
+  /** Drop the optional board's cached snapshots, so the next read sees a committed change. */
+  invalidate(): void { this.board.invalidate() }
+
+  read(project?: string): TasksView {
+    const at = iso()
+    const filter = (project ?? '').trim()
+    const own = this.routerTasks()?.read() ?? []
+    const routerEntry = { id: 'router', key: 'ROUTER', name: 'Router', tasks: own.map(task => this.entry(task)) }
+    const wantsRouter = filter === '' || filter.toLowerCase() === 'router'
+    const board = this.board.read(filter || undefined)
+    const projects = [...wantsRouter ? [routerEntry] : [],
+      ...board.available ? board.projects.map(item => ({ ...item, tasks: item.tasks.map(task => ({ ...task, source: 'taskboard' as const })) })) : []]
+    return { available: true, detail: board.available ? '' : `Router tasks only${board.detail ? `; ${board.detail}` : ''}`, at, projects }
+  }
+
+  /**
+   * The right pane's iteration contract. `order` names where the sequence came from: `rounds` when the caller supplied
+   * the current run's round ids (matching tasks lead, the rest fall back), otherwise `status`.
+   */
+  rail(order: readonly string[] = []): RailView {
+    const at = iso()
+    const index = new Map(order.map((id, at) => [id, at]))
+    const position = (task: RouterTask): number | undefined => index.get(task.id) ?? (task.workerId === undefined ? undefined : index.get(task.workerId))
+      ?? (task.ticketId === undefined ? undefined : index.get(task.ticketId))
+    const rows = (this.routerTasks()?.read() ?? []).map(task => ({ task, at: position(task) }))
+    rows.sort((left, right) => (left.at ?? Number.MAX_SAFE_INTEGER) - (right.at ?? Number.MAX_SAFE_INTEGER)
+      || RANK[left.task.status] - RANK[right.task.status] || left.task.identifier.localeCompare(right.task.identifier))
+    const tasks: RailTaskView[] = rows.map(({ task }) => ({ id: task.id, identifier: task.identifier, title: task.title,
+      status: task.status, source: 'router', ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
+      ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
+      ...task.workerId === undefined ? {} : { workerId: task.workerId }, blocksIds: [], blockedByIds: [] }))
+    return { at, order: order.length > 0 ? 'rounds' : 'status', tasks }
+  }
+
+  private entry(task: RouterTask): TaskEntry {
+    return { identifier: task.identifier, title: task.title, status: task.status, priority: task.priority,
+      updatedAt: task.updatedAt, id: task.id, source: 'router',
+      ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
+      ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
+      ...task.workerId === undefined ? {} : { workerId: task.workerId } }
+  }
+}

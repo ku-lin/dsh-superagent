@@ -5,7 +5,7 @@ import type { FailureKind, FailureRecord } from './failures.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { RouterSessionRow } from './router-sessions.ts'
 import type { PromptsView, StateView, TicketPageView, ManagedRouterKnowledgeView } from './http.ts'
-import type { TasksView } from './tasks.ts'
+import type { RailView, TasksView } from './tasks.ts'
 import type { RouterIdentity } from './router-registry.ts'
 import type { HistoryView } from './settings-history.ts'
 import type { OverviewView } from './views/overview.ts'
@@ -85,11 +85,15 @@ export interface Api {
   'GET router-events': { response: { counts: { type: string; count: number }[] } }
   'GET router-event-sample': { query?: { type?: string }; response: { found: string | null } }
   /**
-   * Read-only Taskboard rows for the Router's task-list panel: every project with its unfinished tasks, or one project
-   * when `project` names its key. The board belongs to the Taskboard plugin; this route opens it read-only and answers
-   * `available: false` with a sentence when it cannot (a board that does not exist yet is not an error).
+   * The Router's own task rows (always available) plus, when one is mounted, the Taskboard's projects as optional
+   * enrichment; one project when `project` names its key. A missing Taskboard degrades the detail, never the answer.
    */
   'GET tasks': { query?: { project?: string }; response: TasksView }
+  /**
+   * The right pane's iteration contract: the Router's rows in order, with `order` naming whether round ids or status
+   * decided it. The client switch to this route is a later frontend change; the shape is fixed here.
+   */
+  'GET tasks/rail': { response: RailView }
   /**
    * The ordered log of failures a fixed code path recorded (a worker that ended in an error, a turn whose reason was
    * `error`, a disposed worker with a running assignment, a `failed`/`blocked` report, a prepare timeout, a shell job's

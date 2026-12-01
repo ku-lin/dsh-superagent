@@ -372,6 +372,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET router-sessions': { answer: () => server.routerSessions },
   'GET tasks': { query: ['project'], answer: ({ query }) => query.project
     ? { ...server.tasks, projects: server.tasks.projects.filter(project => project.key === query.project) } : server.tasks },
+  'GET tasks/rail': { answer: () => ({ at: server.tasks.at, order: 'status' as const,
+    tasks: server.tasks.projects.flatMap(project => project.tasks.map(task => ({ id: task.identifier,
+      identifier: task.identifier, title: task.title, status: task.status, source: 'router' as const,
+      ...task.sessionId === undefined ? {} : { sessionId: task.sessionId }, blocksIds: [], blockedByIds: [] }))) }) },
   'GET worker/failures': { query: ['ticket', 'kind', 'limit'], answer: ({ query }) => {
     const shown = server.failures.filter(record => (query.ticket === undefined || record.ticketId === query.ticket)
       && (query.kind === undefined || record.kind === query.kind))
