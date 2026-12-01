@@ -33,6 +33,14 @@ export interface RailTask {
   readonly blocksIds: readonly string[]
   /** Ids that block this row: all of them must be done before it can start. */
   readonly blockedByIds: readonly string[]
+  /** The conversation this task was published to, when the Router knows one. */
+  readonly sessionId?: string
+  /** The ticket this row represents, when it came from the Router's engine. */
+  readonly ticketId?: string
+  /** The Router's idempotent request key for a published worker task. */
+  readonly workerId?: string
+  /** Which board produced the row, when more than one could have. */
+  readonly source?: 'router' | 'taskboard'
 }
 
 /** What one read produced, including why it produced nothing and how complete it is. */
@@ -50,6 +58,10 @@ export interface RailResult {
   readonly relationsUnread?: readonly string[]
   /** Whether any row carried a real `blocks` edge, i.e. whether the order below is grounded in the board or in status. */
   readonly hasEdges: boolean
+  /** Which source produced the rows: the Router's own board, or the optional mounted Taskboard. */
+  readonly source?: 'router' | 'taskboard'
+  /** Who decided the sequence, when the Router answered: its rounds, or plain status order. */
+  readonly order?: 'rounds' | 'status'
 }
 
 /** The board's statuses, and the order the rail falls back to when the board carries no edges. */
@@ -115,13 +127,45 @@ async function rpc<T>(method: string, payload: Record<string, unknown>): Promise
 }
 
 /**
+ * Read the Router's own iteration contract: `GET tasks/rail`.
+ *
+ * The Router owns the task rows it publishes, so this is the primary source and it answers with no Taskboard at all.
+ * `order` says which authority decided the sequence — the Router's rounds, or plain status — and the rows carry the
+ * session/ticket/worker ids that let the rail name the conversation a step belongs to.
+ * @returns the rows in the Router's order.
+ * @throws when the route is absent (an older host) or answers something that is not a rail contract.
+ */
+export async function loadRouterRailTasks(): Promise<RailResult> {
+  const response = await fetch('/orchestrator/api/tasks/rail', { credentials: 'omit',
+    signal: AbortSignal.timeout(15_000), headers: { 'x-orchestrator-request': '1' } })
+  if (!response.ok) throw new Error(`tasks/rail ${response.status}`)
+  const body = await response.json() as { order?: unknown; tasks?: unknown }
+  if (!Array.isArray(body.tasks)) throw new Error('tasks/rail did not answer a task list')
+  const tasks: RailTask[] = (body.tasks as Record<string, unknown>[]).map(row => ({
+    identifier: String(row.identifier ?? row.id ?? ''),
+    ...typeof row.id === 'string' ? { id: row.id } : {},
+    title: String(row.title ?? ''),
+    status: String(row.status ?? ''),
+    ...typeof row.sessionId === 'string' ? { sessionId: row.sessionId } : {},
+    ...typeof row.ticketId === 'string' ? { ticketId: row.ticketId } : {},
+    ...typeof row.workerId === 'string' ? { workerId: row.workerId } : {},
+    blocksIds: Array.isArray(row.blocksIds) ? row.blocksIds.map(String) : [],
+    blockedByIds: Array.isArray(row.blockedByIds) ? row.blockedByIds.map(String) : [],
+  }))
+  return { tasks, hasEdges: tasks.some(task => task.blocksIds.length > 0 || task.blockedByIds.length > 0),
+    source: 'router', order: body.order === 'rounds' ? 'rounds' : 'status' }
+}
+
+/**
  * Read the board's tasks across every project, with their real `blocks` edges.
  *
- * A project that fails to answer is skipped rather than failing the whole list, so one broken board does not hide the
- * others' work; but it is named in `unreadable`, so the list never claims to be complete when it is only partial.
+ * The fallback for a host whose Router route is absent: a profile that mounted the Taskboard before this plugin learned
+ * to own its board still shows the work. A project that fails to answer is skipped rather than failing the whole list,
+ * so one broken board does not hide the others' work; but it is named in `unreadable`, so the list never claims to be
+ * complete when it is only partial.
  * @returns the merged rows in status order (the caller orders by edges), with what the read could not cover.
  */
-export async function loadRailTasks(): Promise<RailResult> {
+export async function loadBoardRailTasks(): Promise<RailResult> {
   let board: Snapshot
   try { board = await rpc<Snapshot>('snapshot', {}) }
   catch (failure) { return { tasks: [], error: failure instanceof Error ? failure.message : String(failure), hasEdges: false } }
@@ -203,8 +247,31 @@ export async function loadRailTasks(): Promise<RailResult> {
   const hasEdges = tasks.some(task => task.blocksIds.length > 0 || task.blockedByIds.length > 0)
   tasks.sort((left, right) => (RANK[left.status] ?? 9) - (RANK[right.status] ?? 9)
     || left.identifier.localeCompare(right.identifier))
-  return { tasks, projects: projects.length, hasEdges,
+  return { tasks, projects: projects.length, hasEdges, source: 'taskboard' as const,
     ...unreadable.length === 0 ? {} : { unreadable },
     ...truncated.length === 0 ? {} : { truncated },
     ...relationsUnread.length === 0 ? {} : { relationsUnread } }
+}
+
+/**
+ * Read the work the Router is driving.
+ *
+ * The Router owns its board, so its own contract answers first and needs no Taskboard. The board read is a bounded
+ * fallback for a host whose Router route is missing (an older build) or momentarily unavailable; when it too fails, the
+ * failure is reported instead of an empty track, because an empty track reads as "nothing is open".
+ * @returns the rows, and which source and sequence authority produced them.
+ */
+export async function loadRailTasks(): Promise<RailResult> {
+  try { return await loadRouterRailTasks() }
+  catch (routerFailure) {
+    try {
+      const fallback = await loadBoardRailTasks()
+      // A board that answered at all is the better answer; one that answered nothing keeps the Router's own error.
+      return fallback.error === undefined || fallback.tasks.length > 0 ? fallback
+        : { ...fallback, error: `${routerFailure instanceof Error ? routerFailure.message : String(routerFailure)}; ${fallback.error}` }
+    } catch (boardFailure) {
+      return { tasks: [], hasEdges: false,
+        error: `${routerFailure instanceof Error ? routerFailure.message : String(routerFailure)}; ${boardFailure instanceof Error ? boardFailure.message : String(boardFailure)}` }
+    }
+  }
 }

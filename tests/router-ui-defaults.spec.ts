@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 import { defaultConversationView, defaultTreeStyle } from '../src/client/trajectory-default.ts'
-import { loadRailTasks, type RailTask } from '../src/client/task-rail-data.ts'
+import { loadBoardRailTasks, loadRailTasks, type RailTask } from '../src/client/task-rail-data.ts'
 import { trackOrder } from '../src/client/task-rail.tsx'
 
 afterEach(() => { localStorage.clear(); vi.unstubAllGlobals() })
@@ -35,7 +35,7 @@ it('merges project snapshots and reports missing and truncated boards', async ()
       ? { tasks: [{ id: 'b1', identifier: 'B-1', title: 'Real B', status: 'blocked', projectId: 'b' }], tasksTruncated: true }
       : { projects, tasks: [{ id: 'a1', identifier: 'A-1', title: 'Real A', status: 'todo', projectId: 'a' }] })
   }))
-  const result = await loadRailTasks()
+  const result = await loadBoardRailTasks()
   expect(result.tasks.map(task => task.identifier)).toEqual(['B-1', 'A-1'])
   expect(result.projects).toBe(3)
   expect(result.unreadable).toEqual(['C'])
@@ -63,7 +63,7 @@ it('keeps the board own blocks edges, and says so only when there are any', asyn
       { id: 'a9', identifier: 'A-9', title: 'Unrelated', status: 'todo', projectId: 'a' },
     ] })
   }))
-  const result = await loadRailTasks()
+  const result = await loadBoardRailTasks()
   expect(result.hasEdges).toBe(true)
   const byIdentifier = new Map(result.tasks.map(task => [task.identifier, task]))
   expect(byIdentifier.get('A-1')!.blocksIds).toEqual(['a2'])
@@ -79,10 +79,46 @@ it('reports rows whose relations could not be read, instead of inventing that th
       { id: 'a1', identifier: 'A-1', title: 'First', status: 'todo', projectId: 'a' },
     ] })
   }))
-  const result = await loadRailTasks()
+  const result = await loadBoardRailTasks()
   expect(result.relationsUnread).toEqual(['A-1'])
   expect(result.hasEdges).toBe(false)
   expect(result.tasks[0]!.blockedByIds).toEqual([])
+})
+
+it('reads the Router own rail contract first, with no Taskboard at all', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (String(url) === '/orchestrator/api/tasks/rail') {
+      return Response.json({ at: '2026-12-01T00:00:00Z', order: 'rounds', tasks: [
+        { id: 'worker:a', identifier: 'T-A', title: 'Published', status: 'in_progress', source: 'router',
+          sessionId: 'session-a', workerId: 'a', blocksIds: [], blockedByIds: [] },
+      ] })
+    }
+    throw new Error(`unexpected fetch ${String(url)}`)
+  }))
+  const result = await loadRailTasks()
+  expect(result.source).toBe('router')
+  expect(result.order).toBe('rounds')
+  expect(result.tasks).toHaveLength(1)
+  expect(result.tasks[0]).toMatchObject({ identifier: 'T-A', sessionId: 'session-a', workerId: 'a', status: 'in_progress' })
+  expect(result.hasEdges).toBe(false)
+})
+
+it('falls back to the board when the Router route is absent, and reports both failures otherwise', async () => {
+  // An older host has no `tasks/rail`: the mounted board is still the answer.
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (String(url) === '/orchestrator/api/tasks/rail') return new Response('', { status: 404 })
+    return board({ projects: [{ id: 'a', key: 'A' }], tasks: [
+      { id: 'a1', identifier: 'A-1', title: 'Real A', status: 'todo', projectId: 'a' }] })
+  }))
+  const fallback = await loadRailTasks()
+  expect(fallback.source).toBe('taskboard')
+  expect(fallback.tasks.map(task => task.identifier)).toEqual(['A-1'])
+
+  // Neither answers: the track says why instead of looking empty.
+  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline') }))
+  const broken = await loadRailTasks()
+  expect(broken.tasks).toEqual([])
+  expect(broken.error).toContain('offline')
 })
 
 it('walks the iteration in dependency order, not in identifier order', () => {

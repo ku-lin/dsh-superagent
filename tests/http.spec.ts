@@ -348,3 +348,24 @@ it('rejects a malformed managed-Router body and a read that cannot be pinned to 
   // The read is retried once, so exactly two receipts were minted for the one request.
   expect(drifting.calls.filter(([name]) => name === 'read')).toHaveLength(2)
 })
+
+it('names a Router-published Session the host catalog omits, without claiming it is borrowable', async () => {
+  // The host catalog answers only what it opened in this process; a task this Router published can be missing.
+  const call = serve({
+    masterId: 'orchestrator-id',
+    listDshSessions: async () => [{ sessionId: 'human-1', agentAvailable: true, updatedAt: 5, running: false, blank: false }],
+    routerTasks: { read: () => [
+      { sessionId: 'session-published', title: 'Published work', updatedAt: '2026-12-01T00:00:00Z' },
+      { sessionId: 'human-1', title: 'Already listed', updatedAt: '2026-12-01T00:00:01Z' },
+    ] },
+    store: { atomic: (work: () => unknown) => work(), tickets: { open: () => [], get: () => undefined, list: () => [], save: () => {} } },
+  })
+  const listed = await call('GET', 'dsh-sessions')
+  expect(listed.status).toBe(200)
+  const items = (listed.body as { items: { sessionId: string; title?: string; borrowable: boolean; listedBy?: string }[] }).items
+  // Both the host row and the task-known one are named, and only the host row keeps the title the host gave.
+  expect(items.map(item => item.sessionId).sort()).toEqual(['human-1', 'session-published'])
+  expect(items.find(item => item.sessionId === 'session-published')).toMatchObject(
+    { title: 'Published work', borrowable: false, listedBy: 'router-tasks' })
+  expect(items.find(item => item.sessionId === 'human-1')).toMatchObject({ borrowable: true })
+})

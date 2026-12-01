@@ -77,6 +77,8 @@ export interface HttpHost {
   readonly tasks: { read(project?: string): TasksView; rail?(order?: readonly string[]): RailView }
   /** The current round iterator run's round ids, in order, for the rail's contract. */
   readonly roundOrder?: () => readonly string[] | undefined
+  /** The Router's own task rows, so a published Session the host catalog omits is still named here. */
+  readonly routerTasks?: { read(): readonly { sessionId?: string; title: string; updatedAt: string }[] }
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -491,7 +493,19 @@ function routes(runtime: HttpHost): Routes {
       const leases = new Map(store.tickets.open().flatMap(ticket => ticket.execution?.borrowedSession
         ? [[ticket.execution.borrowedSession.sessionId, ticket] as const] : []))
       // A host can hold hundreds of Sessions; the Router acts only on those it can borrow, already leases, or sees running.
-      const shown = (await runtime.listDshSessions()).map(session => {
+      const listed = await runtime.listDshSessions()
+      // The host catalog omits conversations it did not open in this process (and every archived one), so a task this
+      // Router published could be invisible here while the Router still has to name it. Union in the sessions this
+      // plugin's own task board knows; a row the host did not describe is marked so a caller never mistakes it for a
+      // host-verified, borrowable conversation.
+      const known = new Map<string, (typeof listed)[number]>(listed.map(session => [String(session.sessionId), session] as const))
+      for (const task of runtime.routerTasks?.read() ?? []) {
+        if (task.sessionId === undefined || known.has(task.sessionId)) continue
+        known.set(task.sessionId, { sessionId: task.sessionId, updatedAt: Date.parse(task.updatedAt),
+          agentAvailable: false, running: false, blank: false, title: task.title,
+          listedBy: 'router-tasks' } as never)
+      }
+      const shown = [...known.values()].map(session => {
         const lease = leases.get(session.sessionId)
         // The host list may carry the title itself or as a `title` projection value; the panel shows the title, never the id.
         const titled = session as typeof session & { title?: string; projectionValues?: { title?: string } }
@@ -500,7 +514,8 @@ function routes(runtime: HttpHost): Routes {
           borrowable: session.agentAvailable && !session.running && session.origin !== 'subagent'
             && session.sessionId !== runtime.masterId && !session.sessionId.startsWith('worker-')
             && !lease }
-      }).filter(session => session.borrowable || session.leased || session.running || session.sessionId.startsWith('worker-'))
+      }).filter(session => session.borrowable || session.leased || session.running || session.sessionId.startsWith('worker-')
+        || (session as { listedBy?: string }).listedBy === 'router-tasks')
         .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 30)
       return { items: shown.map(({ leased: _leased, ...session }) => {
         const lease = leases.get(session.sessionId)
