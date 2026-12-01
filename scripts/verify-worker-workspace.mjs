@@ -61,19 +61,32 @@ const headerOf = dir => {
 }
 
 const sessions = join(home, 'sessions')
-const found = []
+/** Every Session log on disk, indexed by id, so a task-board row can be resolved to its header. */
+const onDisk = new Map()
 if (existsSync(sessions)) {
   for (const bucket of readdirSync(sessions)) {
     const bucketPath = join(sessions, bucket)
     let entries
     try { entries = readdirSync(bucketPath, { withFileTypes: true }) } catch { continue }
     for (const entry of entries) {
-      if (!entry.isDirectory() || !entry.name.startsWith('worker-')) continue
+      if (!entry.isDirectory()) continue
       const header = headerOf(join(bucketPath, entry.name))
-      if (header !== undefined) found.push({ sessionId: header.id, bucket, cwd: header.cwd })
+      if (header?.id !== undefined) onDisk.set(String(header.id), { sessionId: String(header.id), bucket, cwd: header.cwd })
     }
   }
 }
+
+// Which Sessions are Workers: the ones this Router published (its task board names the Session it created — that id is
+// `session-<uuid>`, not `worker-`), plus the ticket Executor's own `worker-<ticketId>` naming. Reading the board first is
+// what keeps this honest: a directory scan alone would miss every Router-published Worker.
+let published = []
+try {
+  const board = supplied === undefined ? await call('tasks') : undefined
+  published = (board?.projects ?? []).flatMap(project => project.tasks ?? [])
+    .map(task => task.sessionId).filter(sessionId => typeof sessionId === 'string')
+} catch { published = [] }
+const candidates = new Set([...published, ...[...onDisk.keys()].filter(id => id.startsWith('worker-'))])
+const found = [...candidates].map(id => onDisk.get(id)).filter(worker => worker !== undefined)
 
 // The Workspace that accounts for the directory: the registry's own answer, not a guess.
 const registry = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
