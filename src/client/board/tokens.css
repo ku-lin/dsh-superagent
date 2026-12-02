@@ -1,0 +1,693 @@
+/* dsh-superworker — the panel's common ground: what more than one view says, on top
+ * of `theme.css`. No colour is named here (every ink is an alias, or a percentage of
+ * one); the two contrast floors at the top are the panel's own numbers. */
+
+/* Box sizing, the page's own height and its reading ink. The theme keeps the
+ * canvas, the palette, the focus ring and the scrollbar; a panel that re-states
+ * any of those is drawing a second theme. */
+.superworker-page,
+.superworker-page *,
+.superworker-page::before,
+.superworker-page *::before,
+.superworker-page::after,
+.superworker-page *::after {
+  box-sizing: border-box;
+}
+
+.superworker-page {
+  margin: 0;
+  height: 100%;
+}
+
+.superworker-page {
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-s-14);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.superworker-page {
+  /* The page's side padding: one value for every page that stands on this panel, stated here so a
+   * second page cannot take a different one. */
+  --superworker-pad: 24px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .superworker-page,
+  .superworker-page *,
+  .superworker-page::before,
+  .superworker-page *::before,
+  .superworker-page::after,
+  .superworker-page *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+/* The panel's marks are drawn twice over: the register's rows and the issue
+ * band's pills are a 7px cell, the boards, the detail rows and the map's card in
+ * hand a 14px drawing, and every one of them has to survive both palettes. The
+ * theme has no tier between "reading text" and "structure",
+ * so this panel states one: the theme's own label ladder read downward from the
+ * reading ink, plus a fourth step mixed out of the third.
+ *
+ * The ladder stops at four because the ladder is what says how much is left:
+ * delivered is ink, running is the theme's link, and everything that is not in play is
+ * the same ink drawn hollow — a fifth value would buy nothing a shape cannot
+ * say.
+ *
+ *   --superworker-ink-1  the reading ink itself. A mark that must lead.
+ *   --superworker-ink-2  one step down. The panel's default fill.
+ *   --superworker-ink-3  the dimmest alias step that still clears the floor below. The
+ *               hollow ring, and the quiet end of a ramp.
+ *   --superworker-ink-4  half of the third, mixed toward the ground. Only for a mark read
+ *               as part of a dense row.
+ *
+ * The floors are ratios against the ground a mark sits on, and they are this
+ * panel's numbers, not the theme's — the theme has no such tier to point at:
+ *
+ *   --superworker-mark-floor: 3
+ *     A mark the reader resolves on its own: one square, one ring, one letter.
+ *     DSH's non-text contrast figure. `--superworker-ink-3` is the dimmest step of the
+ *     ladder that clears it in both palettes.
+ *
+ *   --superworker-mark-floor-dense: 1.5
+ *     A mark inside a dense row read as aggregate mass, where nobody resolves
+ *     one tooth: the strip of weight blocks says "this pool is heavy", and no
+ *     single slot is asked to be legible. The theme draws its own idle state
+ *     dot at 1.48:1 in the light palette, which is where this number comes
+ *     from — read off the theme, not taken from it, because the theme publishes
+ *     no such floor. Below roughly 1.2:1 the mark stops being on screen at all.
+ *
+ * `node tools/css-check.mjs` prints both floors against every mark in both
+ * palettes. Change a number here and the readings change with it.
+ *
+ * The ladder is declared on `body`, and that is load-bearing: the theme puts
+ * `--dsw-alias-*` on `body`, custom properties inherit downward only, and a
+ * var() is substituted where its declaration sits. Declared on `:root` the
+ * ladder would resolve against `html`, find no alias there, and come out empty
+ * — every mark it feeds would paint nothing, in both palettes. */
+.superworker-page {
+  --superworker-mark-floor: 3;
+  --superworker-mark-floor-dense: 1.5;
+
+  --superworker-ink-1: var(--dsw-alias-label-primary);
+  --superworker-ink-2: var(--dsw-alias-label-secondary);
+  --superworker-ink-3: var(--dsw-alias-label-tertiary);
+  --superworker-ink-4: color-mix(in srgb, var(--dsw-alias-label-tertiary) 50%, transparent);
+}
+
+/* The five marks' four values, stated once: a frame and a mark on either page say the same word
+ * with the same ink, so a reader who learned the map's green reads the window's without a lesson.
+ * A mark still takes the ink ladder where a state hue would fall under its floor (the delivered
+ * check), so what is stated here is the frame's ink; the mark's own ink is stated where it is
+ * drawn. */
+.superworker-page {
+  --superworker-state-done: var(--dsw-alias-state-success-primary);
+  --superworker-state-run: var(--dsw-alias-link);
+  --superworker-state-gate: var(--dsw-alias-state-warn-primary);
+  --superworker-state-fail: var(--dsw-alias-state-error-primary);
+}
+
+/* One cell = one issue. The register's rows and the issue band's pills read the
+ * same values, so a reader who has learned one has learned the other:
+ *
+ *   filled ink      settled — resolved
+ *   warn ring       nobody has taken it; someone has to act
+ *   ink-2 ring      on the books and nobody owes it yet
+ *   ink-3 ring      on the books and turned down
+ *
+ * A ring is an inset shadow, not a border: the mark keeps its box and the
+ * outline costs no layout. */
+.superworker-page .superworker-cell {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--superworker-ink-2);
+}
+
+.superworker-page .superworker-cell.is-rejected {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--superworker-ink-3);
+}
+
+/* Awaiting handling: the one mark that says a person has to move. */
+.superworker-page .superworker-cell.is-open {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--superworker-state-gate);
+}
+
+/* On the books and still counted, but nobody owes it yet. */
+.superworker-page .superworker-cell.is-acknowledged {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--superworker-ink-2);
+}
+
+/* ---- the state mark -------------------------------------------------------
+ * The 14px drawing the list puts on a row and the map on a card — and the map stands
+ * it on the one card that is in hand: a spinning ring while a step is open, a glyph for
+ * what it ended as, a pause for a gate, a dashed ring for work that has not
+ * started. Two views, one drawing — a card and a row are two sizes of the same
+ * reading.
+ *
+ * The spinning ring's track is the one place a structure colour stands as a
+ * graphic (DSH's own spinner draws its track the same way) and the head of the
+ * ring is the mark's own ink, so the ring keeps its width. */
+.superworker-page .superworker-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+
+.superworker-page .superworker-state svg {
+  display: block;
+}
+
+.superworker-page .superworker-state.is-run {
+  color: var(--superworker-state-run);
+  border: 1.5px solid var(--dsw-alias-border-l3);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  corner-shape: round;
+  animation: superworker-spin 0.9s linear infinite;
+}
+
+/* The check is a mark the reader resolves on its own, and the success hue does not clear this
+ * panel's 3:1 floor on the light palette — so the delivered check is reading ink, and green stands
+ * on the frame. The same rule paints the list's row and the board's count. */
+.superworker-page .superworker-state.is-done {
+  color: var(--superworker-ink-1);
+}
+
+/* Human gate: amber, the color this layout reserves for "this cell wants a person". The
+   mark itself is a pause: it is not running and delivered nothing, it is waiting for a
+   person; which gate it is, the word right of the mark says. */
+.superworker-page .superworker-state.is-gate {
+  color: var(--superworker-state-gate);
+}
+
+/* The stranded dispatch: a round is out, its claim is on disk, and nothing is moving it — it wears
+   the failed mark's ring in the failed ink, so the one break a cell can carry reads as a break on
+   the board as it does on the stage. The hover carries the remedy, so ink and words make the
+   distinction and the panel gains no shape. */
+.superworker-page .superworker-state.is-dead {
+  color: var(--superworker-state-fail);
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+/* Next in line: a dashed circle. It has not started and has not earned a state color, so it
+   drops to the ink ladder's third step. The circle is a drawn mark, so it takes the 1px
+   stroke tier; the half-pixel tier is left for edges on the flat. */
+.superworker-page .superworker-state.is-next {
+  border: 1px dashed var(--superworker-ink-3);
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+@keyframes superworker-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .superworker-page .superworker-state.is-run {
+    animation: none;
+    border-style: dashed;
+  }
+}
+
+/* A node a person has to act on. It carries the state colour as a ring, and on
+ * the panels it always stands first: it is the one reading that cannot move
+ * until someone moves it. The gates wear it — out of play waiting to be
+ * revived, a manual node that lives in the conversation, a checkpoint that
+ * just stopped the line, and a dispatch whose session is gone — and the word
+ * beside the mark says which.
+ *
+ * The ring is for a gate the reader can move on now. A gate that is only coming
+ * up — a node no line has taken in hand — waits without it: the warn colour is
+ * what says "look here" on this panel, and spending it on a node the reader can
+ * do nothing about yet is how the one that can be acted on gets missed. */
+.superworker-page .superworker-card.is-shelved,
+.superworker-page .superworker-card.is-gate {
+  box-shadow: inset 0 0 0 1px var(--superworker-state-gate);
+}
+
+/* A stranded claim is a break, not a wait: it wears the failed ink the stage's broken window wears,
+   so the one failure a cell can carry is the same red wherever the reader meets it. */
+.superworker-page .superworker-card.is-dead {
+  box-shadow: inset 0 0 0 1px var(--superworker-state-fail);
+}
+
+/* ---- marks and readouts that ride along a name ---------------------------- */
+
+/* Anything with digits in it gets tabular figures — a column of timestamps is
+ * a column, and a proportional face makes it ragged. */
+.superworker-page .superworker-num {
+  font-family: var(--ds-font-family-code);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+/* The panel's nameplate voice. DSH reserves Montserrat for its wordmark, so a
+ * panel that wears it is claiming an identity, not borrowing a display face.
+ * One declaration, because the nameplate is the same object on every view: only
+ * its size follows the header it sits in. */
+.superworker-page .superworker-brand {
+  font-family: var(--dsw-font-family-brand);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  font-size: 13px;
+  color: var(--dsw-alias-label-primary);
+}
+
+/* The word on a gate. On a card it sits right of the pause glyph; in the list it stands
+ * in the row's figures — the same slot a moment stands in. Loud where the reader can act,
+ * quiet where the node is still on its way in. */
+.superworker-page .superworker-gate {
+  font: var(--dsw-font-xxs-12);
+  color: var(--superworker-state-gate);
+  white-space: nowrap;
+}
+
+.superworker-page .superworker-gate.is-quiet {
+  color: var(--dsw-alias-label-caption);
+}
+
+/* ---- what a node is waiting on -------------------------------------------
+ * Reads as graph vocabulary, not as a deficit: ready-to-start is a node whose
+ * dependencies are all met, "N prerequisite nodes" counts the ones that are not. Never
+ * "N short" -- that describes a gap in an unknown process instead of naming the
+ * thing in the way, and the thing in the way is what the reader needs. */
+.superworker-page .superworker-deps {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-caption);
+  white-space: nowrap;
+}
+
+.superworker-page .superworker-deps.is-ready {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.superworker-page .superworker-deps b {
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.superworker-page .superworker-deps.is-ready b {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* ---- which lines a cell belongs to ---------------------------------------
+ * A cell may be walked by several lines (a re-run leaves a second walker) and held by one,
+ * and both drawings print that set once: on a card's foot, and at the list row's right end.
+ * It is a reading, not a label, so it wears the reading face in one quiet ink — and it
+ * stands only where the page holds every line, because under one scope every card and every
+ * row would wear the same word the scope control already says. */
+.superworker-page .superworker-mtag {
+  flex: none;
+  overflow: hidden;
+  font-family: var(--dsw-font-family);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--dsw-alias-label-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- tags ------------------------------------------------------------------
+ * coding / writing / art are the ledger's own three kinds, and they are a
+ * filter set, not a category tree -- `maint:*` rides alongside them. A tag is
+ * a pill: rounded, a touch lighter than its ground, the whole word inside.
+ * A bare letter would make the reader learn a second alphabet for three words.
+ *
+ * The same pill carries the settings row's layer chip (`data-layer`): it is the
+ * same small object — a word, quieter than the row it sits in. The three pages
+ * that show it each spell the factory tier after their own config key
+ * (`default` / `builtin`), so the selector names both. */
+.superworker-page .superworker-tag {
+  padding: 0 8px;
+  font: var(--dsw-font-xxxs-11);
+  font-family: var(--ds-font-family-code);
+  color: var(--dsw-alias-label-tertiary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-radius: 999px;
+  corner-shape: round;
+  white-space: nowrap;
+}
+
+.superworker-page .superworker-tag[data-layer='default'],
+.superworker-page .superworker-tag[data-layer='builtin'] {
+  color: var(--dsw-alias-label-caption);
+}
+
+/* The picker. Every view that offers a choice out of a list says it the same way,
+ * so the field is one object: the engine's own arrow is painted over by a caret
+ * of ours (the native arrow ignores the theme), and the field keeps its reading
+ * ink quiet — it is a control, not a reading. One wrapper, four call sites: the
+ * workspace in a header, the scope over the instruction list, a policy row in a
+ * line's own settings, a value in the panel's settings.
+ *
+ * The open list belongs to the engine, so the body colour goes back on every row
+ * through `option`. Without it the whole column follows the field's grey and
+ * only the row under the pointer is readable. */
+.superworker-page .superworker-pick {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.superworker-page .superworker-pick select {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  padding: 5px 26px 5px 10px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xs);
+  font: var(--dsw-font-xxs-12);
+  cursor: pointer;
+}
+
+.superworker-page .superworker-pick select:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.superworker-page .superworker-pick select option {
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+}
+
+.superworker-page .superworker-pick::after {
+  content: '\25BE';
+  position: absolute;
+  right: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 9px;
+  line-height: 1;
+  color: var(--dsw-alias-label-caption);
+  pointer-events: none;
+}
+
+/* The counter over a list: one line of arithmetic, not one cell per entry — a
+ * matrix that scales with the ledger stops being readable long before the ledger
+ * stops growing. The issue band is the one place that still totals. */
+.superworker-page .superworker-count {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-top: 4px;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-caption);
+}
+
+.superworker-page .superworker-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.superworker-page .superworker-pill .superworker-cell {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.superworker-page .superworker-pill b {
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* ---- a segmented control --------------------------------------------------
+ * Two or three readings of one thing, all named, one of them in play. Geometry
+ * is DSH's shared control: a 4px inset track in the hover fill, 2px between R8
+ * segments, and the segment in play on a layer fill with the soft elevation
+ * material — which is where its hairline lives, so it takes no border of its
+ * own. */
+.superworker-page .superworker-seg {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+/* The segment's inset is one notch narrower than DSH's own copy (0 16px): the labels here are
+ * two CJK characters while DSH's are one English word, and 16px padding overflows the 900-wide
+ * footprint tier. 12px is the largest padding that fits this footprint tier at the same font
+ * size, weight, radius and inset. */
+.superworker-page .superworker-segbtn {
+  box-sizing: border-box;
+  height: 28px;
+  margin: 0;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.superworker-page .superworker-segbtn:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.superworker-page .superworker-segbtn[aria-pressed='true'] {
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-soft);
+  color: var(--dsw-alias-label-primary);
+}
+
+.superworker-page .superworker-segbtn:focus-visible {
+  outline-offset: -2px;
+}
+
+/* A list's own scroller: it takes the height it is given and never lets the
+ * page scroll instead. */
+.superworker-page .superworker-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* A drawing that is mounted but not the one in front keeps its place — the map's camera, the
+ * list's folds and its scroll — and draws nothing. A box of its own (`display: flex`, a grid)
+ * out-ranks the browser's default `display: none` for the attribute, so the pane says it once
+ * for every drawing inside it. */
+.superworker-page .superworker-pane [hidden] {
+  display: none;
+}
+
+.superworker-page .superworker-sec {
+  margin: 0;
+}
+
+.superworker-page .superworker-sec + .superworker-sec {
+  margin-top: 14px;
+}
+
+/* A section head is a title bar: a shade above the page, four corners taken,
+ * and the title one step brighter than the rows under it. The word starts at
+ * the bar's own left edge and the fold glyph follows it — a glyph with a cell
+ * of its own would push the title into the second column, where it would read
+ * as one more option in the list. */
+.superworker-page .superworker-rowhead {
+  flex: none;
+  width: 100%;
+  height: 28px;
+  margin-bottom: 6px;
+  padding: 0 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+  align-items: center;
+  background: var(--dsw-alias-bg-layer-1);
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.superworker-page .superworker-rowhead:hover {
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.superworker-page .superworker-rowhead-key {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  justify-self: start;
+  font: var(--dsw-font-xs-strong-13);
+  color: var(--dsw-alias-label-primary);
+}
+
+/* The fold glyph follows the title: it points at what the section still holds
+ * back, so it belongs to the words, not to a column of its own. */
+.superworker-page .superworker-rowhead-key::after {
+  content: '\25BE';
+  margin-left: 8px;
+  font-size: 10px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.superworker-page .superworker-rowhead[aria-expanded='false'] .superworker-rowhead-key::after {
+  content: '\25B8';
+}
+
+.superworker-page .superworker-rowhead-figs {
+  min-width: 0;
+  grid-column: 1 / -1;
+  grid-row: 1;
+  justify-self: end;
+  text-align: right;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-caption);
+  white-space: nowrap;
+}
+
+.superworker-page .superworker-rowhead-figs b {
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* The tail's own expand control: it reports how many rows are still folded
+ * under it. Hover moves the fill under a row that is a control, never the
+ * surface of a card. */
+.superworker-page .superworker-trim {
+  flex: none;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  background: none;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-caption);
+  text-align: left;
+  cursor: pointer;
+}
+
+.superworker-page .superworker-trim:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* The setting's name: the row's one prominent word, at the reading tier. */
+.superworker-page .superworker-setlabel {
+  font: var(--dsw-font-s-14);
+  color: var(--dsw-alias-label-primary);
+}
+
+/* The line under the name. It does not describe the interface: it says what the
+ * number is and what crossing it does — a reader should not have to guess where
+ * a value comes from or what it triggers. */
+.superworker-page .superworker-setcaption {
+  margin-top: 1px;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* A number box, at the standard control's height and radius. Digits go through the
+ * code face with tabular figures, and the view that draws it sets its own width. */
+.superworker-page .superworker-numin {
+  flex: none;
+  width: 76px;
+  height: 34px;
+  padding: 0 12px;
+  font-family: var(--ds-font-family-code);
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-3);
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+}
+
+/* The line has never written this number: the box says so. It carries no digits,
+ * so it does not wear the code face. */
+.superworker-page .superworker-numin.is-unset {
+  font-family: var(--dsw-font-family);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* ---- a small action -------------------------------------------------------
+ * The panel's quiet button: a word, a hairline, R4. It owns nothing but its own drawing:
+ * a view that only reveals it under the pointer hides it from its own selector,
+ * so the same object can stand in a row that is always visible. */
+.superworker-page .superworker-mini {
+  flex: none;
+  padding: 1px 8px;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+  background: none;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xs);
+  cursor: pointer;
+}
+
+.superworker-page .superworker-mini:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+/* ---- the width handle ------------------------------------------------------
+ * One object on this panel: the seam between the detail pane's two halves. It
+ * stands in the flow and moves the sidebar's width; the body swaps, the window
+ * does not. The hit box is 10px wide, and what the reader sees is the edge of
+ * the thing it moves while what the pointer catches is the quiet ground beside
+ * it.
+ *
+ * The mark is one 2px segment, 72px tall and soft at both ends, standing at the
+ * seam's middle; nothing is drawn until the pointer lands or the keyboard
+ * reaches it. A solid segment is not a divider, so it is painted with the
+ * scrollbar ink rather than a border alpha. */
+.superworker-page .superworker-grip {
+  flex: none;
+  position: relative;
+  width: 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.superworker-page .superworker-grip::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(to bottom,
+    transparent calc(50% - 36px),
+    var(--dsw-alias-scrollbar-bg-l1) calc(50% - 8px),
+    var(--dsw-alias-scrollbar-bg-l1) calc(50% + 8px),
+    transparent calc(50% + 36px));
+  opacity: 0;
+  pointer-events: none;
+}
+
+.superworker-page .superworker-grip:hover::after,
+.superworker-page .superworker-grip:focus-visible::after {
+  opacity: 1;
+}
