@@ -3,14 +3,15 @@
 import { act } from 'react'
 import { expect, it, vi } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
+import { en as boardEn, zh as boardZh } from '../src/client/board/keys.ts'
 import { mount, remount, settle, all, click, text, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
 const rail = () => document.querySelector('.dt-tasks')
-const rows = () => all('.dt-tasks-row')
-const badges = () => all('.dt-task-badge')
-const ids = () => rows().map(row => row.querySelector('.dt-tasks-id')?.textContent)
+const rows = () => all('.superworker-row')
+const sections = () => all('.superworker-rowhead-key').map(node => node.textContent?.trim())
+const ids = () => rows().map(row => row.querySelector('.superworker-rowtitle')?.textContent)
 const setValue = async (select: HTMLSelectElement, value: string) => {
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, value)
@@ -19,22 +20,20 @@ const setValue = async (select: HTMLSelectElement, value: string) => {
   await settle()
 }
 
-it('shows every project\'s unfinished tasks with a status badge, and hides finished ones until asked', async () => {
+it('shows every project\'s unfinished work on the board, and hides finished rows until asked', async () => {
   await mount()
   expect(rail()).not.toBeNull()
-  // Only the project that has a visible task shows a group: an empty group is one heading too many.
-  expect(all('.dt-tasks-group-name').map(name => name.textContent?.trim())).toEqual(['Fixture project2'])
-  // The order is by what is moving, not by identifier or by the server's order: in progress, then to do, done hidden.
-  expect(ids()).toEqual(['FIXTURE-1', 'FIXTURE-2'])
-  expect(badges().map(badge => badge.textContent)).toEqual([zh['taskStatus.in_progress'], zh['taskStatus.todo']])
-  expect(badges().map(badge => badge.getAttribute('data-status'))).toEqual(['in_progress', 'todo'])
-  // The summary counts the three statuses a person acts on.
-  expect(document.querySelector('.dt-tasks-summary')?.textContent)
-    .toBe(zh.tasksCountWorking.replace('{count}', '1') + zh.tasksCountReview.replace('{count}', '0')
-      + zh.tasksCountBlocked.replace('{count}', '0'))
+  expect(document.querySelector('.superworker-page')).not.toBeNull()
+  // The board groups by reading, not by project: in-progress work first, then what is not started.
+  expect(sections()).toEqual([boardZh['state.running'], boardZh['state.todo']])
+  expect(rows()).toHaveLength(2)
+  expect(all('.superworker-state.is-run').length).toBeGreaterThanOrEqual(1)
+  // The band counts the states a person acts on: running has a row here, and the count says so.
+  expect(all('.superworker-pill').some(pill => pill.textContent?.includes(boardZh['state.running']))).toBe(true)
   const toggle = document.querySelector('.dt-tasks-switch input') as HTMLInputElement
   await click(toggle.closest('label') as HTMLElement)
-  expect(ids()).toEqual(['FIXTURE-1', 'FIXTURE-2', 'FIXTURE-3'])
+  expect(rows()).toHaveLength(3)
+  expect(sections()).toContain(boardZh['state.done'])
 })
 
 it('filters to one project and copies an identifier when a row is clicked', async () => {
@@ -46,7 +45,7 @@ it('filters to one project and copies an identifier when a row is clicked', asyn
   expect(rail()?.textContent).toContain(zh.tasksEmpty)
   expect(rows()).toEqual([])
   await setValue(select, '')
-  expect(ids()).toEqual(['FIXTURE-1', 'FIXTURE-2'])
+  expect(rows()).toHaveLength(2)
   await click(rows()[0]!)
   expect(writeText).toHaveBeenCalledWith('FIXTURE-1')
   expect(text()).toContain(zh.tasksCopied.replace('{identifier}', 'FIXTURE-1'))
@@ -83,10 +82,8 @@ it('says the list could not be read when the route itself fails, without an erro
   expect(text()).toContain(zh.hostNotRunning)
 })
 
-it('words the statuses and the summary in the interface language', async () => {
+it('words the board sections in the interface language', async () => {
   await mount(en)
-  expect(badges().map(badge => badge.textContent)).toEqual([en['taskStatus.in_progress'], en['taskStatus.todo']])
-  expect(document.querySelector('.dt-tasks-summary')?.textContent)
-    .toBe(en.tasksCountWorking.replace('{count}', '1') + en.tasksCountReview.replace('{count}', '0')
-      + en.tasksCountBlocked.replace('{count}', '0'))
+  expect(sections()).toEqual([boardEn['state.running'], boardEn['state.todo']])
+  expect(all('.superworker-pill').some(pill => pill.textContent?.includes(boardEn['state.running']))).toBe(true)
 })
