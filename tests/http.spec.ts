@@ -414,3 +414,18 @@ it('records a task, reads it back with a deep link, and refuses a message with n
   expect(delivered).toEqual([{ sessionId: 'session-1', text: 'please retry' }])
   expect((await call('POST', 'tasks/manual:typed/message', { text: '  ' })).status).toBe(400)
 })
+
+it('answers 409, not 500, when the task names a conversation this host cannot deliver to', async () => {
+  const call = serve({
+    masterId: 'orchestrator-id',
+    tasks: {
+      read: () => ({ available: true, detail: '', at: '', projects: [] }),
+      get: () => ({ id: 'worker:x', identifier: 'T-X', title: 'x', status: 'in_progress', origin: 'worker',
+        updatedAt: '2026-12-02T00:00:00.000Z', sessionId: 'session-missing' }),
+    },
+    sendToSession: async () => { throw new Error('session "session-missing" not found') },
+  })
+  const refused = await call('POST', 'tasks/worker:x/message', { text: 'hi' })
+  expect(refused.status).toBe(409)
+  expect(String((refused.body as { error?: string }).error)).toContain('Cannot deliver to that conversation')
+})

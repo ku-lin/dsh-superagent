@@ -411,7 +411,13 @@ function routes(runtime: HttpHost): Routes {
       const target = messageTargetOf(task as never)
       if (!target.ok) throw new RouteError(409, 'This task has no conversation to message yet')
       if (runtime.sendToSession === undefined) throw new RouteError(503, 'This host cannot deliver a message')
-      await runtime.sendToSession(target.sessionId, parsed.text)
+      try {
+        await runtime.sendToSession(target.sessionId, parsed.text)
+      } catch (error) {
+        // A task can name a conversation this host cannot resolve (a Session from another machine, or one this fresh
+        // process never opened). That is a conflict about state, not a server fault, so say so instead of a 500.
+        throw new RouteError(409, `Cannot deliver to that conversation: ${error instanceof Error ? error.message : String(error)}`)
+      }
       return { id: params.id, sessionId: target.sessionId, delivery: 'queued' as const }
     },
     /**
