@@ -128,6 +128,28 @@ describe('Router-owned tasks', () => {
     expect(byRounds.tasks.every(task => task.blocksIds.length === 0 && task.blockedByIds.length === 0)).toBe(true)
   })
 
+  it('rail: publishes the relations it was handed, and invents none for the rest', () => {
+    const first = tasks.upsertWorker({ workerId: 'w-1', title: 'first', status: 'todo' })
+    const second = tasks.upsertWorker({ workerId: 'w-2', title: 'second', status: 'blocked' })
+    const board = new TaskBoard(() => tasks, missingBoard())
+    // Only the second row's relations were "read"; the first was not, and stays edge-free rather than being given one.
+    const relations = new Map([[second.identifier, { blocks: [] as string[], blockedBy: [first.identifier] }]])
+    const read = board.rail([], relations)
+    expect(read.tasks.find(row => row.identifier === second.identifier)?.blockedByIds).toEqual([first.identifier])
+    expect(read.tasks.find(row => row.identifier === first.identifier)?.blockedByIds).toEqual([])
+    // No relations passed at all: the signature stays compatible and nothing is fabricated.
+    expect(board.rail().tasks.every(row => row.blocksIds.length === 0 && row.blockedByIds.length === 0)).toBe(true)
+  })
+
+  it('rail: an edge cannot promote the sequence to rounds', () => {
+    const only = tasks.upsertWorker({ workerId: 'w-1', title: 'only', status: 'todo' })
+    const board = new TaskBoard(() => tasks, missingBoard())
+    const relations = new Map([[only.identifier, { blocks: ['SOMEWHERE-ELSE'], blockedBy: [] as string[] }]])
+    // 'rounds' means an authority named the rounds; a card-to-card edge is a different fact and must not fake it.
+    expect(board.rail([], relations).edgeSource).toBe('none')
+    expect(board.rail([{ id: 'r-1' }], relations).edgeSource).toBe('rounds')
+  })
+
   it('places a task in the round that bound its Session, with no task-to-round column', () => {
     // The iterator records "this conversation is round 2's"; the task carries the conversation. That pairing is the
     // whole mapping, so the rail needs no column of its own and the Router's publish path stays untouched.

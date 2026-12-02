@@ -219,8 +219,13 @@ export class TaskBoard {
   /**
    * The right pane's iteration contract. `order` names where the sequence came from: `rounds` when the caller supplied
    * the current run's round ids (matching tasks lead, the rest fall back), otherwise `status`.
+   *
+   * `relations` is what the caller actually read about who blocks whom (Taskboard's `task.detail.relations`, keyed by
+   * identifier). A row it does not name ships empty edges — "this row's relations were not supplied", not a claim that
+   * nothing precedes it; deciding whether that read was trustworthy belongs to the reader.
    */
-  rail(order: readonly RoundRef[] = []): RailView {
+  rail(order: readonly RoundRef[] = [],
+    relations?: ReadonlyMap<string, { readonly blocks: readonly string[]; readonly blockedBy: readonly string[] }>): RailView {
     const at = iso()
     // The authority's own sequence, deduplicated by id in the order it was given: it is published verbatim, because it
     // is the only thing that says what precedes what. Rows that it does not name stay unnamed rather than being given a
@@ -244,8 +249,10 @@ export class TaskBoard {
     const tasks: RailTaskView[] = rows.map(({ task, at: index_ }) => ({ id: task.id, identifier: task.identifier, title: task.title,
       status: task.status, source: 'router', ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
       ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
-      ...task.workerId === undefined ? {} : { workerId: task.workerId }, blocksIds: [], blockedByIds: [],
-      // No card-to-card edge is invented: a round gate holds between whole rounds, which is what the sequence says.
+      ...task.workerId === undefined ? {} : { workerId: task.workerId },
+      // Only what the caller read. A round sequence gates whole rounds, so it still adds no card-to-card edge.
+      blocksIds: relations?.get(task.identifier)?.blocks ?? [],
+      blockedByIds: relations?.get(task.identifier)?.blockedBy ?? [],
       ...index_ === undefined ? {} : { sequenceIndex: index_ } }))
     return { at, order: sequence === undefined ? 'status' : 'rounds',
       ...sequence === undefined ? {} : { sequence },
