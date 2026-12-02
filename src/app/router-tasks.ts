@@ -10,11 +10,13 @@
  * (same id, updated fields) and every committed write announces the `tasks` topic.
  */
 import type { Store } from './store.ts'
+import { randomUUID } from 'node:crypto'
 import type { Ticket } from '../core/index.ts'
 import { taskPriority, taskStatus, type TaskPriority, type TaskStatus } from './task-status.ts'
-import type { RailTaskView, RailView, RoundRef, TaskEntry, TasksView, TaskboardReader } from './tasks.ts'
+import type { RailTaskView, RailView, RoundRef, TaskEntry, TaskProjectEntry, TasksView, TaskboardReader } from './tasks.ts'
+import { groupByProject, latestOf, orderGroups, startsCollapsed, type IterationTask } from './task-iteration.ts'
 
-export type RouterTaskSource = 'worker' | 'ticket'
+export type RouterTaskSource = 'worker' | 'ticket' | 'manual'
 export interface RouterTask {
   id: string
   identifier: string
@@ -27,11 +29,14 @@ export interface RouterTask {
   sessionId?: string
   ticketId?: string
   workerId?: string
+  /** The project this row is filed under (`managed_router.project_id`); never a Workspace. */
+  projectId?: string
 }
 
 interface Row {
   id: string; identifier: string; title: string; status: string; priority: string; source: string
   created_at: string; updated_at: string; session_id: string | null; ticket_id: string | null; worker_id: string | null
+  project_id: string | null
 }
 
 export interface WorkerTaskInput {
@@ -39,6 +44,8 @@ export interface WorkerTaskInput {
   title: string
   sessionId?: string | undefined
   status?: TaskStatus | undefined
+  /** The project the publishing Router is bound to, so the row is filed under a project rather than a Workspace. */
+  projectId?: string | undefined
 }
 
 const RANK: Record<TaskStatus, number> = {
@@ -66,9 +73,15 @@ export class RouterTasks {
         id TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
         priority TEXT NOT NULL DEFAULT 'none', source TEXT NOT NULL,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-        session_id TEXT, ticket_id TEXT, worker_id TEXT);
+        session_id TEXT, ticket_id TEXT, worker_id TEXT, project_id TEXT);
       CREATE INDEX IF NOT EXISTS router_task_session ON router_task(session_id);
-      CREATE INDEX IF NOT EXISTS router_task_updated ON router_task(updated_at);`))
+      CREATE INDEX IF NOT EXISTS router_task_updated ON router_task(updated_at);
+      CREATE INDEX IF NOT EXISTS router_task_project ON router_task(project_id);`))
+    // A database from before the project column keeps every row: the column is added, the table is not rebuilt.
+    const columns = store.db.prepare('PRAGMA table_info(router_task)').all() as unknown as { name: string }[]
+    if (!columns.some(column => column.name === 'project_id')) {
+      store.atomic(() => store.db.exec('ALTER TABLE router_task ADD COLUMN project_id TEXT'))
+    }
   }
 
   /** Every row, newest change first. */
@@ -84,27 +97,40 @@ export class RouterTasks {
   /** Insert or update one row; the identifier and createdAt of an existing row are kept. Idempotent by `id`. */
   upsert(input: { id: string; title: string; status: TaskStatus; source: RouterTaskSource
     sessionId?: string | undefined; ticketId?: string | undefined; workerId?: string | undefined
-    priority?: TaskPriority | undefined }): RouterTask {
+    priority?: TaskPriority | undefined; projectId?: string | undefined }): RouterTask {
     const now = iso()
     const existing = this.get(input.id)
     const identifier = existing?.identifier ?? identifierOf(input.id)
     const createdAt = existing?.createdAt ?? now
     this.store.atomic(() => this.store.db.prepare(`
-      INSERT INTO router_task (id, identifier, title, status, priority, source, created_at, updated_at, session_id, ticket_id, worker_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO router_task (id, identifier, title, status, priority, source, created_at, updated_at, session_id, ticket_id, worker_id, project_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET title=excluded.title, status=excluded.status, priority=excluded.priority,
         updated_at=excluded.updated_at, session_id=COALESCE(excluded.session_id, router_task.session_id),
-        ticket_id=COALESCE(excluded.ticket_id, router_task.ticket_id), worker_id=COALESCE(excluded.worker_id, router_task.worker_id)`)
+        ticket_id=COALESCE(excluded.ticket_id, router_task.ticket_id), worker_id=COALESCE(excluded.worker_id, router_task.worker_id),
+        project_id=COALESCE(excluded.project_id, router_task.project_id)`)
       .run(input.id, identifier, input.title, input.status, input.priority ?? 'none', input.source, createdAt, now,
-        input.sessionId ?? null, input.ticketId ?? null, input.workerId ?? null))
+        input.sessionId ?? null, input.ticketId ?? null, input.workerId ?? null, input.projectId ?? null))
     this.onChange()
     return this.get(input.id)!
+  }
+
+  /**
+   * A task the person typed on the workbench.
+   *
+   * Its id is `manual:<uuid>`, so it can never collide with a published worker or a ticket. It starts with no
+   * conversation: a typed task is recorded work, and a conversation is attached only when one is published for it.
+   */
+  create(input: { title: string; status?: TaskStatus | undefined; projectId?: string | undefined }): RouterTask {
+    const id = `manual:${randomUUID()}`
+    return this.upsert({ id, title: input.title.trim(), status: input.status ?? 'todo', source: 'manual',
+      ...input.projectId === undefined ? {} : { projectId: input.projectId } })
   }
 
   /** A worker the Router published, keyed by the request key that makes retries idempotent. */
   upsertWorker(input: WorkerTaskInput): RouterTask {
     return this.upsert({ id: `worker:${input.workerId}`, title: input.title, status: input.status ?? 'in_progress',
-      source: 'worker', sessionId: input.sessionId, workerId: input.workerId })
+      source: 'worker', sessionId: input.sessionId, workerId: input.workerId, projectId: input.projectId })
   }
 
   /** A ticket, keyed by its id; its title, status and worker binding follow the ticket's own lifecycle. */
@@ -128,12 +154,14 @@ export class RouterTasks {
   }
 
   private of(row: Row): RouterTask {
+    const source: RouterTaskSource = row.source === 'ticket' ? 'ticket' : row.source === 'manual' ? 'manual' : 'worker'
     return { id: row.id, identifier: row.identifier, title: row.title, status: taskStatus(row.status),
-      priority: taskPriority(row.priority), source: row.source === 'ticket' ? 'ticket' : 'worker',
+      priority: taskPriority(row.priority), source,
       createdAt: row.created_at, updatedAt: row.updated_at,
       ...row.session_id === null ? {} : { sessionId: row.session_id },
       ...row.ticket_id === null ? {} : { ticketId: row.ticket_id },
-      ...row.worker_id === null ? {} : { workerId: row.worker_id } }
+      ...row.worker_id === null ? {} : { workerId: row.worker_id },
+      ...row.project_id === null ? {} : { projectId: row.project_id } }
   }
 }
 
@@ -148,12 +176,42 @@ export class TaskBoard {
     const at = iso()
     const filter = (project ?? '').trim()
     const own = this.routerTasks()?.read() ?? []
-    const routerEntry = { id: 'router', key: 'ROUTER', name: 'Router', tasks: own.map(task => this.entry(task)) }
-    const wantsRouter = filter === '' || filter.toLowerCase() === 'router'
     const board = this.board.read(filter || undefined)
-    const projects = [...wantsRouter ? [routerEntry] : [],
-      ...board.available ? board.projects.map(item => ({ ...item, tasks: item.tasks.map(task => ({ ...task, source: 'taskboard' as const })) })) : []]
-    return { available: true, detail: board.available ? '' : `Router tasks only${board.detail ? `; ${board.detail}` : ''}`, at, projects }
+    // The board's own rows name their projects, so a group can show `ARK` instead of an opaque id.
+    const labels = new Map(board.projects.map(item => [item.id, item]))
+    const rows: IterationTask[] = own.map(task => {
+      const label = task.projectId === undefined ? undefined : labels.get(task.projectId)
+      return { id: task.id, identifier: task.identifier, title: task.title, status: task.status,
+        origin: task.source, updatedAt: task.updatedAt,
+        ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
+        ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
+        ...task.workerId === undefined ? {} : { workerId: task.workerId },
+        ...task.projectId === undefined ? {} : { projectId: task.projectId },
+        ...label === undefined ? {} : { projectKey: label.key, projectName: label.name } }
+    })
+    // Grouped by project, never by Workspace; the Router's own group is pinned and a project group starts folded.
+    const ownGroups: TaskProjectEntry[] = groupByProject(rows).map(group => ({
+      id: group.id, key: group.key, name: group.name, collapsed: startsCollapsed({ id: group.id }),
+      latestAt: group.latestAt,
+      tasks: group.tasks.map(row => {
+        const task = own.find(item => item.id === row.id)!
+        return this.entry(task)
+      }),
+    }))
+    const boardGroups: TaskProjectEntry[] = !board.available ? [] : board.projects
+      .map(item => ({ id: `project:${item.id}`, key: item.key, name: item.name, collapsed: false,
+        latestAt: latestOf(item.tasks.map(task => ({ updatedAt: task.updatedAt }))),
+        tasks: item.tasks.map(task => ({ ...task, source: 'taskboard' as const })) }))
+    // One filter over both sources: a key names its project, and `router` names the Router's own group.
+    const keep = (entry: TaskProjectEntry): boolean => filter === ''
+      || entry.key.toLowerCase() === filter.toLowerCase()
+      || (entry.id === 'router' && filter.toLowerCase() === 'router')
+      || entry.name.toLowerCase() === filter.toLowerCase()
+    const ordered = orderGroups([...ownGroups, ...boardGroups].filter(keep).map(entry => ({
+      id: entry.id, key: entry.key, name: entry.name, latestAt: entry.latestAt ?? '', tasks: [],
+    }))).map(group => [...ownGroups, ...boardGroups].find(entry => entry.id === group.id)!)
+    return { available: true, detail: board.available ? '' : `Router tasks only${board.detail ? `; ${board.detail}` : ''}`,
+      at, projects: ordered }
   }
 
   /**

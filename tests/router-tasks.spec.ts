@@ -151,3 +151,23 @@ describe('Router-owned tasks', () => {
     expect(rail.tasks[0]?.sequenceIndex).toBeUndefined()
   })
 })
+it('files a worker under its project, keeps the Router group first, and folds the project', () => {
+  tasks.upsertWorker({ workerId: 'w-ark', title: 'ark work', status: 'todo', projectId: 'p-ark' })
+  tasks.upsertWorker({ workerId: 'w-live', title: 'live work', status: 'in_progress', projectId: 'p-live' })
+  tasks.create({ title: 'typed here' })
+  const board = new TaskBoard(() => tasks, missingBoard())
+  const view = board.read()
+  expect(view.projects.map(project => project.id)).toEqual(['router', 'project:p-live', 'project:p-ark'])
+  expect(view.projects[0]?.collapsed).toBe(false)
+  expect(view.projects[1]?.collapsed).toBe(true)
+  expect(view.projects[2]?.tasks.map(task => task.title)).toEqual(['ark work'])
+})
+
+it('records a typed task with no conversation, and gives it a stable handle', () => {
+  const created = tasks.create({ title: '  typed  ', projectId: 'p-1' })
+  expect(created).toMatchObject({ title: 'typed', status: 'todo', source: 'manual', projectId: 'p-1' })
+  expect(created.id.startsWith('manual:')).toBe(true)
+  expect(created.identifier).toMatch(/^T-/)
+  expect(created.sessionId).toBeUndefined()
+  expect(tasks.get(created.id)?.title).toBe('typed')
+})

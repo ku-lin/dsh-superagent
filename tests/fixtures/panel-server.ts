@@ -376,6 +376,20 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     tasks: server.tasks.projects.flatMap(project => project.tasks.map(task => ({ id: task.identifier,
       identifier: task.identifier, title: task.title, status: task.status, source: 'router' as const,
       ...task.sessionId === undefined ? {} : { sessionId: task.sessionId }, blocksIds: [], blockedByIds: [] }))) }) },
+  'POST tasks': { body: true, answer: ({ body }) => {
+    const title = String((body as { title?: string }).title ?? '').trim()
+    return title === '' ? { refused: 'emptyTitle' } as never
+      : { id: `manual:${title}`, identifier: 'T-FIXTURE', title, status: 'todo' }
+  } },
+  'GET tasks/:id': { answer: ({ params }) => {
+    const row = server.tasks.projects.flatMap(project => project.tasks).find(task => task.identifier === params.id)
+    if (row === undefined) return { refused: 'notFound' } as never
+    return { id: row.identifier, identifier: row.identifier, title: row.title, status: row.status,
+      origin: 'worker', updatedAt: row.updatedAt,
+      ...row.sessionId === undefined ? {} : { sessionId: row.sessionId, link: `dsh://session/${row.sessionId}` } }
+  } },
+  'POST tasks/:id/message': { body: true, answer: ({ params }) => ({
+    id: params.id, sessionId: 'session-fixture', delivery: 'queued' as const }) },
   'GET worker/failures': { query: ['ticket', 'kind', 'limit'], answer: ({ query }) => {
     const shown = server.failures.filter(record => (query.ticket === undefined || record.ticketId === query.ticket)
       && (query.kind === undefined || record.kind === query.kind))

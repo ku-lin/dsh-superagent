@@ -369,3 +369,48 @@ it('names a Router-published Session the host catalog omits, without claiming it
     { title: 'Published work', borrowable: false, listedBy: 'router-tasks' })
   expect(items.find(item => item.sessionId === 'human-1')).toMatchObject({ borrowable: true })
 })
+
+it('records a task, reads it back with a deep link, and refuses a message with no conversation', async () => {
+  type Row = { id: string; identifier: string; title: string; status: string; origin: string
+    updatedAt: string; projectId?: string; sessionId?: string }
+  const rows = new Map<string, Row>()
+  const delivered: { sessionId: string; text: string }[] = []
+  const call = serve({
+    masterId: 'orchestrator-id',
+    tasks: {
+      read: () => ({ available: true, detail: '', at: '', projects: [] }),
+      create: (input: { title: string; status?: string; projectId?: string }) => {
+        const id = `manual:${input.title}`
+        const row: Row = { id, identifier: 'T-TYPED', title: input.title, status: input.status ?? 'todo',
+          origin: 'manual', updatedAt: '2026-12-02T00:00:00.000Z',
+          ...input.projectId === undefined ? {} : { projectId: input.projectId } }
+        rows.set(id, row)
+        return { id, identifier: row.identifier, title: row.title, status: row.status }
+      },
+      get: (id: string) => rows.get(id),
+    },
+    sendToSession: async (sessionId: string, text: string) => { delivered.push({ sessionId, text }) },
+  })
+
+  // Create: the title is trimmed by the route's parser and the row comes back.
+  expect(await call('POST', 'tasks', { title: '  typed  ' })).toMatchObject({ status: 200,
+    body: { id: 'manual:typed', title: 'typed', status: 'todo' } })
+  // A body without a usable title is refused by name.
+  expect((await call('POST', 'tasks', { title: '   ' })).status).toBe(400)
+  // An unknown row is 404, not an empty object.
+  expect((await call('GET', 'tasks/manual:missing')).status).toBe(404)
+  // No conversation yet: the detail omits the link and a message is a conflict.
+  const detail = await call('GET', 'tasks/manual:typed')
+  expect(detail.body).toMatchObject({ id: 'manual:typed', origin: 'manual' })
+  expect((detail.body as { link?: string }).link).toBeUndefined()
+  expect((await call('POST', 'tasks/manual:typed/message', { text: 'hi' })).status).toBe(409)
+
+  // With a conversation: the detail links to it and a message is delivered through the queued path.
+  rows.set('manual:typed', { ...rows.get('manual:typed')!, sessionId: 'session-1' })
+  const linked = await call('GET', 'tasks/manual:typed')
+  expect(linked.body).toMatchObject({ sessionId: 'session-1', link: 'dsh://session/session-1' })
+  expect(await call('POST', 'tasks/manual:typed/message', { text: ' please retry ' })).toMatchObject({
+    status: 200, body: { id: 'manual:typed', sessionId: 'session-1', delivery: 'queued' } })
+  expect(delivered).toEqual([{ sessionId: 'session-1', text: 'please retry' }])
+  expect((await call('POST', 'tasks/manual:typed/message', { text: '  ' })).status).toBe(400)
+})

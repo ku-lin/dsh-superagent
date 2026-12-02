@@ -88,6 +88,22 @@ export type CreateRefusal = 'notObject' | 'emptyTitle' | 'tooLong' | 'badStatus'
 /** Why a message body was refused. */
 export type MessageRefusal = 'notObject' | 'emptyText' | 'tooLong'
 
+/** The sentence a create refusal becomes, so the route and the panel say the same thing. */
+export const CREATE_REFUSALS: Readonly<Record<CreateRefusal, string>> = {
+  notObject: 'A task is an object with a title',
+  emptyTitle: 'A task needs a title',
+  tooLong: `A task title may not exceed ${TASK_TITLE_MAX} characters`,
+  badStatus: 'A task status must be text',
+  badProject: 'A task project must be text',
+}
+
+/** The sentence a message refusal becomes. */
+export const MESSAGE_REFUSALS: Readonly<Record<MessageRefusal, string>> = {
+  notObject: 'A message is an object with text',
+  emptyText: 'A message needs text',
+  tooLong: `A message may not exceed ${TASK_MESSAGE_MAX} characters`,
+}
+
 /**
  * Validate a `POST tasks` body.
  * @param raw - the parsed JSON body, of unknown shape.

@@ -799,7 +799,31 @@ export class Runtime extends Service implements SourceHost {
     // route that names the Router must follow it rather than the identity this process captured at startup.
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
       get masterId() { return runtime.masterId },
-      control: this.control, tasks: this.tasks, stream: this.stream,
+      control: this.control,
+      // The task board plus its two write/lookup capabilities: a typed task is recorded here, and one row can be read
+      // back so the panel opens its conversation instead of copying an id.
+      tasks: {
+        read: (project?: string) => this.tasks.read(project),
+        rail: (order?: readonly { id: string; session?: string }[]) => this.tasks.rail(order as never),
+        create: (input: { title: string; status?: string | undefined; projectId?: string | undefined }) => {
+          const board = runtime.routerTasks
+          if (board === undefined) throw new Error('The state directory is not open yet')
+          return board.create(input as never)
+        },
+        get: (id: string) => {
+          const task = runtime.routerTasks?.get(id)
+          return task === undefined ? undefined : { ...task, origin: task.source }
+        },
+      },
+      /**
+       * Deliver into a task's conversation the same way the Router's own tools do: queued, so a running turn is not
+       * interrupted, and the row is marked active because a message to it is progress.
+       */
+      sendToSession: async (sessionId: string, text: string) => {
+        await sessions.prompt(sessionId, key('router-message', runtime.masterId, randomUUID()), text, 'queue')
+        runtime.routerTasks?.touchSession(sessionId)
+      },
+      stream: this.stream,
       // The rail's authority. Without this member the route silently fell back to status order, so every round the
       // iterator stored was invisible to the pane — the sequence exists only if the host hands it over.
       roundOrder: () => runtime.roundOrder(),

@@ -35,6 +35,7 @@ import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import { FAILURE_KINDS, type FailureKind, type FailureLog, type FailureSource } from './failures.ts'
 import type { StreamHub } from './stream.ts'
 import type { RailView, RoundRef, TasksView } from './tasks.ts'
+import { CREATE_REFUSALS, MESSAGE_REFUSALS, messageTargetOf, parseCreateBody, parseMessageBody, taskDetailOf } from './task-routes.ts'
 import { KnowledgeConflict, type KnowledgeReceipt, type KnowledgeSnapshot, type ProjectKnowledge } from './project-knowledge.ts'
 import type { RouterIdentity, RouterRegistry } from './router-registry.ts'
 import type { RouterRefreshOutcome } from './router-session-host.ts'
@@ -74,7 +75,18 @@ export interface HttpHost {
   /** The Router switch and the deletion of the conversations this plugin owns (`HTTP` route `router/*`, `sessions/:id`). */
   readonly control: Control
   /** The Router's own task rows, plus an optional mounted Taskboard; never writes the board. */
-  readonly tasks: { read(project?: string): TasksView; rail?(order?: readonly RoundRef[]): RailView }
+  readonly tasks: {
+    read(project?: string): TasksView
+    rail?(order?: readonly RoundRef[]): RailView
+    /** Record a task the person typed on the workbench. */
+    create?(input: { title: string; status?: string | undefined; projectId?: string | undefined }):
+    { id: string; identifier: string; title: string; status: string }
+    /** One row by id, so its conversation can be opened (or refused) rather than copied as an opaque id. */
+    get?(id: string): { id: string; identifier: string; title: string; status: string; origin: string
+      updatedAt: string; projectId?: string; sessionId?: string } | undefined
+  }
+  /** Deliver a message into a conversation through the Router's own queued path. */
+  readonly sendToSession?: (sessionId: string, text: string) => Promise<void>
   /** The current round iterator run's rounds, in order, each with the Session it bound to. */
   readonly roundOrder?: () => readonly RoundRef[] | undefined
   /** The Router's own task rows, so a published Session the host catalog omits is still named here. */
@@ -376,6 +388,32 @@ function routes(runtime: HttpHost): Routes {
     'GET tasks': ({ query }) => runtime.tasks.read(query.project ?? ''),
     /** The right pane's iteration contract; `order` names rounds when a run supplies them, else status. */
     'GET tasks/rail': () => runtime.tasks.rail?.(runtime.roundOrder?.()) ?? { at: new Date().toISOString(), order: 'status' as const, edgeSource: 'none' as const, tasks: [] },
+    /** Record a task the person typed; a refusal names why instead of failing silently. */
+    'POST tasks': async ({ body }) => {
+      const parsed = parseCreateBody(await body())
+      if (!parsed.ok) throw new RouteError(400, CREATE_REFUSALS[parsed.reason])
+      if (runtime.tasks.create === undefined) throw new RouteError(503, 'This host cannot record a new task')
+      const task = runtime.tasks.create({ title: parsed.title, status: parsed.status, ...parsed.projectId === undefined ? {} : { projectId: parsed.projectId } })
+      return { id: task.id, identifier: task.identifier, title: task.title, status: task.status }
+    },
+    /** One row plus the deep link that opens its conversation (absent when it has none). */
+    'GET tasks/:id': ({ params }) => {
+      const task = runtime.tasks.get?.(params.id)
+      if (task === undefined) throw new RouteError(404, `No task ${params.id}`)
+      return taskDetailOf(task as never)
+    },
+    /** Add a message to a task's conversation; a task with no conversation is a conflict, not a silent success. */
+    'POST tasks/:id/message': async ({ params, body }) => {
+      const parsed = parseMessageBody(await body())
+      if (!parsed.ok) throw new RouteError(400, MESSAGE_REFUSALS[parsed.reason])
+      const task = runtime.tasks.get?.(params.id)
+      if (task === undefined) throw new RouteError(404, `No task ${params.id}`)
+      const target = messageTargetOf(task as never)
+      if (!target.ok) throw new RouteError(409, 'This task has no conversation to message yet')
+      if (runtime.sendToSession === undefined) throw new RouteError(503, 'This host cannot deliver a message')
+      await runtime.sendToSession(target.sessionId, parsed.text)
+      return { id: params.id, sessionId: target.sessionId, delivery: 'queued' as const }
+    },
     /**
      * The managed Routers this host binds, each with the Project it is bound to and the Session that is its current
      * generation. Read-only; a Router whose registration failed is absent rather than listed half-bound.

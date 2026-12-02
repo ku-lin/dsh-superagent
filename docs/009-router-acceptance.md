@@ -220,6 +220,24 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 - **限制**：`executor.workspace` 仍为空（由用户在面板写入，本轮不代写；验收脚本已备，见上）。
 - **全量测试**：本轮只跑 `(runtime|router-*|panel-*|http|tasks)` 共 33 文件 414 条全绿（含 rail 切换与 `dsh-sessions` 并入的新用例），未重跑全量。已知 Windows 平台套件失败 38 条（`deployment/environment/commands/service-script/sources`：`EPERM symlink`、无 `sleep`/`sh` 等），与 11-29 基线同类，非本轮引入。
 
+## 2026-12-02 任务板升级为迭代器（后端契约 + 数据形状）
+
+**要求**：Router 工作区的任务清单不只是列表——能自建任务、能在任务上补消息、能打开该任务的会话、点击导航而不是复制 id；顺序按最近活动、闲置项目沉底、Router 自身置顶。几何定为「页顶整宽」，分组按**项目**（非工作区），项目组默认折叠。
+
+**已落的后端/契约**
+
+| 内容 | 位置 | 说明 |
+| --- | --- | --- |
+| 数据形状与排序 | `src/app/task-iteration.ts` | `IterationTask`/`IterationGroup`；`orderGroups`（Router 置顶 → 最近活动倒序 → 闲置沉底）；`groupByProject`（按 `project_id` 分组，无绑定归 Router 组）；`startsCollapsed`（项目组默认折叠、Router 组展开）；`taskSessionLink`、`messageTarget`、`normalizeDraft` |
+| 写/查契约 | `src/app/task-routes.ts` | `POST tasks`（`parseCreateBody`：trim/≤200/默认 `todo`/可选 `projectId`）、`POST tasks/:id/message`（`parseMessageBody`：trim/≤8000）、`GET tasks/:id`（`taskDetailOf`：仅在有会话时给 `link: dsh://session/<id>`）；拒绝码与用户可读句子一并导出 |
+| 任务行 | `src/app/router-tasks.ts` | `router_task` 新增 `project_id` 列（旧库 `ALTER TABLE` 就地加列，不重建表）；新增 `RouterTasks.create()`（`manual:<uuid>`，无会话）；`upsertWorker` 接受 `projectId`；`TaskBoard.read` 改为按项目分组返回 `collapsed`/`latestAt` 并统一排序 |
+| 项目标识来源 | `src/app/sessions.ts` | 发布 worker 时用 `managedRouter(router.id).projectId` 写入 `project_id`——即 **`managed_router.project_id`**（任务板项目 id），**不是** workspace/cwd；拿不到绑定时归 Router 组 |
+| 路由 | `src/app/http.ts` / `src/app/api.ts` | `POST tasks`（400 拒绝码）、`GET tasks/:id`（404 未知行）、`POST tasks/:id/message`（409 无会话、503 宿主不支持）；投递走 `sessions.prompt(..., 'queue')` 并把该行置 active |
+
+**验证**：`tsc = 0`；`tests/task-iteration.spec.ts` 7、`tests/task-routes.spec.ts` 5、`tests/router-tasks.spec.ts` 11、`tests/http.spec.ts` 13 全绿。未在 3080 上生效（需其下次自然重启），本地不重启。
+
+**未做**：前端 `app.tsx`/`task-list.tsx` 的「页顶整宽 + 项目折叠 + 点击导航」等 `client.css` 那条线收口后再动；`docs/007` 表行已加但随本批一起提交。
+
 ## 复验步骤
 
 宿主自然重启后：

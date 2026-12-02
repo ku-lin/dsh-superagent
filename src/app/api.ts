@@ -6,6 +6,7 @@ import type { PromptConfig, Prompts } from './prompts.ts'
 import type { RouterSessionRow } from './router-sessions.ts'
 import type { PromptsView, StateView, TicketPageView, ManagedRouterKnowledgeView } from './http.ts'
 import type { RailView, TasksView } from './tasks.ts'
+import type { TaskCreateBody, TaskCreatedView, TaskDetailView, TaskMessageBody, TaskMessageView } from './task-routes.ts'
 import type { RouterIdentity } from './router-registry.ts'
 import type { HistoryView } from './settings-history.ts'
 import type { OverviewView } from './views/overview.ts'
@@ -94,6 +95,12 @@ export interface Api {
    * decided it. The client switch to this route is a later frontend change; the shape is fixed here.
    */
   'GET tasks/rail': { response: RailView }
+  /** Record a task the person typed on the workbench. */
+  'POST tasks': { body: TaskCreateBody; response: TaskCreatedView }
+  /** One task, with the deep link that opens its conversation (absent when it has none). */
+  'GET tasks/:id': { response: TaskDetailView }
+  /** Add a message to a task's conversation; a task with no conversation is refused as a conflict. */
+  'POST tasks/:id/message': { body: TaskMessageBody; response: TaskMessageView }
   /**
    * The ordered log of failures a fixed code path recorded (a worker that ended in an error, a turn whose reason was
    * `error`, a disposed worker with a running assignment, a `failed`/`blocked` report, a prepare timeout, a shell job's

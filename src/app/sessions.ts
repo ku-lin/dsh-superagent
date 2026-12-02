@@ -529,7 +529,8 @@ export class Sessions {
        const existing = this.host.store.get(record)
        if (existing?.signature !== signature || existing?.roleCardId !== roleCard?.id || existing?.roleCardVersion !== roleCard?.version)
          throw new Error('This request_id already names a different task or role card')
-      this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, sessionId: result.agent.id })
+      this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, sessionId: result.agent.id,
+        projectId: this.host.managedRouter?.(router.id)?.projectId })
       return { ...result, replayed: true }
     }
     const launch = async () => {
@@ -578,7 +579,8 @@ export class Sessions {
         await this.prompt(agent.id, key('direct-worker-input', request), input.text, 'queue')
         this.host.store.set(record, { ...state, delivered: true })
       }
-      this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, sessionId: agent.id })
+      this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, sessionId: agent.id,
+        projectId: this.host.managedRouter?.(router.id)?.projectId })
       return { agent, from, replayed }
     }
     const operation = launch()

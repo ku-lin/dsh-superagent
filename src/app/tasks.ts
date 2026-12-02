@@ -30,7 +30,14 @@ export interface TaskEntry {
   /** The Router's idempotent request key for a published worker task. */
   workerId?: string
 }
-export interface TaskProjectEntry { id: string; key: string; name: string; tasks: TaskEntry[] }
+export interface TaskProjectEntry { id: string; key: string; name: string; tasks: TaskEntry[]
+  /** Newest activity the group can show, so a reader (and the group order) can tell a live project from an idle one. */
+  latestAt?: string
+  /**
+   * Whether the group is folded by default. A project group starts folded so its workers stay out of the way; the
+   * Router's own group stays open, because it is the work in hand.
+   */
+  collapsed?: boolean }
 /**
  * The whole answer. `available: false` with a `detail` is the degraded case (no board, unreadable file,
  * a locked database): the panel shows the sentence instead of an error, and nothing throws.
