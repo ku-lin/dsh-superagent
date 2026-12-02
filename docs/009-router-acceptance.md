@@ -183,8 +183,8 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 3080 于 2026-11-30 18:56:11 自然重启（PID 65100，晚于 `lib/index.js` 的 17:51:08），随后 Router 发生了一次真实换代：
 
 - **落位已实机验证**：`router-primary` 第 9 代 `session-96f42018-8b35-46ca-9945-7697a6bd885a` 的 header `cwd = S:\share\dsh_work_place\dsh_superagent`（sessions 桶 `--S-share-dsh_work_place-dsh_superagent--`），`GET /orchestrator/api/router-workspace` 也指向该目录。第 8 代 `session-169fa29c…` 仍在 `…\.dsh\state\superagent\router-workspace`，是修复前的旧代。→ 「新 Router 进 dsh_superagent」已由真实换代证实，不只靠测试。
-- **仍待外部动作**：~~迁移的 3 条 heldBack 仍在 `--S-deepseek_harness--` 桶~~ —— **已于 2026-12-01 迁移完成**，见下节；`executor.workspace` 的生产值仍为空（`GET settings` → `executor.value.workspace = ""`）；`router.paused = false`。
-- **结论**：P1 收口只剩一项不在本仓库代码内的动作——用户在 3080 管理页把 `executor.workspace` 写成目标目录（`S:/share/dsh_work_place`）。在此之前 Router 改动不推 GitHub。
+- **仍待外部动作**：~~迁移的 3 条 heldBack 仍在 `--S-deepseek_harness--` 桶~~ —— **已于 2026-12-01 迁移完成**，见下节；~~`executor.workspace` 的生产值仍为空~~ —— **已由用户在 3080 面板写入 `S:/share/dsh_work_place`（revision 2），并以新建 worker 的 `header.cwd = S:\share\dsh_work_place` 实测过**；`router.paused = false`。
+- **结论**：P1 已无待办的人写动作（heldBack 迁完、`executor.workspace` 已写）。Router 改动只剩「推 GitHub」需授权。
 
 ## 2026-12-02 heldBack 迁移复核（只读）
 
@@ -196,7 +196,7 @@ node scripts/verify-router-sessions-migrated.mjs   # 只读，不启停任何宿
 
 它对三条 heldBack（`session-41781a8d…`、`session-5bffd5aa…`、`session-53768d05…`）逐条断言六件事：桶是 `--S-share-dsh_work_place-dsh_superagent--`、`header.cwd` 是目标目录、projcache 的 `identity.cwd` 与 `rows.workingDirectory.val` 都是目标目录、是该工区的成员、不被别的工区同时列出。2026-12-02 实测 **16/16 通过**（3 条 × 6 项，其中「桶唯一」与「工作区记录存在」各算一次公共断言）。
 
-因此「3 条 heldBack 待迁移」这条验收项**已收口**，不再是推 GitHub 的前置；剩下的只有 `executor.workspace` 的写入（用户动作）。
+因此「3 条 heldBack 待迁移」这条验收项**已收口**，不再是推 GitHub 的前置；`executor.workspace` 也已由用户写入（`S:/share/dsh_work_place`，revision 2，worker `cwd` 实测），两项都不是待办。
 
 ## 2026-12-01 工作台脱离 Taskboard
 
@@ -222,14 +222,14 @@ node scripts/verify-router-sessions-migrated.mjs   # 只读，不启停任何宿
 - 顺序来源：有 round id（`runtime.roundOrder()` 取最近一次 run 的 round 序列）时按 rounds 优先、其余按状态序，`order='rounds'`；无则纯状态序 `order='status'`。
 - **客户端已切换（2026-12-01）**：`src/client/task-rail-data.ts` 的 `loadRailTasks()` 先读 `GET tasks/rail`（Router 自有行；有 rounds 按 rounds，否则状态序）；`loadBoardRailTasks()` 保留为**限定回退**，只在旧宿主没有该路由时才读 `/taskboard/*`，两者都失败则报错而非显示空轨。组件 `task-rail.tsx` 未改，视觉不变。
 - **`dsh-sessions` 会话可见性**：该路由原先只回宿主 `sessionController.list()`——实测盘上 253 个会话、该列表只有 17 条，宿主未在本进程打开的会话（含已归档的 Router 代际）不在其中。现改为**并入本插件任务板已知的会话**（标 `listedBy: router-tasks`、永不 `borrowable`），Router 发布过的会话即使宿主未列也能在此命名。
-- **`executor.workspace` 验收**：`scripts/verify-worker-workspace.mjs` 只读——读取已提交的值、解码盘上 worker header、要求 `cwd` 匹配且是该目录 Workspace 的成员；值为空时退出 2（当前即此状态，写入仍由用户在面板完成）。
+- **`executor.workspace` 验收**：`scripts/verify-worker-workspace.mjs` 只读——读取已提交的值、解码盘上 worker header、要求 `cwd` 匹配且是该目录 Workspace 的成员；值为空时退出 2。**现状：已写入 `S:/share/dsh_work_place`（revision 2）**，用户以新建 worker 的 `cwd = S:\share\dsh_work_place` 实测确认。
 
 **验证方式与限制**
 
 - 端到端：`tests/router-tasks-e2e.spec.ts` 用**真实 Runtime + 真实 Store + 真实工具**跑一遍——发布 worker → 发消息 → `ticket.created → assignment.started → ticket.ended(done) → ticket.resumed(todo) → ticket.stopped(canceled)` → 无 board 时 `GET tasks` 为 `available:true`（`detail` 写明 Router tasks only）→ 挂 board 后合并出 `ROUTER` + `FIXTURE` 且分别标 `source: router / taskboard` → `GET tasks/rail` 返回 `order=status`。证据落盘 `.artifacts/router-tasks-e2e.json`（8 个步骤，逐步记录行状态）。
 - 单测：`tests/router-tasks.spec.ts` 覆盖无 board 可用、可选合并、幂等、ticket 状态推导、`touchSession`、rail 两种顺序（7 条）。
 - 隔离实例：独立 `DSH_HOME` + 端口 3097 的旁路宿主上，无 taskboard 时 `GET tasks` 返回 `available:true` 且 `projects=[ROUTER]`；手工种一行后同路由返回该行（含 `sessionId`），`GET tasks/rail` 同步可见。实例用完即停并删除目录。
-- **限制**：`executor.workspace` 仍为空（由用户在面板写入，本轮不代写；验收脚本已备，见上）。
+- **限制**：~~`executor.workspace` 仍为空~~ —— **已写入 `S:/share/dsh_work_place`（revision 2，用户以新建 worker 的 `cwd` 实测）**；本轮不代写任何设置，只记录已提交的值。
 - **全量测试**：本轮只跑 `(runtime|router-*|panel-*|http|tasks)` 共 33 文件 414 条全绿（含 rail 切换与 `dsh-sessions` 并入的新用例），未重跑全量。已知 Windows 平台套件失败 38 条（`deployment/environment/commands/service-script/sources`：`EPERM symlink`、无 `sleep`/`sh` 等），与 11-29 基线同类，非本轮引入。
 
 ## 2026-12-02 任务板升级为迭代器（后端契约 + 数据形状）
