@@ -1,0 +1,485 @@
+/*
+ * The board's own cascade: the map, the band and the list, in that order.
+ *
+ * Composed from dsh-superworker's sheets (map.css, board.css, detail.css) exactly as written; the token ladder they
+ * lean on is `tokens.css` beside this file, and it must be mounted first — the variables are declared on
+ * `.superworker-page`, so the rules below resolve against it or paint nothing.
+ *
+ * The sheets of the panes that were not ported (overview, notes, register, settings, the main panel's own shell) are
+ * deliberately absent: shipping them would carry rules for classes this plugin never renders.
+ */
+
+/* ---- map.css ---- */
+/* dsh-superworker · map — one drawing that carries both "who owes whom" and "which card to look at".
+ *
+ * The horizontal axis is one the record really has (a card stands one column right of its deepest
+ * prerequisite); the vertical axis is typography. Emphasis is not painted on with another colour: it
+ * comes from three things — which cards are in ink, how large a card is on screen (the LOD tiers),
+ * and how far it stands from the focus. The reader lands on the card that wants a person first and
+ * the rest falls back to structure.
+ *
+ * The camera is one continuous scale, so a frame's width is divided by it: the script writes `--s` on
+ * the canvas, and `1px / --s` is what one pixel measures on screen. Wires take `vector-effect` for
+ * the same reason. */
+
+/* ---- The drawing --------------------------------------------------------- */
+
+.superworker-page .superworker-map {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  /* One card's box is stated once, in `map-layout.ts` (`CARD_W` / `CARD_H`), and arrives written
+     on this element as `--card-w` / `--card-h`; the sheet only reads it. The drawing fills the
+     page's footprint under the band on its own: the pane's shell, the band and the switch between
+     the two drawings are `board.css`'s. */
+}
+
+.superworker-page .superworker-field {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  cursor: grab;
+  /* A drag holds the page, it does not select the words under the pointer; and the browser's own
+     touch gestures stay out of the drawing, which is a map the reader moves rather than a page they
+     scroll. */
+  user-select: none;
+  touch-action: none;
+}
+
+.superworker-page .superworker-field.is-panning {
+  cursor: grabbing;
+}
+
+/* A fade at each end: a drawing wider than the viewport is cut at its edges, and a hard edge reads as
+ * "the drawing stops here". The fade turns that cut into the page's own ground, which reads as "there
+ * is more, just out of sight". It lies over the drawing and takes no pointer, so pan and zoom are
+ * untouched. */
+.superworker-page .superworker-field::before,
+.superworker-page .superworker-field::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  width: 56px;
+  pointer-events: none;
+}
+
+.superworker-page .superworker-field::before {
+  left: 0;
+  background: linear-gradient(to right, var(--dsw-alias-bg-base), transparent);
+}
+
+.superworker-page .superworker-field::after {
+  right: 0;
+  background: linear-gradient(to left, var(--dsw-alias-bg-base), transparent);
+}
+
+/* The canvas is one absolutely positioned plane: everything is placed in canvas coordinates and
+ * transformed in one go. Zooming changes no layout, so there is no reflow and no scrollbar — the
+ * wheel is the zoom itself. */
+.superworker-page .superworker-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+}
+
+.superworker-page .superworker-wires,
+.superworker-page .superworker-mnodes {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.superworker-page .superworker-wires {
+  overflow: visible;
+}
+
+/* One wire: 1px on screen, always (it narrows with the scale inside the canvas and `vector-effect`
+ * pins it back to one pixel). */
+.superworker-page .superworker-mwire {
+  fill: none;
+  stroke: var(--dsw-alias-border-l2);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+/* Both ends lit: this wire belongs to the chain being read, so it takes ink. */
+.superworker-page .superworker-mwire.is-lit {
+  stroke: var(--dsw-alias-border-l4);
+}
+
+/* ---- One card ------------------------------------------------------------
+ *
+ * A card says two things at once: what state this cell is in (its frame's colour) and whether it is
+ * the one being read at this moment (its ground, and its title's ink). The frame and the ground are
+ * therefore two separate channels — neither can stand in for the other, because the frame's colour is
+ * this card's own mark.
+ *
+ * The one state the frame cannot say is motion: the card in hand leads its foot row with the running
+ * ring, the same drawing a detail row wears.
+ *
+ * The frame scales with the drawing (1.6px in canvas pixels) but never falls below 0.9px on screen:
+ * at the overview it becomes a hairline that still circles every card, and zoomed in it does not grow
+ * until it swallows half the box. */
+.superworker-page .superworker-mnode {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: var(--card-w);
+  height: var(--card-h);
+  padding: 13px 17px;
+  overflow: hidden;
+  font-family: var(--dsw-font-family);
+  text-align: left;
+  /* The state's colour lands on --edge; whether this card is the one being read lands on --edge-mix.
+     The two never overwrite each other. */
+  --edge: var(--dsw-alias-border-l2);
+  --edge-mix: 100%;
+  background: var(--dsw-alias-bg-layer-1);
+  border-style: solid;
+  border-width: clamp(calc(0.9px / var(--s, 1)), 1.6px, calc(2.4px / var(--s, 1)));
+  border-color: color-mix(in srgb, var(--edge) var(--edge-mix), var(--dsw-alias-bg-base));
+  border-radius: var(--dsw-radius-md);
+  /* The anchor is the centre: when the scale changes, this card's centre does not move. */
+  transform: translate(-50%, -50%);
+  cursor: pointer;
+}
+
+/* Delivered: a green frame. */
+.superworker-page .superworker-mnode.is-done {
+  --edge: var(--superworker-state-done);
+}
+
+/* In hand: the link colour, the one colour on this page that means "moving". */
+.superworker-page .superworker-mnode.is-run {
+  --edge: var(--superworker-state-run);
+}
+
+/* Waiting for a person (a checkpoint, a parked cell, a manual step): an amber frame, and the card a
+   reader meets first on the page. */
+.superworker-page .superworker-mnode.is-gate {
+  --edge: var(--superworker-state-gate);
+}
+
+/* A claim that outlived its session: the one failure a cell can wear, in the same red the stage's
+   broken window wears. It outranks the card's own state because nothing is moving the cell. */
+.superworker-page .superworker-mnode.is-dead {
+  --edge: var(--superworker-state-fail);
+}
+
+/* Everything outside the focus: the frame keeps a third of its colour and the ground falls back to
+ * the canvas's own layer. The title drops one tier too, but only as far as it still reads — secondary
+ * is said with light and position; said with "invisible", it is simply not said.
+ *
+ * The ground is opaque throughout: wires run beneath the cards, and a half-transparent card leaks a
+ * wire across its face. */
+.superworker-page .superworker-mnode:not(.is-lit) {
+  --edge-mix: 32%;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 55%, var(--dsw-alias-bg-base));
+}
+
+.superworker-page .superworker-mnode.is-lit {
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.superworker-page .superworker-mnode.is-gate.is-lit {
+  background: color-mix(in srgb, var(--superworker-state-gate) 8%, var(--dsw-alias-bg-layer-1));
+}
+
+/* Hover is said on the ground, not on the frame: the frame is already carrying this card's state,
+ * and a lit card has no headroom left on it. The veil is the theme's own hover material laid over
+ * whatever ground the card has, so an inked card and a dim one answer the pointer by the same
+ * amount. */
+.superworker-page .superworker-mnode:hover,
+.superworker-page .superworker-mnode:focus-visible {
+  background-image: linear-gradient(var(--dsw-alias-interactive-bg-hover), var(--dsw-alias-interactive-bg-hover));
+}
+
+/* ---- One line picked ----------------------------------------------------
+ *
+ * Picking a line is the reader asking for that line, so only the line's own cards keep a frame: a
+ * frame says what state a cell is in, and every line saying its state at once is the noise the rail
+ * was pressed to silence. The ranks below it are carried by ground and ink:
+ *
+ *   in the line   the frame, the raised ground, the reading ink;
+ *   no line yet   the future this line may lead to — the opaque layer-1 ground, secondary ink;
+ *   another line  the plain page ground, tertiary ink — on the page, not speaking.
+ *
+ * In the light palette every layer is the same white, so the two lower ranks are carried by ink
+ * alone; the frame still says which line is picked, which is the one thing that must not be lost.
+ *
+ * Wires keep the rule they have everywhere: in ink only when both of their ends are lit.
+ */
+.superworker-page .superworker-field.is-scoped .superworker-mnode:not(.is-lit) {
+  --edge-mix: 0%;
+}
+
+.superworker-page .superworker-field.is-scoped .superworker-mnode.is-ahead {
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.superworker-page .superworker-field.is-scoped .superworker-mnode.is-ahead .superworker-mtitle {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Two lines: the title, and the row of the line's id, the mark and the moment. The title leads —
+ * every card's first line is its title, so a card that belongs to no line is not a line shorter than
+ * its neighbours, and the row under it sits at the card's foot whatever the title's length. */
+.superworker-page .superworker-mtitle {
+  flex: none;
+  overflow: hidden;
+  font-size: 18px;
+  font-weight: 500;
+  line-height: 26px;
+  color: var(--dsw-alias-label-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.superworker-page .superworker-mnode.is-lit .superworker-mtitle {
+  color: var(--dsw-alias-label-primary);
+}
+
+/* The card's foot: the running ring first when this card is in hand, then the line's id when there
+ * is one, then whatever the cell is waiting for, and the moment against the right edge. The ring
+ * takes a column of its own, so the one card that is running carries its id one step right of its
+ * neighbours'. `margin-top: auto` pins the row to the foot of the box. */
+.superworker-page .superworker-mmeta {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  margin-top: auto;
+  font-size: 11px;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.superworker-page .superworker-mtime {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--dsw-alias-label-caption);
+}
+
+/* ---- Semantic zoom: one drawing, three readings --------------------------
+ *
+ * The overview is the same map scaled until the whole of it fits: the cards are those cards, the
+ * frames are still there, only the words leave. Scaled below the size at which a title reads, what
+ * remains is the frame and the ground — and the ground is the state itself.
+ *
+ * The middle tier keeps the title alone, centred in the box: a single line pinned to the top of the
+ * box reads as the top of something that was cut off. */
+
+.superworker-page .superworker-field.is-lod-dot .superworker-mtag,
+.superworker-page .superworker-field.is-lod-dot .superworker-mtitle,
+.superworker-page .superworker-field.is-lod-dot .superworker-mmeta {
+  display: none;
+}
+
+.superworker-page .superworker-field.is-lod-mid .superworker-mnode {
+  justify-content: center;
+}
+
+.superworker-page .superworker-field.is-lod-mid .superworker-mtag,
+.superworker-page .superworker-field.is-lod-mid .superworker-mmeta {
+  display: none;
+}
+
+/* ---- The two buttons at the top right ------------------------------------ */
+
+.superworker-page .superworker-tools {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  gap: 4px;
+}
+
+.superworker-page .superworker-tool {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--dsw-alias-label-secondary);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 88%, transparent);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xs);
+  cursor: pointer;
+}
+
+.superworker-page .superworker-tool:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-3);
+  border-color: var(--dsw-alias-border-l4);
+}
+
+.superworker-page .superworker-tool[aria-pressed='true'] {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l4);
+}
+
+.superworker-page .superworker-tool svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---- board.css ---- */
+/* dsh-superworker · the node board — one reading, two drawings, and the band over both.
+ *
+ * The band is this page's own row: which cells are in scope, and which drawing stands in front. It
+ * takes the hairline the issue page's band also wears (that page's rule is its own, in
+ * `register.css`), so a page's body starts under one line. The two controls in it are the panel's
+ * own objects — the picker `tokens.css` states once, and the segmented control the issue page uses —
+ * so what stands here is only where they sit and how far apart. */
+
+.superworker-page .superworker-board {
+  overflow: hidden;
+}
+
+.superworker-page .superworker-board .superworker-band {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+/* The scope control is the workspace selector's own object; it takes a floor on its width so that a
+ * short line id does not leave the field narrower than the caret it wears. */
+.superworker-page .superworker-board .superworker-pick select {
+  min-width: 128px;
+}
+
+/* This control stands on the page's own left edge, and the stage around it clips what overflows
+ * (a box that scrolls one way has visible overflow on the other axis computed to auto). A ring
+ * drawn outside the control loses its left stroke against that edge and the field reads as cut —
+ * so the ring is drawn inside, which is how the segmented control beside it already draws its own.
+ * `:focus` rather than `:focus-visible`: which of the two carries the host's ring, the host decides,
+ * and an offset with no outline draws nothing. */
+.superworker-page .superworker-board .superworker-pick select:focus {
+  outline-offset: -2px;
+}
+
+/* The band's right end: how much the scope holds. The count line is the panel's one arithmetic and
+ * is stated in `tokens.css` (the pill, the mark's cell, the monospace figure); standing in a band
+ * over the drawings instead of over a list, it takes no padding of its own, and it holds the band's
+ * right edge — the controls keep the left one. */
+.superworker-page .superworker-board .superworker-band .superworker-count {
+  margin-left: auto;
+  padding-top: 0;
+}
+
+/* ---- detail.css ---- */
+/* dsh-superworker · the list — the board's second drawing: one row per cell, grouped by what the
+ * cell is doing.
+ *
+ * A row is three tracks — the state mark, the title, and everything else the row still has to say —
+ * and the readings stand in one line at the right end: the moment the cell speaks of, the lines it
+ * belongs to, its gate, what it still owes, and the one action a ready cell carries. With the line
+ * column gone nothing stands beside the list, so the title takes the page's own width and those
+ * readings hold the right edge.
+ *
+ * A row whose cell has a conversation this machine holds is a press, and says so on hover and on
+ * focus; a row that has nowhere to go stays quiet and takes no pointer. */
+
+.superworker-page .superworker-row {
+  display: grid;
+  grid-template-columns: var(--superworker-mark) minmax(0, 1fr) auto;
+  column-gap: 12px;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: var(--dsw-radius-xs);
+  height: var(--superworker-row);
+}
+
+.superworker-page .superworker-row[role='button'] {
+  cursor: pointer;
+}
+
+.superworker-page .superworker-row[role='button']:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.superworker-page .superworker-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.superworker-page .superworker-sec.is-folded .superworker-row {
+  display: none;
+}
+
+.superworker-page .superworker-rowtitle {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* The title is content and may be selected and carried off. */
+  user-select: text;
+}
+
+.superworker-page .superworker-row.is-todo .superworker-rowtitle {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Everything the row has to say beyond the title: one line, right end, in the order a reader checks
+ * them — the moment first, because it is the one reading every row has. */
+.superworker-page .superworker-rowfigs {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+}
+
+.superworker-page .superworker-rowtime {
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+}
+
+/* The number at a group head's right prints only while the group is folded: folded, it is the one
+   thing the group can still say; unfolded, the rows are in front of the reader and counting again
+   would say the same thing twice (the instructions pane's count is not this rule's business; it
+   always stands). */
+.superworker-page .superworker-sec:not(.is-folded) .superworker-rowcount {
+  display: none;
+}
+
+/* ---- this list's own rhythm -------------------------------------------------
+ * The list hands itself both ends: the 8px under the band is not a page's top margin, so without the
+ * inset the first section head stands flush against the band, and the last row would run into the
+ * frame's bottom edge with nothing under it.
+ *
+ * Sections are readings, not rows of one table: each head bars a block of its own, and the air
+ * between two of them is what says where one reading stops. Fourteen pixels let the heads run
+ * together into a single wall; these numbers hold the blocks apart. */
+.superworker-page .superworker-board .superworker-scroll {
+  padding: var(--superworker-detail-top) 0 var(--superworker-detail-foot);
+}
+
+.superworker-page .superworker-board .superworker-sec + .superworker-sec {
+  margin-top: 22px;
+}
+
+.superworker-page .superworker-board .superworker-rowhead {
+  height: 30px;
+  margin-bottom: 8px;
+}
