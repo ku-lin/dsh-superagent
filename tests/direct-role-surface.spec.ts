@@ -15,7 +15,7 @@ const definition = (name: string) => defineTool({ name, description: `${name} de
   execute: async () => ({}),
 })
 
-function realWorkerTools(localLeak = false) {
+function realWorkerTools(localLeaks: string[] = []) {
   const root = new Context()
   const section = vi.fn(() => () => {})
   root.provide('systemPrompt', { tools: () => () => {}, section, getSectionOrder: () => 0 })
@@ -28,19 +28,19 @@ function realWorkerTools(localLeak = false) {
   const session = createScope(root, {})
   const scope = scopeOf(session.ctx)!
   bindScopeParent(scope, scopeOf(generation.ctx)!)
-  if (localLeak) session.ctx.tools.register(definition('mcp__rea__local_tool'))
+  for (const name of localLeaks) session.ctx.tools.register(definition(name))
   return { root, generation, runtime, session, scope, section }
 }
 
-async function create(role = 'scout-planner', localLeak = false, requestId = 'role-test') {
-  const real = realWorkerTools(localLeak)
+async function create(role = 'scout-planner', localLeaks: string[] = [], requestId = 'role-test') {
+  const real = realWorkerTools(localLeaks)
   const listeners = vi.spyOn(h.ctx, 'on')
   const original = h.controller.create.getMockImplementation()!
   h.controller.create.mockImplementation((async (input: { sessionId: string }) => {
     await original(input)
     const agent = h.agents.get(input.sessionId)!
     const actual = createScope(real.root, agent as never, { parent: scopeOf(real.generation.ctx)! })
-    if (localLeak) actual.ctx.tools.register(definition('mcp__rea__local_tool'))
+    for (const name of localLeaks) actual.ctx.tools.register(definition(name))
     Object.assign(agent, { ctx: actual.ctx })
     Object.assign((agent as unknown as { session: object }).session, { header: { agentPreset: 'standard', cwd: h.directory } })
     // The production tool service uses Agent as the scope key.
@@ -86,7 +86,7 @@ it('checks late own-layer tools and stale bindings before admitting another mode
 })
 
 it('refuses a local-layer leak rather than pretending the inherited mask hides it', async () => {
-  const { result } = await create('scout-planner', true)
+  const { result } = await create('scout-planner', ['mcp__rea__local_tool'])
   expect(result.refused).toMatch(/isolation unavailable/)
   expect(h.deliveries).not.toHaveBeenCalledWith(expect.objectContaining({ text: 'Read this task only' }))
 })
@@ -106,9 +106,23 @@ it('creates a card worker when the unlisted tool is only inherited, not register
 })
 
 // The preset is the other half of the same leak: `standard` mounts the subagent tool in the Session's OWN layer, where
-// `restrict` cannot mask it. A card worker therefore must not run `standard`.
-it('runs a card worker under the worker preset', async () => {
+// `restrict` cannot mask it. A card worker therefore runs the role preset, which mounts only the four families.
+it('runs a card worker under the role preset', async () => {
   await create('forensics-mobile')
-  expect(h.controller.create).toHaveBeenCalledWith(expect.objectContaining({ agentPreset: 'dsh-superagent-worker' }))
+  expect(h.controller.create).toHaveBeenCalledWith(expect.objectContaining({ agentPreset: 'dsh-superagent-role' }))
+})
+
+// A card may tolerate a preset's plumbing by naming it. `job_list` is in forensics-mobile's `pipeline_tools`.
+it('tolerates a pipeline tool the card names', async () => {
+  const tolerated = await create('forensics-mobile', ['job_list'], 'role-pipeline-1')
+  expect(tolerated.result.refused).toBeUndefined()
+  expect(tolerated.result.session).toBeDefined()
+})
+
+// …but only the names it lists: an own-layer tool outside both lists is still refused, and named.
+it('refuses an own-layer tool that is neither granted nor in the pipeline list', async () => {
+  const mixed = await create('forensics-mobile', ['job_list', 'web_search'], 'role-pipeline-2')
+  expect(mixed.result.refused).toMatch(/web_search/)
+  expect(mixed.result.refused).not.toMatch(/job_list/)
 })
 

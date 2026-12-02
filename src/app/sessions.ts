@@ -143,6 +143,16 @@ declare module '@deepseek-ai/cordis' {
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write']
+
+/**
+ * The preset a card-bound direct worker runs.
+ *
+ * It mounts the four families a card can actually grant — filesystem, shell, jobs, `skill` — and nothing that could
+ * change under a card's feet: no delegation tool, no web, no todo. The bundle patch defines `dsh-superagent-role`.
+ * What the families register beyond a card's grant (`write`/`edit`, `job_list`/`job_kill`) is declared per card in
+ * `pipeline_tools`, because `restrict` cannot mask an own-layer registration.
+ */
+const ROLE_PRESET = 'dsh-superagent-role'
 /**
  * Tools the router conversation keeps. It routes; it does not work. No shell, no job control, no writes: the only way it can
  * change anything is through its own `orchestrator_*` tools, which act on Tickets and other conversations. `read` stays for
@@ -581,7 +591,7 @@ export class Sessions {
       // worker could be created at all. The card still narrows whatever the preset offers; this only removes the one
       // tool the card was never able to mask. A worker created without a card keeps `standard`, as it always has.
       sessionId: requested, workspaceId: state.workspaceId as never,
-      agentPreset: roleCard === undefined ? 'standard' : WORKER_PRESET,
+      agentPreset: roleCard === undefined ? 'standard' : ROLE_PRESET,
         })).sessionId
         state = { ...state, sessionId }
         this.host.store.set(record, state)
@@ -804,7 +814,13 @@ export class Sessions {
     }
     const leaks: string[] = []
     for (const tool of agent.ctx.tools.schemas(agent)) {
-      try { if (cardAllows(card, tool.name)) continue } catch { /* an unreadable card allows nothing */ }
+      try {
+        if (cardAllows(card, tool.name)) continue
+        // A preset's plumbing may be declared by the card itself. The list is explicit and empty by default, so a
+        // card that does not opt in keeps the old fail-closed behaviour, and the execution guard still refuses a
+        // call to a tool `allowed_tools` does not grant.
+        if (card.pipeline_tools.some(pattern => cardMatches(pattern, tool.name))) continue
+      } catch { /* an unreadable card allows nothing, and tolerates nothing */ }
       if (isOwn(tool.name)) leaks.push(tool.name)
     }
     return leaks

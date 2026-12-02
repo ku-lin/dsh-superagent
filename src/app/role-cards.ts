@@ -15,6 +15,15 @@ export const RoleCardSchema = z.object({
   in_scope: z.array(z.string().min(1)).max(12),
   out_scope: z.array(z.string().min(1)).max(12),
   skills: z.array(z.string().min(1).max(200)).max(12),
+  /**
+   * Own-layer tools the preset may mount for this card without granting them to the model.
+   *
+   * `restrict({ allow })` masks only inherited tools, so a Session whose preset registers a tool in its OWN layer
+   * cannot hide it — the isolation check would refuse the turn. This list is the explicit, reviewable exception: a
+   * name here is tolerated as plumbing even though `allowed_tools` does not grant it. Empty means "nothing is
+   * tolerated", which keeps the check fail-closed for every card that does not opt in.
+   */
+  pipeline_tools: z.array(z.string().min(1).max(200)).max(16),
   allowed_tools: z.array(z.string().min(1).max(200)).max(16),
   forbidden_tools: z.array(z.string().min(1).max(200)).max(24),
   context_budget: z.object({
@@ -34,7 +43,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
     id: 'router', version: '1', mission: 'Classify, budget, and route work without doing domain analysis.',
     in_scope: ['classification', 'task decomposition', 'handoff validation'], out_scope: ['domain execution', 'document authoring', 'binary analysis'],
     // The Router reads no domain skill: its job is to pick one and hand it to the role that owns it.
-    skills: [],
+    skills: [], pipeline_tools: [],
     allowed_tools: ['read', 'skill', 'read_image'], forbidden_tools: ['rea.*', 'genoffice.*', 'ssh.*'],
     context_budget: { input_tokens: 1500, max_tool_calls: 3, max_rounds: 2, max_output_tokens: 2000 },
     handoff: { next_role: 'scout-planner', required_artifacts: ['task-contract'] }, failure_policy: 'escalate',
@@ -42,7 +51,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
   {
     id: 'scout-planner', version: '1', mission: 'Read-only reconnaissance and plan construction.',
     in_scope: ['repository navigation', 'configuration audit', 'acceptance planning'], out_scope: ['source edits', 'deployment', 'external side effects'],
-    skills: [],
+    skills: [], pipeline_tools: [],
     allowed_tools: ['read', 'grep', 'glob', 'read_image'], forbidden_tools: ['rea.*', 'genoffice.write', 'bash.write'],
     context_budget: { input_tokens: 6000, max_tool_calls: 8, max_rounds: 3, max_output_tokens: 4000 },
     handoff: { next_role: 'implementer', required_artifacts: ['findings', 'implementation-plan'] }, failure_policy: 'retry',
@@ -50,7 +59,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
   {
     id: 'implementer', version: '1', mission: 'Implement only the assigned change within the declared scope.',
     in_scope: ['scoped source edits', 'focused tests'], out_scope: ['unrelated refactors', 'deployment', 'credential changes'],
-    skills: [],
+    skills: [], pipeline_tools: [],
     allowed_tools: ['read', 'edit', 'write', 'glob', 'grep', 'pwsh', 'bash', 'job_output'], forbidden_tools: ['rea.*', 'genoffice.*', 'ssh.*'],
     context_budget: { input_tokens: 12000, max_tool_calls: 12, max_rounds: 4, max_output_tokens: 6000 },
     handoff: { next_role: 'verifier', required_artifacts: ['changed-paths', 'commands-run'] }, failure_policy: 'escalate',
@@ -58,7 +67,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
   {
     id: 'verifier', version: '1', mission: 'Review source and supplied test evidence without changing code; do not claim to run tests without a constrained test adapter.',
     in_scope: ['diff review', 'acceptance evidence', 'test evidence review'], out_scope: ['source edits', 'retries that mutate state', 'deployment'],
-    skills: [],
+    skills: [], pipeline_tools: [],
     allowed_tools: ['read', 'grep', 'glob', 'read_image'], forbidden_tools: ['write', 'edit', 'rea.execute', 'genoffice.write'],
     context_budget: { input_tokens: 10000, max_tool_calls: 10, max_rounds: 3, max_output_tokens: 5000 },
     handoff: { next_role: 'router', required_artifacts: ['verdict', 'commands-run', 'residual-risks'] }, failure_policy: 'stop',
@@ -70,6 +79,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
     id: 'forensics-reverse', version: '1', mission: 'Static reverse engineering of one binary or firmware sample: identify it, decompile what matters, and record the call path that proves the behaviour.',
     in_scope: ['binary identification', 'function recovery', 'call-path evidence', 'firmware unpacking review'],
     out_scope: ['mobile device acquisition', 'live host access', 'network capture decoding', 'report authoring'],
+    pipeline_tools: ['write', 'edit', 'job_list', 'job_kill'],
     skills: ['ctf-reverse', 'ctf-malware', 'reverse-engineer-anything'],
     allowed_tools: ['read', 'grep', 'glob', 'read_image', 'bash', 'job_output', 'skill',
       'mcp__rea__open_binary', 'mcp__rea__analyze_function', 'mcp__rea__decompile*', 'mcp__rea__procedure_*',
@@ -82,6 +92,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
     id: 'forensics-mobile', version: '1', mission: 'Mobile evidence: identify the device and package, pull the data, and read it without touching an unrelated host or a desktop binary.',
     in_scope: ['device and package inventory', 'APK and app-data acquisition', 'screen and log evidence'],
     out_scope: ['desktop binary analysis', 'live server access', 'network capture decoding', 'report authoring'],
+    pipeline_tools: ['write', 'edit', 'job_list', 'job_kill'],
     skills: ['ctf-forensics'],
     allowed_tools: ['read', 'grep', 'glob', 'read_image', 'pwsh', 'job_output', 'skill',
       'mcp__rea__*adb*', 'mcp__rea__pull_adb_package', 'mcp__rea__inspect_android_*',
@@ -94,6 +105,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
     id: 'forensics-server-static', version: '1', mission: 'Offline server evidence: decode captures, databases and disk images already collected, and state what the bytes show without logging in anywhere.',
     in_scope: ['packet capture decoding', 'database inspection', 'disk and container inventory', 'artifact hashing'],
     out_scope: ['live host access', 'mobile acquisition', 'binary decompilation', 'remediation'],
+    pipeline_tools: ['write', 'edit', 'job_list', 'job_kill'],
     skills: ['ctf-forensics', 'ctf-malware'],
     allowed_tools: ['read', 'grep', 'glob', 'read_image', 'bash', 'job_output', 'skill',
       'mcp__rea__inspect_pcap_capture', 'mcp__rea__inspect_packet_capture', 'mcp__rea__inspect_web_network_capture',
@@ -106,6 +118,7 @@ export const DEFAULT_ROLE_CARDS: readonly RoleCard[] = [
     id: 'forensics-server-dynamic', version: '1', mission: 'Live host response over an existing SSH session: read processes, services, logs and configuration in place, change nothing, and preserve what was seen.',
     in_scope: ['live process and service inventory', 'log and configuration reading', 'network state on the host'],
     out_scope: ['writing to the host', 'offline capture decoding', 'binary decompilation', 'containment actions'],
+    pipeline_tools: ['write', 'edit', 'job_list', 'job_kill'],
     skills: ['ctf-forensics', 'ctf-web'],
     allowed_tools: ['read', 'grep', 'glob', 'read_image', 'pwsh', 'job_output', 'skill', 'mcp__ssh__*'],
     forbidden_tools: ['write', 'edit', 'bash', 'mcp__rea__open_binary', 'mcp__rea__*pcap*', 'mcp__rea__*adb*'],
