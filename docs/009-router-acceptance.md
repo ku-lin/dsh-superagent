@@ -183,8 +183,20 @@ Router 投递一次任务，worker 收到并回复，Router 收到一条关联�
 3080 于 2026-11-30 18:56:11 自然重启（PID 65100，晚于 `lib/index.js` 的 17:51:08），随后 Router 发生了一次真实换代：
 
 - **落位已实机验证**：`router-primary` 第 9 代 `session-96f42018-8b35-46ca-9945-7697a6bd885a` 的 header `cwd = S:\share\dsh_work_place\dsh_superagent`（sessions 桶 `--S-share-dsh_work_place-dsh_superagent--`），`GET /orchestrator/api/router-workspace` 也指向该目录。第 8 代 `session-169fa29c…` 仍在 `…\.dsh\state\superagent\router-workspace`，是修复前的旧代。→ 「新 Router 进 dsh_superagent」已由真实换代证实，不只靠测试。
-- **仍待外部动作**：迁移的 3 条 heldBack（`session-41781a8d…` 第 6 代、`session-5bffd5aa…`、`session-53768d05…`）仍在 `--S-deepseek_harness--` 桶；`executor.workspace` 的生产值仍为空（`GET settings` → `executor.value.workspace = ""`）；`router.paused = false`。
-- **结论**：P1 收口只剩两项不在本仓库代码内的动作——(a) 在宿主停写窗口内运行 `finalize-when-down.mjs` + `ledger-while-down.mjs`，迁移 3 条 heldBack；(b) 用户在 3080 管理页把 `executor.workspace` 写成目标目录（`S:/share/dsh_work_place`）。这两项完成前，Router 改动仍不推 GitHub。
+- **仍待外部动作**：~~迁移的 3 条 heldBack 仍在 `--S-deepseek_harness--` 桶~~ —— **已于 2026-12-01 迁移完成**，见下节；`executor.workspace` 的生产值仍为空（`GET settings` → `executor.value.workspace = ""`）；`router.paused = false`。
+- **结论**：P1 收口只剩一项不在本仓库代码内的动作——用户在 3080 管理页把 `executor.workspace` 写成目标目录（`S:/share/dsh_work_place`）。在此之前 Router 改动不推 GitHub。
+
+## 2026-12-02 heldBack 迁移复核（只读）
+
+2026-12-01 的停机窗口跑完了 `finalize-when-down.mjs` + `ledger-while-down.mjs`（记录见 `.dsh/work/ws-migrate-20261125/MIGRATION-RUN-20261130.md` 与 `final-report-post-2026-12-01T05-39-41-180Z.md`）。本节把「文档说仍待办」与「盘上已迁移」的冲突钉死为可重跑的证据：
+
+```powershell
+node scripts/verify-router-sessions-migrated.mjs   # 只读，不启停任何宿主
+```
+
+它对三条 heldBack（`session-41781a8d…`、`session-5bffd5aa…`、`session-53768d05…`）逐条断言六件事：桶是 `--S-share-dsh_work_place-dsh_superagent--`、`header.cwd` 是目标目录、projcache 的 `identity.cwd` 与 `rows.workingDirectory.val` 都是目标目录、是该工区的成员、不被别的工区同时列出。2026-12-02 实测 **16/16 通过**（3 条 × 6 项，其中「桶唯一」与「工作区记录存在」各算一次公共断言）。
+
+因此「3 条 heldBack 待迁移」这条验收项**已收口**，不再是推 GitHub 的前置；剩下的只有 `executor.workspace` 的写入（用户动作）。
 
 ## 2026-12-01 工作台脱离 Taskboard
 
