@@ -32,6 +32,17 @@ A human follow-up still owned by an Executor is marked **Delivered to Ticket**, 
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
+## The task board in the right pane
+
+The right pane's **Iteration** tab draws the work the Router is driving, from the board's own rows and their `blocks` edges. Two drawings share one state classification, so their counts can never disagree:
+
+- **Map** — every open row as a card on a dependency grid: columns are the run's rounds where a run named them, otherwise depth behind real blockers. Drag to pan, wheel or the corner controls to zoom. The map is drawn for the pane's own width (420 px by default); in the much narrower left column the list is the drawing that fits, and the map becomes a window onto one column at a time.
+- **List** — the same rows grouped by state, the work waiting on a person first.
+
+Five states, each carrying a shape as well as a colour: running (ring), waiting for a person (pause), blocked (break), not started (hollow), delivered (check). The band's counts are readings, not filters. An unreadable board, and a read that could not cover every board, are stated in the pane rather than drawn as an empty map — an empty map reads as "nothing is open".
+
+A row says **ready** only when the read carried dependency edges at all; when it did not, the pane states that the order is by status and no row claims to be unblocked. An edge that was not read is unknown, not absent.
+
 ## Settings groups
 
 - **Sources:** one card per Source with its switch, fields and verified account facts. GitHub also offers receive-all switches for new Issues, pull requests, comments and default-branch CI. Polling and read limits are under Advanced.

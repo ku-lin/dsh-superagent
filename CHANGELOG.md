@@ -11,6 +11,17 @@ itself `0.1.0`, which is why this repository starts at `1.0.0` instead.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The rail no longer calls a round order a status order.** The one line above the board had two answers — "by real edges" or "by status" — while the board itself could be drawing its columns from a run's rounds, so a live instance showed 「看板无依赖边，按状态排序」 over two round columns. It now answers three ways: `按 N 轮排序` when a run published a `sequence`, the edge count when a board published `blocks`, and status order only when neither authority spoke. Found by looking at the board in a real throwaway DSH instance, not by a test: each statement was true on its own.
+
+### Added
+
+- **A second source is reported beside the answer, never folded into it.** When the Router's rail answer has no axis of its own (no sequence, no edges), one extra board read is made: if a mounted Taskboard holds real `blocks` edges, the pane states how many, and borrows none of them. The two id spaces differ — `router_task.id` against a board `identifier` — so a merge would invent pairings neither side stated, which is exactly the one thing a dependency drawing must not do. Once the answer has a sequence there is nothing to add, and nothing is said.
+- **The rail's round sequence reaches the pane at all.** `roundOrder()` was implemented on the Runtime but never put on the host object the routes are built from, so `GET tasks/rail` fell back to `status` for every deployment and every stored round was invisible: the map could only ever draw one column. The member is handed over now, each round is published with the Session it bound to, and a published task finds its column through that binding — no `router_task` column, no migration, and nothing for the Router's publish path to know about. A task whose round never bound a Session stays in the unnamed column rather than being placed.
+- **The rail says which authority it ordered by, and the board draws columns from it.** `GET tasks/rail` now carries `sequence` (the run's round keys verbatim, omitted — not empty — when no run supplied them), `edgeSource` (`rounds` / `taskboard` / `none`), and a `sequenceIndex` per row. The board reads that instead of assuming: a published sequence *is* the columns, gated between whole rounds rather than between cards, and a row the sequence never named stands in a last unnamed column. `edgeSource: 'none'` means nobody said what precedes what, so no row claims to be ready — the one claim this pane must not make. No card-to-card edge is ever invented from a round sequence.
+- **The task pane is a board, not a spine.** The right pane's **Iteration** tab now draws the work twice from one state classification: a dependency map (cards on a depth grid, real `blocks` edges as curves, drag to pan, wheel or the corner controls to zoom) and a list grouped by state with the work waiting on a person first. Both drawings read the same `bucketOf`, so the band's counts cannot disagree with either. A row says **ready** only when the read carried dependency edges at all — an edge that was not read is unknown, not absent — and a cycle is cut rather than followed, so a board mistake cannot hang the layout or push a whole ring one column out. `src/client/workboard.tsx`, with `depthsOf`/`placeOf` pinned by `tests/workboard.spec.ts`.
+
 ## [1.3.3] - 2026-11-30
 
 ### Fixed

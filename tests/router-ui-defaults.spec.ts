@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 import { defaultConversationView, defaultTreeStyle } from '../src/client/trajectory-default.ts'
-import { loadBoardRailTasks, loadRailTasks, type RailTask } from '../src/client/task-rail-data.ts'
-import { trackOrder } from '../src/client/task-rail.tsx'
+import { besideOf, loadBoardRailTasks, loadRailTasks, type RailResult, type RailTask } from '../src/client/task-rail-data.ts'
+import { zh } from '../src/client/locales.ts'
+import type { T } from '../src/client/text.ts'
+import { orderStatement, trackOrder } from '../src/client/task-rail.tsx'
 
 afterEach(() => { localStorage.clear(); vi.unstubAllGlobals() })
 
@@ -141,4 +143,32 @@ it('appends a row caught in a cycle instead of dropping its work', () => {
     ({ identifier, id: identifier.toLowerCase(), title: identifier, status: 'todo', blocksIds: [], blockedByIds })
   const walked = trackOrder([task('X-1', ['y-1']), task('Y-1', ['x-1']), task('Z-1', [])])
   expect(walked.open.map(item => item.identifier)).toEqual(['Z-1', 'X-1', 'Y-1'])
+})
+it('reports a board reading beside a Router answer with no axis, and never folds it in', () => {
+  const row = (identifier: string, blockedByIds: string[] = [], blocksIds: string[] = []): RailTask =>
+    ({ identifier, id: identifier.toLowerCase(), title: identifier, status: 'todo', blocksIds, blockedByIds })
+  const router: RailResult = { tasks: [row('a-1')], hasEdges: false, edgeSource: 'none' }
+  const board: RailResult = { tasks: [row('x-1', [], ['y-1']), row('y-1', ['x-1'])], hasEdges: true, edgeSource: 'taskboard' }
+  // The Router said nothing about what precedes what, so one board edge is a fact worth stating beside it.
+  expect(besideOf(router, board)).toEqual({ source: 'taskboard', rows: 2, edges: 1 })
+  // An answer that named rounds already has an axis to draw; a second source is not mentioned at all.
+  expect(besideOf({ ...router, edgeSource: 'rounds', sequence: ['r1'] }, board)).toBeUndefined()
+  // A board with no edges is not a second opinion, and an unreadable board is not a reading.
+  expect(besideOf(router, { ...board, tasks: [row('x-1')], hasEdges: false })).toBeUndefined()
+  expect(besideOf(router, { ...board, error: 'board down' })).toBeUndefined()
+})
+it('names the authority that ordered the board, and never calls a round order a status order', () => {
+  const t = ((key: string, values?: Record<string, unknown>): string => {
+    const pattern = (zh as Record<string, string>)[key] ?? key
+    return values === undefined ? pattern
+      : pattern.replace(/\{(\w+)\}/g, (_whole, name: string) => String(values[name] ?? `{${name}}`))
+  }) as unknown as T
+  const read = (patch: Partial<RailResult>): RailResult => ({ tasks: [], hasEdges: false, ...patch })
+  // The contradiction a live instance printed: two round columns under a sentence claiming status order.
+  expect(orderStatement(read({ edgeSource: 'rounds', sequence: ['r1', 'r2', 'r3'] }), 0, t))
+    .toBe(zh.taskIteratorOrderByRounds.replace('{count}', '3'))
+  // Real edges are named by their count when no run spoke.
+  expect(orderStatement(read({ edgeSource: 'taskboard' }), 4, t)).toBe(zh.taskIteratorOrderByEdges.replace('{count}', '4'))
+  // Neither authority spoke: status order, and only then.
+  expect(orderStatement(read({ edgeSource: 'none' }), 0, t)).toBe(zh.taskIteratorOrderByStatus)
 })

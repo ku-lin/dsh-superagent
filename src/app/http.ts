@@ -34,7 +34,7 @@ import { decisionList, search, threadDetail, threadList } from './views/threads.
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import { FAILURE_KINDS, type FailureKind, type FailureLog, type FailureSource } from './failures.ts'
 import type { StreamHub } from './stream.ts'
-import type { RailView, TasksView } from './tasks.ts'
+import type { RailView, RoundRef, TasksView } from './tasks.ts'
 import { KnowledgeConflict, type KnowledgeReceipt, type KnowledgeSnapshot, type ProjectKnowledge } from './project-knowledge.ts'
 import type { RouterIdentity, RouterRegistry } from './router-registry.ts'
 import type { RouterRefreshOutcome } from './router-session-host.ts'
@@ -74,9 +74,9 @@ export interface HttpHost {
   /** The Router switch and the deletion of the conversations this plugin owns (`HTTP` route `router/*`, `sessions/:id`). */
   readonly control: Control
   /** The Router's own task rows, plus an optional mounted Taskboard; never writes the board. */
-  readonly tasks: { read(project?: string): TasksView; rail?(order?: readonly string[]): RailView }
-  /** The current round iterator run's round ids, in order, for the rail's contract. */
-  readonly roundOrder?: () => readonly string[] | undefined
+  readonly tasks: { read(project?: string): TasksView; rail?(order?: readonly RoundRef[]): RailView }
+  /** The current round iterator run's rounds, in order, each with the Session it bound to. */
+  readonly roundOrder?: () => readonly RoundRef[] | undefined
   /** The Router's own task rows, so a published Session the host catalog omits is still named here. */
   readonly routerTasks?: { read(): readonly { sessionId?: string; title: string; updatedAt: string }[] }
   readonly health: Record<string, Health>
@@ -375,7 +375,7 @@ function routes(runtime: HttpHost): Routes {
     /** What the Router's task-list panel shows: the Router's own rows and, when mounted, the Taskboard's projects. */
     'GET tasks': ({ query }) => runtime.tasks.read(query.project ?? ''),
     /** The right pane's iteration contract; `order` names rounds when a run supplies them, else status. */
-    'GET tasks/rail': () => runtime.tasks.rail?.(runtime.roundOrder?.()) ?? { at: new Date().toISOString(), order: 'status' as const, tasks: [] },
+    'GET tasks/rail': () => runtime.tasks.rail?.(runtime.roundOrder?.()) ?? { at: new Date().toISOString(), order: 'status' as const, edgeSource: 'none' as const, tasks: [] },
     /**
      * The managed Routers this host binds, each with the Project it is bound to and the Session that is its current
      * generation. Read-only; a Router whose registration failed is absent rather than listed half-bound.

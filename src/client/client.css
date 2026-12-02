@@ -527,40 +527,14 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-iter-warn { color: #a5691a; }
 .dt-iter-error { color: #b3352c; overflow-wrap: anywhere; }
 /* The track is the only scrolling part: the heading stays put and the pane never scrolls the conversation. */
-.dt-iter-track { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; margin: 0; padding: 2px 0 6px; overflow-y: auto; overflow-x: hidden; list-style: none; }
 /* The spine. One absolutely positioned hairline behind every node, so each node only draws its own dot. */
-.dt-iter-track::before { content: ''; position: absolute; top: 4px; bottom: 10px; left: 7px; width: 1px; background: var(--dsw-alias-border-secondary, rgba(128, 128, 128, 0.3)); }
-.dt-iter-node, .dt-iter-cap { position: relative; display: flex; align-items: flex-start; gap: 9px; min-width: 0; padding: 4px 6px 4px 0; border-radius: 6px; }
-.dt-iter-node:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12)); }
 /* Every dot sits on the hairline: 15px box, centred on the 7px spine, with the body's own padding accounting for the rest. */
-.dt-iter-dot { flex: 0 0 auto; box-sizing: border-box; width: 15px; height: 15px; margin-top: 1px; border-radius: 50%; border: 1px solid var(--dsw-alias-border-secondary, rgba(128, 128, 128, 0.55)); background: var(--dsw-alias-bg-base, #fff); }
-.dt-iter-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
-.dt-iter-line1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; min-width: 0; }
-.dt-iter-id { flex: 0 0 auto; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-tertiary); }
-.dt-iter-tag { flex: 0 0 auto; font-size: 10px; line-height: 14px; letter-spacing: 0.02em; color: var(--dsw-alias-label-tertiary); }
-.dt-iter-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--dsw-alias-label-primary); }
 /* Behind us: the whole finished history folded into one cap on the spine. */
-.dt-iter-cap { align-items: center; color: var(--dsw-alias-label-tertiary); }
-.dt-iter-cap .dt-iter-dot { border-color: #2f8f5b; background: #2f8f5b; }
-.dt-iter-cap-text { font-size: 11px; line-height: 15px; }
 /* The current step: the only node with weight, a ring, and a filled dot, so the eye lands here first. */
-.dt-iter-node-now .dt-iter-dot { border-color: #a5691a; background: #a5691a; box-shadow: 0 0 0 3px rgba(217, 146, 43, 0.22); }
-.dt-iter-node-now .dt-iter-id, .dt-iter-node-now .dt-iter-tag { color: #a5691a; }
-.dt-iter-node-now .dt-iter-title { font-weight: 600; }
 /* An interruption: the spine visibly breaks at this node instead of passing through it. */
-.dt-iter-node-block .dt-iter-dot { border-color: #b3352c; background: #fbe9e7; box-shadow: 0 0 0 3px rgba(179, 53, 44, 0.16); }
-.dt-iter-node-block .dt-iter-id, .dt-iter-node-block .dt-iter-tag { color: #b3352c; }
-.dt-iter-node-block .dt-iter-title { color: var(--dsw-alias-label-secondary); }
 /* Ahead, but submitted for review: still ahead, tinted so it reads apart from plain queue work. */
-.dt-iter-node-review .dt-iter-dot { border-color: #4a86b8; }
-.dt-iter-node-review .dt-iter-tag { color: #2b6ca3; }
 /* Not reached yet: dimmed, hollow, and quieter than the current step by design. */
-.dt-iter-node-ahead { opacity: 0.62; }
-.dt-iter-node-ahead .dt-iter-title { color: var(--dsw-alias-label-secondary); }
 /* How many steps this one is waiting on: the fact a status label cannot carry, so it sits beside it, never in a disc. */
-.dt-iter-waits { flex: 0 0 auto; font-size: 10px; line-height: 14px; color: #a5691a; font-variant-numeric: tabular-nums; }
-.dt-iter-node-block .dt-iter-waits { color: #b3352c; }
-.dt-iter-node-ahead .dt-iter-waits { color: var(--dsw-alias-label-tertiary); }
 /* The Router's own trace, under the track: one row per call as the model made it, never its arguments drawn as source. */
 .dt-trace { flex: 0 0 auto; display: flex; flex-direction: column; gap: 4px; max-height: 45%; min-height: 0; padding-top: 8px; border-top: 0.5px solid var(--dsw-alias-border-l3); }
 .dt-trace-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; flex: 0 0 auto; min-width: 0; }
@@ -579,31 +553,80 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 
 
 /* Router Workspace dashboard: a denser, glassy operator surface backed by real board rows. */
-.dt-creator-dashboard { --creator-accent: #6d5dfc; padding: 16px; background: linear-gradient(145deg, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 92%, var(--creator-accent)), var(--dsw-alias-bg-layer-2)); border-radius: 18px; }
-.dt-creator-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:14px; }
-.dt-creator-head .dt-iter-head-title { display:block; font-size:15px; color:var(--dsw-alias-label-primary); }
 .dt-creator-live { font:600 10px/16px var(--ds-font-family-code,monospace); letter-spacing:.08em; color:#2f8f5b; }
 .dt-creator-live i { display:inline-block; width:6px; height:6px; margin-right:4px; border-radius:50%; background:#2f8f5b; }
-.dt-creator-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; margin-bottom:14px; }
-.dt-creator-kpis div { min-width:0; padding:8px; border:1px solid var(--dsw-alias-border-l3); border-radius:10px; background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 75%,transparent); }
-.dt-creator-kpis b { display:block; font:600 20px/24px var(--ds-font-family-code,monospace); }
-.dt-creator-kpis span { color:var(--dsw-alias-label-tertiary); font-size:9px; letter-spacing:.08em; }
-.dt-creator-section { margin-bottom:12px; }
-.dt-creator-section-title { display:flex; justify-content:space-between; color:var(--dsw-alias-label-secondary); font-size:10px; font-weight:600; letter-spacing:.08em; }
-.dt-creator-section-title small,.dt-creator-section-meta { color:var(--dsw-alias-label-tertiary); font-size:10px; font-weight:400; }
-.dt-creator-progress { height:6px; margin-top:7px; overflow:hidden; border-radius:99px; background:var(--dsw-alias-interactive-bg-hover); }
-.dt-creator-progress span { display:block; height:100%; border-radius:inherit; background:linear-gradient(90deg,#6d5dfc,#22c3a6); }
-.dt-creator-table { display:flex; flex-direction:column; gap:2px; max-height:360px; margin:10px 0; overflow:auto; }
-.dt-creator-row { display:grid; grid-template-columns:8px minmax(0,1fr) auto; align-items:center; gap:7px; padding:7px 5px; border-bottom:1px solid var(--dsw-alias-border-l2); }
-.dt-creator-dot { width:7px; height:7px; border-radius:50%; background:var(--dsw-alias-label-tertiary); }
-.dt-creator-row[data-status='in_progress'] .dt-creator-dot { background:#3b82f6; box-shadow:0 0 0 3px color-mix(in srgb,#3b82f6 18%,transparent); }
-.dt-creator-row[data-status='blocked'] .dt-creator-dot { background:#d14b4b; }
-.dt-creator-task { min-width:0; display:flex; flex-direction:column; gap:1px; }
-.dt-creator-task b { color:var(--dsw-alias-label-tertiary); font:10px/14px var(--ds-font-family-code,monospace); }
-.dt-creator-task em { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dsw-alias-label-primary); font:12px/17px inherit; font-style:normal; }
-.dt-creator-status { color:var(--dsw-alias-label-tertiary); font-size:10px; white-space:nowrap; }
 /* Desktop right pane width; host retains its own responsive/fullscreen rules. */
 [data-sidebar-right-open] { --dsh-sidebar-width: 420px; }
 @media (max-width: 1100px) {
   [data-sidebar-right-open] { --dsh-sidebar-width: 360px; }
 }
+
+/* ── Workboard: the task pane drawn as a node map and a state-grouped list ────────────────────────────────────────
+   One vocabulary per state, the same on a map card, a list row, the band's count and an edge's line: blue runs, amber
+   waits for a person, red is broken, green is delivered, grey has not started. Colour never carries meaning alone —
+   the mark's shape (ring / pause / fault / check / hollow) says the same thing. */
+.dt-workboard { padding: 12px 12px 16px; }
+.dt-workboard .dt-iter-head { display: flex; align-items: baseline; gap: 6px; margin-bottom: 10px; }
+.dt-creator-live small { margin-left: 4px; color: var(--dsw-alias-label-tertiary); font-size: 10px; font-weight: 400; letter-spacing: 0; }
+.sa-board { display: flex; flex-direction: column; gap: 10px; }
+.sa-board-band { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sa-board-scope { flex: 0 1 auto; max-width: 120px; height: 24px; padding: 0 6px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 7px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.sa-board-seg { display: inline-flex; overflow: hidden; border: 1px solid var(--dsw-alias-border-l3); border-radius: 7px; }
+.sa-board-segbtn { padding: 3px 9px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.sa-board-segbtn[aria-pressed='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); font-weight: 600; }
+.sa-board-segbtn:hover { color: var(--dsw-alias-label-primary); }
+.sa-board-count { display: flex; gap: 9px; margin-left: auto; flex-wrap: wrap; }
+.sa-board-pill { display: inline-flex; align-items: center; gap: 3px; color: var(--dsw-alias-label-tertiary); font-size: 10px; }
+.sa-board-num { font-family: var(--ds-font-family-code, monospace); font-variant-numeric: tabular-nums; font-weight: 600; font-size: 11px; }
+.sa-board-mark { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: 0 0 auto; }
+.sa-board-mark.is-run { color: #3b82f6; }
+.sa-board-mark.is-gate { color: #c98a1a; }
+.sa-board-mark.is-fault { color: #c9483f; }
+.sa-board-mark.is-todo { color: var(--dsw-alias-label-tertiary); }
+.sa-board-mark.is-done { color: #2f8f5b; }
+.sa-board-spin { animation: sa-board-spin 1.8s linear infinite; transform-origin: 50% 50%; }
+@keyframes sa-board-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .sa-board-spin { animation: none; }
+}
+/* The map: a fixed-height viewport the reader drags through; the plane inside is the measured canvas. */
+.sa-board-canvas { position: relative; height: 300px; overflow: hidden; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 88%, var(--dsw-alias-bg-layer-1)); }
+.sa-board-stage { position: absolute; inset: 0; cursor: grab; touch-action: none; }
+.sa-board-stage:active { cursor: grabbing; }
+.sa-board-plane { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.sa-board-lines { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+/* A gate holds between whole columns, so it is drawn across the gap and dashed: it is a boundary, not a card's edge. */
+.sa-board-gate { stroke: var(--dsw-alias-border-l3); stroke-width: 1; stroke-dasharray: 2 4; }
+.sa-board-col { position: absolute; color: var(--dsw-alias-label-tertiary); font: 600 9px/12px var(--ds-font-family-code, monospace); letter-spacing: 0.06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sa-board-line { fill: none; stroke: var(--dsw-alias-border-l3); stroke-width: 1.4; }
+.sa-board-line.is-run { stroke: #3b82f6; opacity: 0.5; }
+.sa-board-line.is-gate { stroke: #c98a1a; opacity: 0.5; }
+.sa-board-line.is-fault { stroke: #c9483f; opacity: 0.55; }
+.sa-board-line.is-done { stroke: #2f8f5b; opacity: 0.4; }
+/* One card per open row: a tinted surface held by a 1px ring in the state's colour, never a saturated fill. */
+.sa-board-card { position: absolute; display: flex; flex-direction: column; gap: 2px; overflow: hidden; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 10px; text-align: left; cursor: pointer; background: var(--dsw-alias-bg-layer-1); font: inherit; }
+.sa-board-card.is-run { border-color: color-mix(in srgb, #3b82f6 45%, var(--dsw-alias-border-l3)); }
+.sa-board-card.is-gate { border-color: color-mix(in srgb, #c98a1a 55%, var(--dsw-alias-border-l3)); }
+.sa-board-card.is-fault { border-color: color-mix(in srgb, #c9483f 55%, var(--dsw-alias-border-l3)); }
+.sa-board-card.is-done { border-color: color-mix(in srgb, #2f8f5b 40%, var(--dsw-alias-border-l3)); }
+.sa-board-card.is-todo { opacity: 0.78; }
+.sa-board-card:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.sa-board-card[data-selected='true'], .sa-board-row[data-selected='true'] { background: var(--dsw-alias-interactive-bg-hover); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary) 30%, transparent); }
+.sa-board-card-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.sa-board-id { flex: 0 0 auto; color: var(--dsw-alias-label-tertiary); font: 10px/13px var(--ds-font-family-code, monospace); }
+.sa-board-state { margin-left: auto; color: var(--dsw-alias-label-tertiary); font-size: 9px; white-space: nowrap; }
+.sa-board-title { color: var(--dsw-alias-label-primary); font-size: 11.5px; line-height: 15px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.sa-board-deps { color: var(--dsw-alias-label-tertiary); font-size: 9.5px; line-height: 12px; }
+.sa-board-deps.is-ready { color: #2f8f5b; }
+.sa-board-zoom { position: absolute; right: 8px; bottom: 8px; display: flex; gap: 2px; }
+.sa-board-zoom button { width: 22px; height: 22px; padding: 0; border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font: 12px/1 inherit; cursor: pointer; }
+.sa-board-zoom button:hover { color: var(--dsw-alias-label-primary); }
+/* The list: the same rows, grouped by the state the band counted, the group a person must move standing first. */
+.sa-board-list { display: flex; flex-direction: column; gap: 12px; }
+.sa-board-group-head { display: flex; align-items: center; gap: 5px; margin: 0 0 3px; color: var(--dsw-alias-label-secondary); font-size: 10px; font-weight: 600; letter-spacing: 0.05em; }
+.sa-board-group-head .sa-board-num { margin-left: 2px; color: var(--dsw-alias-label-tertiary); }
+.sa-board-group ul { margin: 0; padding: 0; list-style: none; }
+.sa-board-row { display: grid; grid-template-columns: 14px auto minmax(0, 1fr) auto; align-items: center; gap: 6px; width: 100%; padding: 5px 3px; border: 0; border-bottom: 1px solid var(--dsw-alias-border-l2); background: transparent; text-align: left; cursor: pointer; }
+.sa-board-row:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.sa-board-row .sa-board-title { white-space: nowrap; text-overflow: ellipsis; display: block; font-size: 11.5px; }
+.sa-board-hint { margin: 6px 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; }

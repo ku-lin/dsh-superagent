@@ -268,16 +268,23 @@ export class Runtime extends Service implements SourceHost {
   get masterId(): string {
     return this.routers?.successorOf(this.initialMasterId)?.sessionId ?? this.initialMasterId
   }
-  /** The current round iterator run's round ids, in order, for the rail's contract; undefined when no run is stored. */
-  roundOrder(): readonly string[] | undefined {
+  /**
+   * The current round iterator run's rounds, in order, for the rail's contract; undefined when no run is stored.
+   *
+   * Each round is published with the Session it bound to, because that binding is the only stored fact that says which
+   * round a task belongs to: the Router publishes a task against a conversation, and the iterator is what records that
+   * this conversation is a round's. Without it the rail could only match a task to a round by task id, which nothing
+   * guarantees.
+   */
+  roundOrder(): readonly { readonly id: string; readonly session?: string }[] | undefined {
     if (!this.store) return undefined
-    let best: { revision: number; rounds: readonly { id: string }[] } | undefined
+    let best: { revision: number; rounds: readonly { id: string; session?: string }[] } | undefined
     for (const key of this.store.keys(roundIteratorKey)) {
-      const state = this.store.get(key) as { revision?: number; rounds?: readonly { id: string }[] } | undefined
+      const state = this.store.get(key) as { revision?: number; rounds?: readonly { id: string; session?: string }[] } | undefined
       if (state?.rounds === undefined) continue
       if (best === undefined || (state.revision ?? 0) > best.revision) best = { revision: state.revision ?? 0, rounds: state.rounds }
     }
-    return best?.rounds.map(round => round.id)
+    return best?.rounds.map(round => ({ id: round.id, ...round.session === undefined ? {} : { session: round.session } }))
   }
   private readonly sourceLinks = new TextCache(200_000)
   /**
@@ -793,6 +800,9 @@ export class Runtime extends Service implements SourceHost {
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
       get masterId() { return runtime.masterId },
       control: this.control, tasks: this.tasks, stream: this.stream,
+      // The rail's authority. Without this member the route silently fell back to status order, so every round the
+      // iterator stored was invisible to the pane — the sequence exists only if the host hands it over.
+      roundOrder: () => runtime.roundOrder(),
       // The Router's own rows, so `dsh-sessions` can name a Session the host catalog omits.
       get routerTasks() { return runtime.routerTasks },
       // Read through getters on the runtime, not on this object: neither service exists until the database is open,

@@ -111,10 +111,43 @@ describe('Router-owned tasks', () => {
     const byStatus = board.rail()
     expect(byStatus.order).toBe('status')
     expect(byStatus.tasks.map(task => task.id)).toEqual([active.id, todo.id, done.id])
-    // Round ids lead; the rest falls back to status.
-    const byRounds = board.rail([todo.id, active.id])
+    // With no authority there is no sequence and no edge source: the absent sequence is *omitted*, not an empty list,
+    // because an empty sequence would be a claim that the run has no rounds.
+    expect(byStatus.edgeSource).toBe('none')
+    expect(byStatus.sequence).toBeUndefined()
+    expect(byStatus.tasks.every(task => task.sequenceIndex === undefined)).toBe(true)
+    // Round ids lead; the rest falls back to status, and each named row carries the ordinal it was placed at.
+    const byRounds = board.rail([{ id: todo.id }, { id: active.id }])
     expect(byRounds.order).toBe('rounds')
+    expect(byRounds.edgeSource).toBe('rounds')
+    expect(byRounds.sequence).toEqual([todo.id, active.id])
     expect(byRounds.tasks[0]?.id).toBe(todo.id)
     expect(byRounds.tasks.map(task => task.id)).toEqual([todo.id, active.id, done.id])
+    expect(byRounds.tasks.map(task => task.sequenceIndex)).toEqual([0, 1, undefined])
+    // No card-to-card edge is invented from the sequence: the gate holds between whole rounds.
+    expect(byRounds.tasks.every(task => task.blocksIds.length === 0 && task.blockedByIds.length === 0)).toBe(true)
+  })
+
+  it('places a task in the round that bound its Session, with no task-to-round column', () => {
+    // The iterator records "this conversation is round 2's"; the task carries the conversation. That pairing is the
+    // whole mapping, so the rail needs no column of its own and the Router's publish path stays untouched.
+    tasks.upsertWorker({ workerId: 'w-1', title: 'first', sessionId: 's-round-1', status: 'todo' })
+    tasks.upsertWorker({ workerId: 'w-2', title: 'second', sessionId: 's-round-2', status: 'todo' })
+    const board = new TaskBoard(() => tasks, missingBoard())
+    const rail = board.rail([{ id: 'r-1', session: 's-round-1' }, { id: 'r-2', session: 's-round-2' }])
+    expect(rail.sequence).toEqual(['r-1', 'r-2'])
+    const placed = new Map(rail.tasks.map(task => [task.title, task.sequenceIndex]))
+    expect(placed.get('first')).toBe(0)
+    expect(placed.get('second')).toBe(1)
+  })
+
+  it('leaves a task unnamed when the round it would belong to never bound a Session', () => {
+    // A round that started but has no conversation yet cannot own a task: naming one would claim a binding that was
+    // never recorded, so the row goes to the unnamed column instead.
+    tasks.upsertWorker({ workerId: 'w-1', title: 'loose', sessionId: 's-nowhere', status: 'todo' })
+    const board = new TaskBoard(() => tasks, missingBoard())
+    const rail = board.rail([{ id: 'r-1' }])
+    expect(rail.sequence).toEqual(['r-1'])
+    expect(rail.tasks[0]?.sequenceIndex).toBeUndefined()
   })
 })

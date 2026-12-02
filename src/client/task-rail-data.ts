@@ -41,6 +41,8 @@ export interface RailTask {
   readonly workerId?: string
   /** Which board produced the row, when more than one could have. */
   readonly source?: 'router' | 'taskboard'
+  /** Where the Router's own round sequence put this row; absent when that sequence did not name it. */
+  readonly sequenceIndex?: number
 }
 
 /** What one read produced, including why it produced nothing and how complete it is. */
@@ -62,6 +64,22 @@ export interface RailResult {
   readonly source?: 'router' | 'taskboard'
   /** Who decided the sequence, when the Router answered: its rounds, or plain status order. */
   readonly order?: 'rounds' | 'status'
+  /**
+   * The Router's own round sequence, verbatim, when the authority supplied one. Its length is what says how many
+   * columns the board has; its entries are never printed, because a round id is an identifier and not a reading.
+   */
+  readonly sequence?: readonly string[]
+  /**
+   * Which authority the edges came from. `none` is "nobody said what precedes what" — not "nothing does" — so no
+   * drawing may turn it into 「ready」.
+   */
+  readonly edgeSource?: 'rounds' | 'taskboard' | 'none'
+  /**
+   * What another source published, when it was read and deliberately **not** used: its row count and its real edge
+   * count. The two sources are reported beside each other and never folded together, because their id spaces differ —
+   * a merge would invent pairings that neither side ever stated.
+   */
+  readonly beside?: { readonly source: 'router' | 'taskboard'; readonly rows: number; readonly edges: number }
 }
 
 /** The board's statuses, and the order the rail falls back to when the board carries no edges. */
@@ -139,7 +157,7 @@ export async function loadRouterRailTasks(): Promise<RailResult> {
   const response = await fetch('/orchestrator/api/tasks/rail', { credentials: 'omit',
     signal: AbortSignal.timeout(15_000), headers: { 'x-orchestrator-request': '1' } })
   if (!response.ok) throw new Error(`tasks/rail ${response.status}`)
-  const body = await response.json() as { order?: unknown; tasks?: unknown }
+  const body = await response.json() as { order?: unknown; tasks?: unknown; sequence?: unknown; edgeSource?: unknown }
   if (!Array.isArray(body.tasks)) throw new Error('tasks/rail did not answer a task list')
   const tasks: RailTask[] = (body.tasks as Record<string, unknown>[]).map(row => ({
     identifier: String(row.identifier ?? row.id ?? ''),
@@ -151,9 +169,16 @@ export async function loadRouterRailTasks(): Promise<RailResult> {
     ...typeof row.workerId === 'string' ? { workerId: row.workerId } : {},
     blocksIds: Array.isArray(row.blocksIds) ? row.blocksIds.map(String) : [],
     blockedByIds: Array.isArray(row.blockedByIds) ? row.blockedByIds.map(String) : [],
+    ...typeof row.sequenceIndex === 'number' ? { sequenceIndex: row.sequenceIndex } : {},
   }))
+  const sequence = Array.isArray(body.sequence) ? body.sequence.map(String) : undefined
+  // The host's own answer decides the provenance; an older host that sends neither is `none`, which is the honest
+  // reading of a route that never mentioned edges.
+  const edgeSource = body.edgeSource === 'rounds' || body.edgeSource === 'taskboard' || body.edgeSource === 'none'
+    ? body.edgeSource : 'none'
   return { tasks, hasEdges: tasks.some(task => task.blocksIds.length > 0 || task.blockedByIds.length > 0),
-    source: 'router', order: body.order === 'rounds' ? 'rounds' : 'status' }
+    source: 'router', order: body.order === 'rounds' ? 'rounds' : 'status',
+    ...sequence === undefined ? {} : { sequence }, edgeSource }
 }
 
 /**
@@ -248,6 +273,7 @@ export async function loadBoardRailTasks(): Promise<RailResult> {
   tasks.sort((left, right) => (RANK[left.status] ?? 9) - (RANK[right.status] ?? 9)
     || left.identifier.localeCompare(right.identifier))
   return { tasks, projects: projects.length, hasEdges, source: 'taskboard' as const,
+    edgeSource: hasEdges ? 'taskboard' as const : 'none' as const,
     ...unreadable.length === 0 ? {} : { unreadable },
     ...truncated.length === 0 ? {} : { truncated },
     ...relationsUnread.length === 0 ? {} : { relationsUnread } }
@@ -261,8 +287,36 @@ export async function loadBoardRailTasks(): Promise<RailResult> {
  * failure is reported instead of an empty track, because an empty track reads as "nothing is open".
  * @returns the rows, and which source and sequence authority produced them.
  */
+/**
+ * Whether a mounted board's answer belongs **beside** the Router's, and as what.
+ *
+ * Only the degenerate case gets one: the Router answered, said nothing about what precedes what, and named no round —
+ * so the pane has no axis at all. When a board holds real edges, that is a fact the operator would otherwise never
+ * learn from this pane, and stating it is not the same as using it. A read with a sequence says everything the pane
+ * can honestly draw, so a second source is not mentioned at all.
+ * @param router - the answer that was used.
+ * @param board - a board read made only to compare.
+ * @returns what to report beside the answer, or undefined when there is nothing to say.
+ */
+export function besideOf(router: RailResult, board: RailResult): RailResult['beside'] | undefined {
+  if ((router.edgeSource ?? 'none') !== 'none' || router.sequence !== undefined) return undefined
+  if (board.error !== undefined || board.tasks.length === 0) return undefined
+  const edges = board.tasks.reduce((total, task) => total + task.blocksIds.length, 0)
+  return edges === 0 ? undefined : { source: 'taskboard', rows: board.tasks.length, edges }
+}
+
 export async function loadRailTasks(): Promise<RailResult> {
-  try { return await loadRouterRailTasks() }
+  try {
+    const router = await loadRouterRailTasks()
+    // One extra board read, and only where the Router's own answer has no axis to show: cheaper than merging two id
+    // spaces, and it never changes a row or an edge the Router published.
+    if ((router.edgeSource ?? 'none') === 'none' && router.sequence === undefined) {
+      const board = await loadBoardRailTasks().catch((): undefined => undefined)
+      const beside = board === undefined ? undefined : besideOf(router, board)
+      if (beside !== undefined) return { ...router, beside }
+    }
+    return router
+  }
   catch (routerFailure) {
     try {
       const fallback = await loadBoardRailTasks()

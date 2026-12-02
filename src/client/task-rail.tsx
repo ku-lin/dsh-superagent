@@ -1,9 +1,11 @@
 /**
- * The Router's task pane: a vertical iteration track driven by the board's real `blocks` edges.
+ * The Router's task pane: the board's work, drawn as a node map and as a state-grouped list.
  *
- * What the person asked for is "what step is this on", not "what chores exist". A list answers the second; a track
- * answers the first. So the pane draws one spine: the finished work as a single filled cap, then the work still open in
- * dependency order, with the step the Router is on right now marked as current.
+ * What the person asked for is "what step is this on" and "where is the work stuck". A flat list answers neither, and a
+ * single vertical spine only answers it for one chain — a board forks and rejoins through real `blocks` edges. So the
+ * pane keeps the board's own order (`trackOrder` still decides it, and is what the tests pin) and hands the rows to
+ * `Workboard`, which draws the same rows twice from two sides: a dependency map for the shape of the work, a list for
+ * the exact next thing to do. Both drawings read one state classification, so the counts cannot disagree with either.
  *
  * The order is the board's own. `loadRailTasks` reads `task.detail` for every open row and keeps its `blocks` edges, so a
  * step waits on the steps that actually block it — not on a status band. Only when the board carries no usable edge for a
@@ -12,10 +14,10 @@
  * The pane lives in the right column as its own tab, so it never narrows a conversation title or a worker name.
  * @module dsh-superagent/src/client/task-rail
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { RouterTrace } from './router-trace.tsx'
 import { loadRailTasks, type RailResult, type RailTask } from './task-rail-data.ts'
-import type { DshSuperagentKey } from './locales.ts'
+import { Workboard } from './workboard.tsx'
 import type { T } from './text.ts'
 
 /** How often the track re-reads the board. A poll, not a stream: the board's feed is a separate contract. */
@@ -29,12 +31,6 @@ const finished = (status: string): boolean => status === 'done' || status === 'c
 
 /** Whether a status interrupts the spine: work that cannot proceed until somebody clears it. */
 const interrupting = (status: string): boolean => status === 'blocked'
-
-/** The status's own name, for the node's label and tooltip. */
-function statusName(status: string, t: T): string {
-  const text = t(`taskStatus.${status}` as DshSuperagentKey)
-  return text === `taskStatus.${status}` ? status : text
-}
 
 /**
  * Order the open work along its real dependencies.
@@ -80,28 +76,34 @@ export function trackOrder(tasks: readonly RailTask[]): {
   return { open: all, done, now: current, edged }
 }
 
-/** One node on the spine: its state decides the dot's shape, the title's weight, and what the spine does after it. */
-function Node({ task, state, t }: { task: RailTask; state: string; t: T }) {
-  const waits = task.blockedByIds.length
-  return <li className={`dt-iter-node dt-iter-node-${state}`} data-state={state} data-status={task.status}
-    data-blocked-by={waits === 0 ? undefined : String(waits)}>
-    <span className="dt-iter-dot" aria-hidden />
-    <span className="dt-iter-body">
-      <span className="dt-iter-line1">
-        <span className="dt-iter-id">{task.identifier}</span>
-        <span className="dt-iter-tag">{statusName(task.status, t)}</span>
-        {/* The edge count is the one fact a status label cannot carry: this step is waiting on N steps before it. */}
-        {waits === 0 ? null : <span className="dt-iter-waits">{t('taskIteratorWaits', { count: String(waits) })}</span>}
-      </span>
-      <span className="dt-iter-title">{task.title}</span>
-    </span>
-  </li>
+/** The reader's pick of drawing survives a pane remount, the way the rail's own switches did. */
+const MODE_KEY = 'dsh-superagent/tasks.mode.v1'
+
+/** Which drawing to stand up first: the map, unless this reader picked the list last time. */
+function storedMode(): 'map' | 'list' {
+  try { return sessionStorage.getItem(MODE_KEY) === 'list' ? 'list' : 'map' } catch { return 'map' }
 }
 
 /**
- * Render the iteration track and keep it current.
+ * Which authority produced the order, in one sentence.
  *
- * An unreadable board is stated in place: an empty track would read as "nothing is open", which is the one wrong answer
+ * Three answers, not two. A run's rounds are a real order even when no card carries a `blocks` edge, so a two-way
+ * "edges or status" sentence printed 「看板无依赖边，按状态排序」 above columns that were rounds — each half true, the
+ * pair a contradiction. A live instance is what showed it; this function is what keeps it from coming back.
+ * @param result - the read.
+ * @param edged - how many rows carried a real `blocks` edge.
+ * @param t - the translator.
+ * @returns the sentence to print above the board.
+ */
+export function orderStatement(result: RailResult, edged: number, t: T): string {
+  if (result.sequence !== undefined) return t('taskIteratorOrderByRounds', { count: String(result.sequence.length) })
+  return edged === 0 ? t('taskIteratorOrderByStatus') : t('taskIteratorOrderByEdges', { count: String(edged) })
+}
+
+/**
+ * Render the board and keep it current.
+ *
+ * An unreadable board is stated in place: an empty map would read as "nothing is open", which is the one wrong answer
  * this pane must never give.
  * @param props - the panel translator.
  * @returns the pane body.
@@ -109,6 +111,11 @@ function Node({ task, state, t }: { task: RailTask; state: string; t: T }) {
 export function TaskRail({ t }: { t: T }) {
   const [result, setResult] = useState<RailResult | undefined>(undefined)
   const [at, setAt] = useState<string | undefined>(undefined)
+  const [mode, setMode] = useState<'map' | 'list'>(storedMode)
+  const pick = useCallback((next: 'map' | 'list'): void => {
+    setMode(next)
+    try { sessionStorage.setItem(MODE_KEY, next) } catch { /* The pick is a convenience. */ }
+  }, [])
   useEffect(() => {
     let live = true
     const read = (): void => {
@@ -123,29 +130,14 @@ export function TaskRail({ t }: { t: T }) {
     return () => { live = false; clearInterval(timer) }
   }, [])
   if (result === undefined) return <div className="dt-iter"><p className="dt-iter-hint">{t('loading')}</p></div>
-  const { open, done, now, edged } = trackOrder(result.tasks)
-  const ahead = open.filter(task => task !== now)
   const separator = ' · '
-  const counts = { active: result.tasks.filter(task => task.status === 'in_progress').length,
-    review: result.tasks.filter(task => task.status === 'in_review').length,
-    blocked: result.tasks.filter(task => task.status === 'blocked').length,
-    open: open.length }
+  const { edged } = trackOrder(result.tasks)
   const groups = [...new Set(result.tasks.map(task => task.project).filter((value): value is string => Boolean(value)))]
-  return <div className="dt-iter dt-creator-dashboard">
-    <div className="dt-creator-head">
-      <div className="dt-iter-head"><span className="dt-iter-head-title">{t('taskIteratorTitle')}</span>
-        <span className="dt-iter-head-meta">{groups.length ? groups.join(' · ') : 'Router Workspace'}</span></div>
-      <span className="dt-creator-live"><i /> LIVE</span>
-    </div>
-    <div className="dt-creator-kpis">
-      <div><b>{counts.open}</b><span>OPEN</span></div><div><b>{counts.active}</b><span>ACTIVE</span></div>
-      <div><b>{counts.review}</b><span>REVIEW</span></div><div><b>{counts.blocked}</b><span>BLOCKED</span></div>
-    </div>
-    <div className="dt-creator-section"><div className="dt-creator-section-title">WORKBOARD <small>{at ?? ''}</small></div>
-    <div className="dt-creator-progress"><span style={{ width: `${result.tasks.length ? done / result.tasks.length * 100 : 0}%` }} /></div>
-    <div className="dt-creator-section-meta">{done} completed · {result.tasks.length} tracked · {edged ? `${edged} dependency edges` : 'status order'}</div></div>
-    <div className="dt-iter-head-meta" title={t('taskIteratorOrderHint')}>
-      {edged === 0 ? t('taskIteratorOrderByStatus') : t('taskIteratorOrderByEdges', { count: String(edged) })}
+  return <div className="dt-iter dt-workboard">
+    <div className="dt-iter-head">
+      <span className="dt-iter-head-title">{t('taskIteratorTitle')}</span>
+      <span className="dt-iter-head-meta">{groups.length ? groups.join(separator) : 'Router Workspace'}</span>
+      <span className="dt-creator-live"><i /> LIVE <small>{at ?? ''}</small></span>
     </div>
     {result.error === undefined ? null
       : <p className="dt-iter-error" role="status">{t('taskRailError', { detail: result.error })}</p>}
@@ -155,29 +147,17 @@ export function TaskRail({ t }: { t: T }) {
       : <p className="dt-iter-error" role="status">{t('taskRailUnreadable', { detail: (result.unreadable ?? []).join(separator) })}</p>}
     {(result.truncated ?? []).length === 0 ? null
       : <p className="dt-iter-warn" role="status">{t('taskRailTruncated', { detail: (result.truncated ?? []).join(separator) })}</p>}
-    {/* Edges that could not be read are unknown, not absent: without this the order below would look grounded when it is
+    {/* Edges that could not be read are unknown, not absent: without this the map below would look grounded when it is
         not, and a step would silently jump its blockers. */}
     {(result.relationsUnread ?? []).length === 0 ? null
       : <p className="dt-iter-warn" role="status">{t('taskIteratorEdgesUnread', { detail: (result.relationsUnread ?? []).join(separator) })}</p>}
-     <div className="dt-creator-table" aria-label="Router workboard">
-       {result.tasks.slice(0, 24).map(task => <div className="dt-creator-row" key={task.identifier} data-status={task.status}>
-         <span className="dt-creator-dot" /><span className="dt-creator-task"><b>{task.identifier}</b><em>{task.title}</em></span>
-         <span className="dt-creator-status">{statusName(task.status, t)}</span>
-       </div>)}
-     </div>
-     {open.length === 0
-      ? (result.error === undefined && <p className="dt-iter-hint">
-        {done === 0 ? t('taskRailEmpty') : t('taskIteratorAllDone', { count: String(done) })}</p>)
-      : <ol className="dt-iter-track">
-        {/* The finished work as one filled cap: 70 done nodes would bury the step the Router is on. */}
-        {done === 0 ? null : <li className="dt-iter-cap" data-done={String(done)}>
-          <span className="dt-iter-dot" aria-hidden />
-          <span className="dt-iter-cap-text">{t('taskIteratorBehind', { count: String(done) })}</span>
-        </li>}
-        {now === undefined ? null : <Node task={now} state="now" t={t} />}
-        {ahead.map(task => <Node key={task.identifier} task={task}
-          state={interrupting(task.status) ? 'block' : task.status === 'in_review' ? 'review' : 'ahead'} t={t} />)}
-      </ol>}
+    {/* Which authority produced the order, said once above both drawings. Three answers, not two: a run's rounds are an
+        order even when no card carries a `blocks` edge, and calling that "ordered by status" while the columns are
+        rounds is the one contradiction this line must never print. */}
+    <p className="dt-iter-head-meta" title={t('taskIteratorOrderHint')}>
+      {orderStatement(result, edged, t)}
+    </p>
+    <Workboard result={result} t={t} mode={mode} onMode={pick} />
     {/* The other half of "what step is this": what the Router is actually doing, from its own committed events, so a
         person does not have to read the conversation to tell work in flight from a spiral. */}
     <RouterTrace t={t} />

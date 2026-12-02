@@ -37,6 +37,23 @@ export interface TaskProjectEntry { id: string; key: string; name: string; tasks
  */
 export interface TasksView { available: boolean; detail: string; at: string; projects: TaskProjectEntry[] }
 
+/**
+ * Which authority the rail's edges came from: a run's rounds, a mounted board's `blocks` relations, or nobody.
+ *
+ * The distinction is the whole point of the field. `none` means no authority said what precedes what — not that
+ * nothing does — so a reader of the rail must not turn it into 「ready」.
+ */
+export type RailEdgeSource = 'rounds' | 'taskboard' | 'none'
+
+/**
+ * One round as the rail resolves it: its id, plus the Session it bound to when it has one.
+ *
+ * The binding is what lets a published task find its round. A task carries the conversation it was published against,
+ * and the iterator is the component that records "this conversation is round 2's" — so the rail can place a task in a
+ * column without any task→round column of its own.
+ */
+export interface RoundRef { readonly id: string; readonly session?: string }
+
 /** One row of the right pane's iteration contract: the task plus the edges it was ordered by. */
 export interface RailTaskView {
   readonly id: string
@@ -49,11 +66,16 @@ export interface RailTaskView {
   readonly workerId?: string
   readonly blocksIds: readonly string[]
   readonly blockedByIds: readonly string[]
+  /** Where the authority's own sequence put this row, when the authority named it: 0 is the first round. */
+  readonly sequenceIndex?: number
 }
 /** The rail's answer: its rows in iteration order, and which source decided that order. */
 export interface RailView {
   readonly at: string
   readonly order: 'rounds' | 'status'
+  /** The sequence the order was applied from, verbatim; absent when no authority supplied one. */
+  readonly sequence?: readonly string[]
+  readonly edgeSource: RailEdgeSource
   readonly tasks: readonly RailTaskView[]
   readonly detail?: string
 }

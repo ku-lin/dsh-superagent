@@ -12,7 +12,7 @@
 import type { Store } from './store.ts'
 import type { Ticket } from '../core/index.ts'
 import { taskPriority, taskStatus, type TaskPriority, type TaskStatus } from './task-status.ts'
-import type { RailTaskView, RailView, TaskEntry, TasksView, TaskboardReader } from './tasks.ts'
+import type { RailTaskView, RailView, RoundRef, TaskEntry, TasksView, TaskboardReader } from './tasks.ts'
 
 export type RouterTaskSource = 'worker' | 'ticket'
 export interface RouterTask {
@@ -160,19 +160,36 @@ export class TaskBoard {
    * The right pane's iteration contract. `order` names where the sequence came from: `rounds` when the caller supplied
    * the current run's round ids (matching tasks lead, the rest fall back), otherwise `status`.
    */
-  rail(order: readonly string[] = []): RailView {
+  rail(order: readonly RoundRef[] = []): RailView {
     const at = iso()
-    const index = new Map(order.map((id, at) => [id, at]))
-    const position = (task: RouterTask): number | undefined => index.get(task.id) ?? (task.workerId === undefined ? undefined : index.get(task.workerId))
-      ?? (task.ticketId === undefined ? undefined : index.get(task.ticketId))
+    // The authority's own sequence, deduplicated by id in the order it was given: it is published verbatim, because it
+    // is the only thing that says what precedes what. Rows that it does not name stay unnamed rather than being given a
+    // position they do not have.
+    const byId = new Map<string, number>()
+    for (const round of order) if (!byId.has(round.id)) byId.set(round.id, byId.size)
+    // A round's bound Session is how a published task finds its round: the task carries a conversation, and the
+    // iterator is what records that this conversation is a round's. A second round binding the same Session would be a
+    // mistake upstream, so the first binding wins rather than the last.
+    const bySession = new Map<string, number>()
+    for (const round of order) {
+      if (round.session !== undefined && !bySession.has(round.session)) bySession.set(round.session, byId.get(round.id) ?? 0)
+    }
+    const sequence = order.length > 0 ? [...byId.keys()] : undefined
+    const atOf = (key: string | undefined): number | undefined => (key === undefined ? undefined : byId.get(key))
+    const position = (task: RouterTask): number | undefined => atOf(task.id) ?? atOf(task.workerId) ?? atOf(task.ticketId)
+      ?? (task.sessionId === undefined ? undefined : bySession.get(task.sessionId))
     const rows = (this.routerTasks()?.read() ?? []).map(task => ({ task, at: position(task) }))
     rows.sort((left, right) => (left.at ?? Number.MAX_SAFE_INTEGER) - (right.at ?? Number.MAX_SAFE_INTEGER)
       || RANK[left.task.status] - RANK[right.task.status] || left.task.identifier.localeCompare(right.task.identifier))
-    const tasks: RailTaskView[] = rows.map(({ task }) => ({ id: task.id, identifier: task.identifier, title: task.title,
+    const tasks: RailTaskView[] = rows.map(({ task, at: index_ }) => ({ id: task.id, identifier: task.identifier, title: task.title,
       status: task.status, source: 'router', ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
       ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
-      ...task.workerId === undefined ? {} : { workerId: task.workerId }, blocksIds: [], blockedByIds: [] }))
-    return { at, order: order.length > 0 ? 'rounds' : 'status', tasks }
+      ...task.workerId === undefined ? {} : { workerId: task.workerId }, blocksIds: [], blockedByIds: [],
+      // No card-to-card edge is invented: a round gate holds between whole rounds, which is what the sequence says.
+      ...index_ === undefined ? {} : { sequenceIndex: index_ } }))
+    return { at, order: sequence === undefined ? 'status' : 'rounds',
+      ...sequence === undefined ? {} : { sequence },
+      edgeSource: sequence === undefined ? 'none' : 'rounds', tasks }
   }
 
   private entry(task: RouterTask): TaskEntry {

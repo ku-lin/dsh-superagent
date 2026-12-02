@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { roundIteratorKey } from '../src/app/round-iterator.ts'
 
 let host: Host
 let previousHome: string | undefined
@@ -131,4 +132,36 @@ it('publishes a worker, marks it active on message, and follows a ticket through
   mkdirSync(join(process.cwd(), '.artifacts'), { recursive: true })
   writeFileSync(join(process.cwd(), '.artifacts', 'router-tasks-e2e.json'),
     JSON.stringify({ at: new Date().toISOString(), evidence }, null, 2) + '\n')
+})
+
+it('names a task\'s round from the iterator\'s Session binding, over the real route', async () => {
+  // The whole wiring, not the unit: a stored run, the Runtime's own `roundOrder`, the route the pane polls, and the
+  // sequence it answers with. The run is written under the iterator's real key, in the shape the iterator persists.
+  const master = host.runtime.masterId
+  const bound = await host.runTool(master, 'orchestrator_worker_create', {
+    request_id: 'e2e-bound-1', title: 'Round task', directory: host.directory, text: 'Do it.' })
+  expect(bound.refused).toBeUndefined()
+  await host.runTool(master, 'orchestrator_worker_create', {
+    request_id: 'e2e-loose-1', title: 'Loose task', directory: host.directory, text: 'And this one.' })
+  const at = new Date().toISOString()
+  const round = (id: string, phase: 'pending' | 'active' | 'passed', session?: string) => ({
+    id, title: id, acceptance: [], phase, attempts: 0, maxAttempts: 3, unmet: [], updatedAt: at,
+    ...session === undefined ? {} : { session } })
+  host.runtime.store.set(roundIteratorKey('run-e2e'), {
+    version: 1 as const, runId: 'run-e2e', goal: 'e2e', generation: 'gen-1', revision: 7, retiredGenerations: [],
+    rounds: [round('r1', 'passed'), round('r2', 'active', String(bound.session)), round('r3', 'pending')],
+    interventions: [] })
+  const rail = (await host.api('GET', 'tasks/rail')).body as {
+    order: string; sequence?: string[]; edgeSource: string
+    tasks: { title: string; sequenceIndex?: number; blocksIds: string[] }[] }
+  record('tasks.rail.rounds', rail)
+  expect(rail.order).toBe('rounds')
+  expect(rail.sequence).toEqual(['r1', 'r2', 'r3'])
+  expect(rail.edgeSource).toBe('rounds')
+  const row = (title: string) => rail.tasks.find(task => task.title === title)
+  // The bound conversation is round 2's, so its task stands in column 2; the one the run never bound stays unnamed.
+  expect(row('Round task')?.sequenceIndex).toBe(1)
+  expect(row('Loose task')?.sequenceIndex).toBeUndefined()
+  // And still no invented card-to-card edges: three columns, gates between them, zero task dependencies.
+  expect(rail.tasks.every(task => task.blocksIds.length === 0)).toBe(true)
 })
