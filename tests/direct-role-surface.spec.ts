@@ -20,7 +20,10 @@ function realWorkerTools(localLeak = false) {
   const section = vi.fn(() => () => {})
   root.provide('systemPrompt', { tools: () => () => {}, section, getSectionOrder: () => 0 })
   const runtime = new ToolRuntime(root, { mode: 'native' })
-  for (const name of ['read', 'grep', 'glob', 'read_image', 'write', 'edit', 'pwsh', 'mcp__rea__open_binary', 'mcp__genoffice__create_docx']) runtime.register(definition(name))
+  // `subagent` is what the real preset contributes to every conversation, inherited by the worker rather than
+  // registered by it. It is here so the leak check cannot pass by simply never seeing an inherited tool the card
+  // does not allow — the reason a card-bound worker could not be created in production.
+  for (const name of ['read', 'grep', 'glob', 'read_image', 'write', 'edit', 'pwsh', 'subagent', 'mcp__rea__open_binary', 'mcp__genoffice__create_docx']) runtime.register(definition(name))
   const generation = createScope(root, {})
   const session = createScope(root, {})
   const scope = scopeOf(session.ctx)!
@@ -29,7 +32,7 @@ function realWorkerTools(localLeak = false) {
   return { root, generation, runtime, session, scope, section }
 }
 
-async function create(role = 'scout-planner', localLeak = false) {
+async function create(role = 'scout-planner', localLeak = false, requestId = 'role-test') {
   const real = realWorkerTools(localLeak)
   const listeners = vi.spyOn(h.ctx, 'on')
   const original = h.controller.create.getMockImplementation()!
@@ -45,7 +48,7 @@ async function create(role = 'scout-planner', localLeak = false) {
     return { sessionId: input.sessionId }
   }) as never)
   const tool = h.tools.get(h.runtime.masterId)!.get('orchestrator_worker_create')!
-  const result = await tool.execute({ request_id: 'role-test', title: 'Inspect', directory: h.directory, text: 'Read this task only', role_card_id: role }, { signal: new AbortController().signal }) as { session?: string; refused?: string }
+  const result = await tool.execute({ request_id: requestId, title: 'Inspect', directory: h.directory, text: 'Read this task only', role_card_id: role }, { signal: new AbortController().signal }) as { session?: string; refused?: string }
   const check = listeners.mock.calls.find(([event]) => String(event) === 'agent/pre-step')?.[1] as unknown as
     ((payload: { agent: unknown }, next: () => Promise<{ kind: 'enter'; messages: never[] }>) => Promise<{ kind: string }>) | undefined
   return { ...real, result, check }
@@ -87,3 +90,25 @@ it('refuses a local-layer leak rather than pretending the inherited mask hides i
   expect(result.refused).toMatch(/isolation unavailable/)
   expect(h.deliveries).not.toHaveBeenCalledWith(expect.objectContaining({ text: 'Read this task only' }))
 })
+
+// The production failure this guards: a card that does not name `subagent` still inherits it from the preset. The
+// allow-list masks inherited tools, so the worker's own surface is exactly the card's — refusing it was a false
+// positive that made every role card unusable.
+it('creates a card worker when the unlisted tool is only inherited, not registered by the worker', async () => {
+  const { result, runtime } = await create('forensics-mobile')
+  expect(result.refused).toBeUndefined()
+  expect(result.session).toBeDefined()
+  const agent = h.agents.get(result.session!)!
+  // The inherited `subagent` is masked rather than removed from the registry, so the card's surface stays the card's.
+  expect(runtime.schemas(agent as never).map(tool => tool.name)).not.toContain('subagent')
+  // …and `subagent` really does exist in the registry, so the passing assertion above is not vacuous.
+  expect((runtime as unknown as { get: (name: string, scope?: unknown) => unknown }).get('subagent')).toBeDefined()
+})
+
+// The preset is the other half of the same leak: `standard` mounts the subagent tool in the Session's OWN layer, where
+// `restrict` cannot mask it. A card worker therefore must not run `standard`.
+it('runs a card worker under the worker preset', async () => {
+  await create('forensics-mobile')
+  expect(h.controller.create).toHaveBeenCalledWith(expect.objectContaining({ agentPreset: 'dsh-superagent-worker' }))
+})
+

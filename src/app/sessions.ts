@@ -575,7 +575,13 @@ export class Sessions {
         const workspace = this.ctx.workspaceRegistry.get(state.workspaceId as never)
         const requested = state.requestedId as SessionId
         const sessionId = workspace?.sessionIds.includes(requested) ? requested : (await this.ctx.sessionController.create({
-          sessionId: requested, workspaceId: state.workspaceId as never, agentPreset: 'standard',
+          // A card worker runs the plugin's own worker preset, which mounts no delegation tool. The `standard` preset mounts
+      // `@deepseek-ai/dsh-tool-subagent` in the Session's OWN layer, and `restrict` cannot mask an own-layer tool — so a
+      // card that does not grant delegation (every forensics card) was refused by the isolation check and no card-bound
+      // worker could be created at all. The card still narrows whatever the preset offers; this only removes the one
+      // tool the card was never able to mask. A worker created without a card keeps `standard`, as it always has.
+      sessionId: requested, workspaceId: state.workspaceId as never,
+      agentPreset: roleCard === undefined ? 'standard' : WORKER_PRESET,
         })).sessionId
         state = { ...state, sessionId }
         this.host.store.set(record, state)
@@ -744,10 +750,12 @@ export class Sessions {
    * not keep reading skills under the old card.
    */
   private installCardSkills(agent: Agent, card: RoleCard, register: RegisterTool): void {
-    const service = (agent.ctx as unknown as { skills?: {
+    // `get` rather than `agent.ctx.skills`: a scoped Context throws on a service property it was not injected with,
+    // and a host (or a test fixture) without the registry must degrade to "no loader" instead of failing decoration.
+    const service = (agent.ctx.get('skills') ?? undefined) as {
       list?: (options: { scope?: Agent; cwd?: string; signal?: AbortSignal }) => Promise<{ name: string; description: string }[]>
       get?: (name: string, options: { scope?: Agent; cwd?: string; signal?: AbortSignal }) => Promise<{ name: string; content: string } | undefined>
-    } }).skills
+    } | undefined
     // No registry in this host: say nothing rather than advertise a loader that cannot resolve a body.
     if (typeof service?.list !== 'function' || typeof service?.get !== 'function') return
     const lookup = async (signal: AbortSignal) => {
@@ -771,6 +779,45 @@ export class Sessions {
       if (skill === undefined) throw new Error(`skill "${args.name}" is unknown or no longer available`)
       return { name: skill.name, content: skill.content }
     })
+  }
+  /**
+   * The tools registered in this Session's **own** layer that the card does not allow.
+   *
+   * `restrict({ allow })` masks only what a scope inherits; an own-layer registration survives it, which is why a
+   * leak is refused rather than claimed to be isolated. But `tools.schemas(scope)` answers the *visible* surface —
+   * inherited (filtered by `admits`) plus own (unfiltered) — so asking it flags every preset tool the card's
+   * allow-list already hides. That is what refused every card-bound worker in production: `subagent` is inherited
+   * from the preset, not registered by the worker, and it was enough to fail `forensics-*`, which none of them names.
+   *
+   * The judge is therefore the parent chain: a name the parent resolves is inherited, so `restrict` covers it; only
+   * a name the parent cannot resolve can come from this layer. `tools.layers.peek()` is consulted first when the
+   * runtime exposes it, because only it also sees an own-layer entry that **shadows** an inherited name; if a later
+   * DSH drops that internal, the parent-chain rule still decides, so the check degrades to missing that one shadow
+   * case instead of silently checking nothing.
+   */
+  private ownLayerLeaks(agent: Agent, card: RoleCard): string[] {
+    const parent = scopeParentOf(agent)
+    const own = this.ownLayerNames(agent)
+    const isOwn = (name: string): boolean => {
+      if (own !== undefined) return own.has(name)
+      try { return agent.ctx.tools.get(name, parent) === undefined } catch { return true }
+    }
+    const leaks: string[] = []
+    for (const tool of agent.ctx.tools.schemas(agent)) {
+      try { if (cardAllows(card, tool.name)) continue } catch { /* an unreadable card allows nothing */ }
+      if (isOwn(tool.name)) leaks.push(tool.name)
+    }
+    return leaks
+  }
+  /** The names registered in `agent`'s own tool layer, when the runtime exposes that internal; otherwise undefined. */
+  private ownLayerNames(agent: Agent): Set<string> | undefined {
+    try {
+      const layers = (agent.ctx.tools as unknown as {
+        layers?: { peek?: (scope: unknown) => { tools?: Map<string, unknown> } | undefined }
+      }).layers
+      const tools = layers?.peek?.(agent)?.tools
+      return tools instanceof Map ? new Set([...tools.keys()]) : undefined
+    } catch { return undefined }
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
   modelRetry(sessionId: string | undefined) {
@@ -803,8 +850,9 @@ export class Sessions {
           ? 'Tool is outside the bound role-card capability set' : undefined
       }))
       // Own-layer registrations bypass inherited masks: refuse delivery rather than claim isolation.
-      const leaked = agent.ctx.tools.schemas(agent).filter(tool => !cardAllows(card, tool.name))
-      if (leaked.length) throw new Error(`Role-card isolation unavailable for local tools: ${leaked.map(t => t.name).join(', ')}`)
+      // Only THIS layer counts — a preset tool the allow-list already masks is not a leak (see ownLayerLeaks).
+      const leaked = this.ownLayerLeaks(agent, card)
+      if (leaked.length) throw new Error(`Role-card isolation unavailable for local tools: ${leaked.join(', ')}`)
       // A plugin can register a new own-layer tool later. Recheck after other pre-step
       // middleware, before admitting any model request; a call guard alone saves no schema tokens.
       disposers.push(this.ctx.on('agent/pre-step', async (payload, next) => {
@@ -813,7 +861,7 @@ export class Sessions {
         try {
           const current = this.roleCardForSession(agent.id)
           if (!current || current.version !== card.version
-            || agent.ctx.tools.schemas(agent).some(tool => !cardAllows(current, tool.name))) return { kind: 'reject' as const }
+            || this.ownLayerLeaks(agent, current).length > 0) return { kind: 'reject' as const }
         } catch { return { kind: 'reject' as const } }
         return decision
       }))
