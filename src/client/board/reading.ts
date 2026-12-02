@@ -48,8 +48,12 @@ export type NodeState = 'todo' | 'shelved' | 'completed'
  *
  * What a bucket is called on the screen is a word, and words are the client's business; this is
  * the bucket and nothing else.
+ *
+ * `fault` is this port's one addition: dsh-superworker's record has no failed state, this plugin's
+ * board does (`blocked`), and a blocked row drawn as "not started" would hide where the work is
+ * stuck. See `bucketOf` for the single field it reads.
  */
-export type NodeBucket = 'gate' | 'run' | 'shelved' | 'todo' | 'done'
+export type NodeBucket = 'gate' | 'run' | 'shelved' | 'todo' | 'fault' | 'done'
 
 /**
  * Where a card stands in the triage order the board draws its page in, 0 first: a card that wants a
@@ -765,7 +769,12 @@ export type DetailGroupKey = 'shelved' | 'run' | 'ready' | 'wait' | 'done'
 export function bucketOf(node: NodeReading): NodeBucket {
   if (node.gate !== null) return node.gate.kind === 'shelved' ? 'shelved' : 'gate'
   if (node.running) return 'run'
-  return node.state === 'completed' ? 'done' : 'todo'
+  if (node.state === 'completed') return 'done'
+  /* This port's one addition to the vocabulary: dsh-superworker has no failed state in its record,
+   * but this plugin's board carries `blocked` rows, and drawing a blocked row as "not started" erases
+   * exactly the reading a person opens the pane for — where the work is stuck. Nothing else is
+   * re-judged: the row's own record said `blocked`, and that is all this reads. */
+  return node.recordStatus === 'blocked' ? 'fault' : 'todo'
 }
 
 /**
@@ -778,7 +787,8 @@ export function bucketOf(node: NodeReading): NodeBucket {
  */
 export function rankOf(node: NodeReading): NodeRank {
   const bucket = bucketOf(node)
-  if (bucket === 'gate' || bucket === 'shelved') return 0
+  // A fault ranks with the gate: both are "a person has to look at this", not "work in flight".
+  if (bucket === 'gate' || bucket === 'shelved' || bucket === 'fault') return 0
   if (bucket === 'run') return 1
   if (bucket === 'todo') return node.ready ? 2 : 3
   return 4
