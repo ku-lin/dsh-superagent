@@ -1,4 +1,4 @@
-/**
+﻿/**
  * The iteration contract without a host: ordering, linking, message targeting and create validation.
  *
  * These are the promises the workbench depends on, so they are tested where they are decided rather than through a route.
@@ -71,7 +71,7 @@ it('groups by project, not by workspace: a project row lands under that project,
   // Two rows of one project never split into two groups, and an id-only project still gets a heading.
   const same = groupByProject([task({ id: 'x1', projectId: 'p-1' }), task({ id: 'x2', projectId: 'p-1' })])
   expect(same).toHaveLength(1)
-  expect(same[0]!.key).toBe('p-1'.slice(0, 8))
+  expect(same[0]!.key).toBe('p-1')
 })
 
 it('folds project groups by default and leaves the Router group open', () => {

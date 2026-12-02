@@ -149,7 +149,7 @@ export function groupByProject(tasks: readonly IterationTask[]): IterationGroup[
     if (existing !== undefined) { existing.tasks.push(task); continue }
     const key = task.projectId === undefined || task.projectId === ''
       ? ROUTER_GROUP.key
-      : (task.projectKey ?? task.projectId.slice(0, 8))
+      : (task.projectKey ?? task.projectId)
     const name = task.projectId === undefined || task.projectId === ''
       ? ROUTER_GROUP.name
       : (task.projectName ?? task.projectKey ?? task.projectId)
