@@ -269,7 +269,10 @@ export class WorkspaceCoordinator {
     const others = this.claimsOf(space).filter(claim => claim.task !== ticket.id)
     const hit = claimHit(absolute, '', others)
     if (hit === undefined) return undefined
-    return denyText(absolute, hit, space.root)
+    // The title travels with the refusal so a worker (and the Router reading its blocked report) recognises the work
+    // that holds the path, not just an opaque ticket id.
+    const title = this.titleOf(hit.claim.task)
+    return denyText(absolute, hit, space.root) + (title === '' ? '' : ` The holder is “${title}”.`)
   }
 
   /** Stop the guard and forget every holder. A shutdown ends the work the claims described. */
@@ -441,9 +444,14 @@ export class WorkspaceCoordinator {
 
   /** `path (held by ticket)` for each withheld entry, joined for a sentence. */
   private describe(space: Space | undefined, withheld: readonly Withheld[]): string {
-    const shown = withheld.slice(0, NAMED_HOLDERS).map(item => item.reason !== undefined && item.ticket === ''
-      ? `${item.path} (${item.reason})`
-      : `${space === undefined ? item.path : this.display(space, item.path)} (held by ${item.ticket})`)
+    const shown = withheld.slice(0, NAMED_HOLDERS).map(item => {
+      if (item.reason !== undefined && item.ticket === '') return `${item.path} (${item.reason})`
+      // The holder is named by id and title: a Router deciding whether to wait, stop that Ticket, or re-scope this one
+      // needs to recognise the work, and an id alone is a lookup it cannot do from a notice.
+      const title = this.titleOf(item.ticket)
+      const named = title === '' ? item.ticket : `${item.ticket} “${title}”`
+      return `${space === undefined ? item.path : this.display(space, item.path)} (held by ${named})`
+    })
     const more = withheld.length > NAMED_HOLDERS ? ` and ${withheld.length - NAMED_HOLDERS} more` : ''
     return shown.join(', ') + more
   }

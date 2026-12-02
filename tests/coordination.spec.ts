@@ -79,6 +79,15 @@ describe('admission', () => {
     expect(coordinator.admit(b)).toMatchObject({ kind: 'granted', region: [path.join(ws, 'src/panel/rows.tsx')] })
   })
 
+  it('names the holding work by title in the Router notice, not only by its id', () => {
+    const a = ticket('A', ['src/panel'])
+    const b = ticket('B', ['src/panel/rows.tsx', 'docs/readme.md'])
+    const { coordinator, notices } = harness([a, b])
+    coordinator.admit(a)
+    coordinator.admit(b)
+    expect(notices.join('\n')).toContain('A “ticket A”')
+  })
+
   it('leaves a ticket that declared nothing unprotected and does not park it', () => {
     const a = ticket('A', ['src/panel'])
     const b = ticket('B', undefined)
@@ -107,6 +116,8 @@ describe('the write guard', () => {
     const reason = coordinator.check(write('worker-B', '/state/work/ticket-B', 'src/panel/rows.tsx')) ?? ''
     expect(reason).toContain('[claim]')
     expect(reason).toContain('A')
+    // The refusal names the holding work by title as well as by id, so a worker can report what blocked it.
+    expect(reason).toContain('ticket A')
     expect(reason.toLowerCase()).toContain('report')
   })
 
