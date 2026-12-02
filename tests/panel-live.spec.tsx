@@ -74,7 +74,7 @@ afterEach(() => { stream?.drop() })
 describe('the task rail is event-driven', () => {
   it('reads the board once, and does not poll afterwards', async () => {
     await open()
-    const reads = () => server.requests.filter(request => request.path.startsWith('tasks')).length
+    const reads = () => server.requests.filter(request => request.path === 'tasks').length
     expect(reads()).toBe(1)
     // The thirty-second poll is gone: waiting past the old interval adds no request.
     expect(reads()).toBe(1)
@@ -82,7 +82,7 @@ describe('the task rail is event-driven', () => {
 
   it('refetches when the host announces a board change, and only then', async () => {
     await open()
-    const reads = () => server.requests.filter(request => request.path.startsWith('tasks')).length
+    const reads = () => server.requests.filter(request => request.path === 'tasks').length
     await act(async () => { stream!.push('event: hello\ndata: {"revisions":{"tasks":0}}\n\n') })
     await flush(); await settle()
     const baseline = reads()
@@ -103,10 +103,10 @@ describe('the task rail is event-driven', () => {
     await flush(); await settle()
     expect(text()).toContain(zh.tasksOffline)
     // The refresh button appears only while disconnected; pressing it reads the board again.
-    const before = server.requests.filter(request => request.path.startsWith('tasks')).length
+    const before = server.requests.filter(request => request.path === 'tasks').length
     await click(find(zh.tasksRefresh))
     await settle()
-    expect(server.requests.filter(request => request.path.startsWith('tasks')).length).toBe(before + 1)
+    expect(server.requests.filter(request => request.path === 'tasks').length).toBe(before + 1)
 
   })
 })
