@@ -32,16 +32,21 @@ function ticket(id: string, claims: string[] | undefined, options: { createdAt?:
   } as Ticket
 }
 
-function harness(tickets: Ticket[]) {
+/** The KV records a host would hold: only the direct-worker family is read by the guard. */
+function harness(tickets: Ticket[], directWorkers: string[] = []) {
   const stored = new Map(tickets.map(item => [item.id, item]))
   const notices: string[] = []
+  const records = new Map(directWorkers.map((sessionId, index) =>
+    [`direct-worker:${index}`, { signature: `${index}`, requestedId: `r${index}`, workspaceId: 'ws', sessionId }]))
   const coordinator = new WorkspaceCoordinator({
     store: { tickets: { get: id => stored.get(id), open: () => [...stored.values()].filter(liveTicket) },
-      settings: () => ({ executor: { workspace: ws } }) },
+      settings: () => ({ executor: { workspace: ws } }),
+      keys: family => [...records.keys()].filter(name => name.startsWith(typeof family === 'string' ? family : family.prefix)),
+      get: name => records.get(name) },
     stateDir, workspaceOf: () => ws, now: () => Date.parse('2026-11-30T00:10:00Z'),
     notify: (key, text) => { notices.push(`${key}: ${text}`) },
   })
-  return { coordinator, stored, notices }
+  return { coordinator, stored, notices, records }
 }
 
 const write = (sessionId: string, cwd: string, file: string) =>
@@ -146,6 +151,32 @@ describe('the write guard', () => {
     const { coordinator } = harness([a, b])
     coordinator.admit(a)
     expect(coordinator.admit(b).kind).toBe('granted')
+  })
+
+  /**
+   * A worker the Router started directly is not `worker-<ticketId>` and is not a Ticket's borrowed conversation, yet
+   * it runs in the same Workspace and writes the same files. Before this case existed the guard answered `undefined`
+   * for it, so the collision it would have caused was exactly the silent one claims are meant to prevent.
+   */
+  it('polices a Router-started worker that has no ticket of its own', () => {
+    const a = ticket('A', ['src/panel'])
+    const { coordinator } = harness([a], ['session-9f3c'])
+    coordinator.admit(a)
+    const blocked = coordinator.check(write('session-9f3c', ws, 'src/panel/rows.tsx')) ?? ''
+    expect(blocked).toContain('[claim]')
+    expect(blocked).toContain('ticket A')
+    // The same worker is free everywhere the claim does not reach, and keeps no claim of its own to block others.
+    expect(coordinator.check(write('session-9f3c', ws, 'src/other/new.ts'))).toBeUndefined()
+    expect(coordinator.snapshot()[0]?.holders.map(holder => holder.ticket)).toEqual(['A'])
+  })
+
+  it('leaves a session it cannot identify alone, so a person\'s own conversation is not trapped', () => {
+    // Not a Ticket's Session and not a direct-worker record: the guard must not guess, or opening the Workspace in a
+    // conversation would start refusing that person's edits.
+    const a = ticket('A', ['src/panel'])
+    const { coordinator } = harness([a])
+    coordinator.admit(a)
+    expect(coordinator.check(write('a-persons-session', ws, 'src/panel/rows.tsx'))).toBeUndefined()
   })
 })
 

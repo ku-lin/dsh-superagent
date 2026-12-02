@@ -28,6 +28,7 @@ import { resolve as resolvePath } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { claimHit, denyText, normalizeClaims, type Claim } from '../core/claims.ts'
 import { liveTicket, type Strength, type Ticket } from '../core/model.ts'
+import { KV } from '../kv.ts'
 import { absoluteIn, comparePriority, cycleIn, division, logicalPath, mayWait, waitedOn,
   youngestOn, type Priority, type Withheld } from '../core/regions.ts'
 
@@ -77,10 +78,20 @@ export interface RegionView {
   readonly queued: Array<{ paths: string[]; waitingFor: string[]; since: string }>
 }
 
-/** The minimum of the store this layer reads: open tickets and the configured Workspace. */
+/** The minimum of the store this layer reads: open tickets, the configured Workspace, and the direct-worker records. */
 export interface CoordinationStore {
   readonly tickets: { get(id: string): Ticket | undefined; open(): Ticket[] }
   settings(): { readonly executor: { readonly workspace: string } }
+  /**
+   * KV reads, optional so a host that only allocates regions needs neither.
+   *
+   * They exist for one case: a worker the Router started directly (`orchestrator_worker_create`) is not a Ticket's
+   * `worker-<id>` Session and holds no claim of its own, but it writes in the same Workspace and must still be
+   * stopped from editing another Ticket's region. Its record is the only thing that says it is ours rather than a
+   * person's conversation that happens to sit in that directory, so the guard asks for it instead of guessing.
+   */
+  keys?(family: string | { readonly prefix: string }): string[]
+  get?(key: string): unknown
 }
 
 /** Host dependencies of the coordinator. */
@@ -245,28 +256,39 @@ export class WorkspaceCoordinator {
    * The write guard: a denial reason when `candidate` writes into another live ticket's claim, or
    * `undefined` to leave the call alone. It reads only `write` and `edit`; anything else is the host's
    * business.
+   *
+   * Two kinds of worker are policed: a Ticket's own Session, and a conversation the Router started directly. The
+   * second has no claim of its own — nothing authorised a region for it — but it runs in the same Workspace, so a
+   * write it makes into a live Ticket's region is exactly the collision this layer exists to stop. Any other
+   * Session (a person's own conversation, a subagent) is left alone: refusing those would make claims a trap for
+   * the very people meant to arbitrate them.
    */
   check(candidate: WriteCandidate): string | undefined {
     if (!WRITING.has(candidate.name)) return undefined
     const agent = candidate.agent
     if (agent === undefined) return undefined
     const ticket = this.ticketOf(agent.id)
-    if (ticket === undefined || !liveTicket(ticket)) return undefined
+    if (ticket !== undefined && !liveTicket(ticket)) return undefined
+    // `direct` only when there is no Ticket: a Ticket's Session is always governed through the Ticket.
+    const direct = ticket === undefined && this.directWorkerSession(agent.id)
+    if (ticket === undefined && !direct) return undefined
     const args = candidate.arguments
     const filePath = args !== null && typeof args === 'object' && 'file_path' in args ? (args as { file_path?: unknown }).file_path : undefined
     if (typeof filePath !== 'string' || filePath.trim() === '') return undefined
-    const cwd = agent.session?.header?.cwd ?? ticket.execution?.directory
+    const own = ticket?.execution?.directory
+    const cwd = agent.session?.header?.cwd ?? own
     if (cwd === undefined) return undefined
-    const space = this.space(ticket)
+    // A direct worker's Workspace is the one its conversation runs in; a Ticket's is the Executor's own answer.
+    const space = ticket === undefined ? this.spaceAt(cwd) : this.space(ticket)
     this.prune(space)
     const target = resolvePath(cwd, filePath)
-    const logical = logicalPath(space.root, ticket.execution?.directory, target)
+    const logical = logicalPath(space.root, own ?? cwd, target)
     if (logical === undefined) return undefined
     const absolute = absoluteIn(space.root, logical)
     if (absolute === undefined) return undefined
     // The caller's own claim is removed before the lookup rather than filtered after it: a broad own claim
     // listed first would otherwise answer for a path a different ticket also holds, and the write would pass.
-    const others = this.claimsOf(space).filter(claim => claim.task !== ticket.id)
+    const others = this.claimsOf(space).filter(claim => claim.task !== ticket?.id)
     const hit = claimHit(absolute, '', others)
     if (hit === undefined) return undefined
     // The title travels with the refusal so a worker (and the Router reading its blocked report) recognises the work
@@ -315,8 +337,32 @@ export class WorkspaceCoordinator {
     return this.host.store.tickets.open().find(ticket => ticket.execution?.borrowedSession?.sessionId === sessionId)
   }
 
+  /**
+   * Whether `sessionId` is a conversation the Router started directly (`orchestrator_worker_create`).
+   *
+   * Such a worker is deliberately not named `worker-<ticketId>` and is not a Ticket's borrowed conversation, so the
+   * two lookups in {@link ticketOf} answer nothing for it. Its `directWorker` record is the only local proof that the
+   * Session belongs to this deployment at all — without it the guard would either miss the worker (a silent
+   * collision) or police a person's conversation in the same directory (a trap), and both are worse than asking.
+   */
+  private directWorkerSession(sessionId: string): boolean {
+    const { keys, get } = this.host.store
+    if (keys === undefined || get === undefined) return false
+    try {
+      return keys(KV.sessions.directWorker).some(name => {
+        const record = get(name) as { sessionId?: unknown } | undefined
+        return record?.sessionId === sessionId
+      })
+    } catch { return false /* A host whose KV cannot answer leaves this worker unpoliced, as before. */ }
+  }
+
   private space(ticket: Ticket): Space {
-    const root = this.canonical(this.host.workspaceOf(ticket) || ticket.execution?.directory || process.cwd())
+    return this.spaceAt(this.host.workspaceOf(ticket) || ticket.execution?.directory || process.cwd())
+  }
+
+  /** The allocation for the Workspace `directory` names: the configured one, or the directory itself. */
+  private spaceAt(directory: string): Space {
+    const root = this.canonical(directory)
     const key = process.platform === 'win32' ? root.toLowerCase() : root
     let space = this.spaces.get(key)
     if (space === undefined) {
