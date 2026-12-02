@@ -100,6 +100,8 @@
 
 ### R5 · 收口
 
+**状态：已完成（2026-12-02 22:35）。证据：`docs/005-panel.md`、`docs/007-architecture.md`、`CHANGELOG.md` 的三处更新与实现同在 `baf154a`；`pnpm exec tsc --noEmit` 退出码 0；`pnpm vitest run` 为 111 个文件 → 105 通过 / 5 失败 / 1 跳过（1727 条用例 → 1687 通过 / 38 失败 / 2 跳过），失败集恰是 R0 基线的 host 侧 5 个 spec（`commands` / `deployment` / `environment` / `service-script` / `sources`，均为 POSIX `sh`/`sleep`/符号链接），无一条来自本轮。**
+
 目标：文档与变更记录同步，全量套件回到基线。
 验收：`docs/005-panel.md`、`docs/007-architecture.md`、`CHANGELOG.md` 更新；`pnpm vitest run` 的失败集与 R0 基线一致（只剩 host 侧需要 POSIX `sh`/`sleep`/符号链接的那 5 个 spec）。
 验证：`pnpm vitest run 2>&1 | Select-String 'Test Files|Tests '`
