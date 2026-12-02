@@ -22,7 +22,7 @@ import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { ROUTER_PRESET, WORKER_PRESET } from './router-sessions.ts'
 import type { RouterTasks } from './router-tasks.ts'
-import { filterAllowedTools, roleCardById, type RoleCard } from './role-cards.ts'
+import { cardMatches, filterAllowedTools, requireDeclaredSkill, roleCardById, type RoleCard } from './role-cards.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /**
@@ -733,6 +733,45 @@ export class Sessions {
         execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
     }
   }
+  /**
+   * Install the card's own `skill` loader in the Session's layer.
+   *
+   * The host's loader and its `<available_skills>` catalog are a profile-wide surface: every name the operator
+   * installed, minus nothing. A worker whose card names three skills would still be able to load a fourth and pay for
+   * its instructions. Registering the same name here wins the resolution for this Session only, so the catalog DSH
+   * publishes (which requires the host registration to be the one resolved) is withdrawn, and this loader answers with
+   * exactly the card's declared names. The card version is re-read per call: a worker whose binding was replaced may
+   * not keep reading skills under the old card.
+   */
+  private installCardSkills(agent: Agent, card: RoleCard, register: RegisterTool): void {
+    const service = (agent.ctx as unknown as { skills?: {
+      list?: (options: { scope?: Agent; cwd?: string; signal?: AbortSignal }) => Promise<{ name: string; description: string }[]>
+      get?: (name: string, options: { scope?: Agent; cwd?: string; signal?: AbortSignal }) => Promise<{ name: string; content: string } | undefined>
+    } }).skills
+    // No registry in this host: say nothing rather than advertise a loader that cannot resolve a body.
+    if (typeof service?.list !== 'function' || typeof service?.get !== 'function') return
+    const lookup = async (signal: AbortSignal) => {
+      const workingDirectory = this.ctx.get('workingDirectory') as { ensure?: (agent: Agent, signal: AbortSignal) => Promise<string> } | undefined
+      const cwd = typeof workingDirectory?.ensure === 'function' ? await workingDirectory.ensure(agent, signal) : undefined
+      return { scope: agent, cwd, signal }
+    }
+    register('skill', card.skills.length === 0
+      ? 'This role card declares no skills; none can be loaded in this Session.'
+      : `Load one of the skills this role card declares: ${card.skills.join(', ')}. Any other skill name is refused.`,
+    z.object({ name: z.string().min(1).describe("An exact name from this role card's declared skills.") }),
+    async (args, signal) => {
+      const current = this.roleCardForSession(agent.id)
+      if (!current || current.version !== card.version) throw new Error('The role-card binding changed; this Session may not load skills under the old card')
+      const options = await lookup(signal)
+      requireDeclaredSkill(current, args.name)
+      const available = (await service.list!(options)).filter(skill => current.skills.some(pattern => cardMatches(pattern, skill.name)))
+      if (!available.some(skill => skill.name === args.name))
+        throw new Error(`skill "${args.name}" is unknown or no longer available`)
+      const skill = await service.get!(args.name, options)
+      if (skill === undefined) throw new Error(`skill "${args.name}" is unknown or no longer available`)
+      return { name: skill.name, content: skill.content }
+    })
+  }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
   modelRetry(sessionId: string | undefined) {
     const retry = sessionId ? this.retryHealth.get(sessionId) : undefined
@@ -780,6 +819,10 @@ export class Sessions {
       }))
       disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-role-card', order: 9999,
         interpolate: false, text: JSON.stringify(card) }))
+      // Skills follow the card, not the profile. A same-name registration in the Session's own layer resolves ahead of
+      // the host's `skill` tool, and DSH publishes its `<available_skills>` catalog only while the caller resolves that
+      // host registration — so a card-scoped loader both lists less and makes the global catalog disappear by itself.
+      if (card.skills.length > 0) this.installCardSkills(agent, card, this.registerTool(agent, { disposers }))
       this.bindings.set(agent, { disposers })
     } catch (error) {
       for (const dispose of disposers.reverse()) dispose()
@@ -894,10 +937,14 @@ export class Sessions {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent) && cardAllows(roleCard, name))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    const disposers: (() => void)[] = []
+    // A card also decides which skills a ticket worker may read, for the same reason a direct worker's card does.
+    if (roleCard !== undefined && roleCard.skills.length > 0) this.installCardSkills(agent, roleCard, this.registerTool(agent, { disposers }))
+    disposers.push(agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
-    })]
+    }))
+    return disposers
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's

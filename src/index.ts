@@ -47,7 +47,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   }
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
-export { DEFAULT_ROLE_CARDS, RoleCardSchema, filterAllowedTools, nextRound, parseRoleCard, roleCardById } from './app/role-cards.ts'
+export { DEFAULT_ROLE_CARDS, ROLE_CARD_IDS, RoleCardSchema, cardMatches, filterAllowedSkills, filterAllowedTools, nextRound, parseRoleCard, requireDeclaredSkill, roleCardById } from './app/role-cards.ts'
 export type { RoleCard, RoundState } from './app/role-cards.ts'
 export { ROLE_CARDS, ROUND_PLANS, ROLE_CARD_VERSION, ROUND_PLAN_VERSION, RouterRolePlan } from './app/router-role-plan.ts'
 export type { RouterRole, RouterRound, RouterHandoff, RouterRoleStore, PlanRevision, RouterPlanState, RoundUsage, RoundEvidence } from './app/router-role-plan.ts'

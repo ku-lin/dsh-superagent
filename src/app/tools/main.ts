@@ -14,6 +14,7 @@ import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import { ControlError, type Control } from '../control.ts'
+import { ROLE_CARD_IDS } from '../role-cards.ts'
 import { sessionLink } from '../session-link.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
@@ -275,8 +276,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         title: z.string().trim().min(1).max(200),
         directory: z.string().trim().min(1).optional().describe('Absolute working directory; defaults to the Router conversation directory.'),
         text: z.string().trim().min(1).max(8000).describe('The assignment requested by the person.'),
-        role_card_id: z.enum(['router', 'scout-planner', 'implementer', 'verifier']).optional()
-          .describe('Opt-in bounded worker capability card. Omit to preserve legacy behavior; verifier is read-only evidence review, not shell testing.'),
+        // Derived from the catalog, so adding or renaming a card cannot leave this enum accepting a card that no
+        // longer exists (or refusing one that does).
+        role_card_id: z.enum(ROLE_CARD_IDS as unknown as [string, ...string[]]).optional()
+          .describe('Opt-in bounded worker capability card. Omit to preserve legacy behavior. Forensics roles are split by evidence surface: reverse (binaries), mobile (devices), server-static (captures/databases/images), server-dynamic (live hosts over SSH).'),
       }).strict(),
       execute: async (args, signal) => {
         try {

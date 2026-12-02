@@ -2,7 +2,18 @@
 
 ## One catalog, two different notions of rounds
 
-`src/app/role-cards.ts` owns the role-card schema, `RoleCard` type, and `DEFAULT_ROLE_CARDS`. `ROLE_CARDS` in `router-role-plan.ts` is a compatibility alias to that exact array, not another catalog. The canonical roles are `router`, `scout-planner`, `implementer`, and `verifier`. Reconnaissance and planning intentionally share one card; there are no independent `scout`, `planner`, or `integrator` cards here.
+`src/app/role-cards.ts` owns the role-card schema, `RoleCard` type, and `DEFAULT_ROLE_CARDS`. `ROLE_CARDS` in `router-role-plan.ts` is a compatibility alias to that exact array, not another catalog. The canonical roles are `router`, `scout-planner`, `implementer`, `verifier`, and four forensics roles split by evidence surface: `forensics-reverse` (binaries), `forensics-mobile` (devices), `forensics-server-static` (captures, databases, disk images) and `forensics-server-dynamic` (live hosts over SSH). Reconnaissance and planning intentionally share one card; there are no independent `scout`, `planner`, or `integrator` cards here.
+
+## Skills belong to the card
+
+A card declares its own `skills` — exact names or wildcards, with `*` standing for any run of characters anywhere in a name (`ctf-*`, `mcp__rea__*adb*`). Two consequences:
+
+- The host's installed catalog is **not** a worker's surface. A card that declares nothing gets no `skill` tool at all; a card that declares three skills cannot load a fourth, even when that fourth is installed for the operator's own conversations.
+- The loader is per Session. `Sessions.installCardSkills` registers the same tool name in the Session's own layer, which wins the resolution for that Session alone. DSH publishes its `<available_skills>` catalog only while the caller resolves the *host's* registration, so a card-scoped loader also withdraws that catalog for that Session — the model never sees the names it cannot use.
+
+A card that declares skills must also allow the `skill` tool; `parseRoleCard` rejects the combination otherwise, because the declaration would be unreachable. The card version is re-read on every call, so a worker whose binding was replaced cannot keep reading skills under the old card.
+
+The four forensics cards are separated by real capability, not by label. A binary analyst has no adb tool and no `ssh`; a phone analyst cannot open a desktop binary or a capture; a static analyst never logs into a live host; a live responder never rewrites the disk it reads (`write`/`edit` are in no forensics card). `filterAllowedTools` alone proves the split, and `tests/role-card-skills.spec.ts` pins it.
 
 The small `RoundState`/`nextRound` helper exported by `role-cards.ts` models a worker's numeric round counter. The `RoundState` exported directly by `router-role-plan.ts` models the T0–T4 staged plan below. They are not interchangeable. The package's existing `RoundState` export remains the numeric helper type for compatibility.
 

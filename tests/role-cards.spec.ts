@@ -3,9 +3,14 @@ import { DEFAULT_ROLE_CARDS, filterAllowedTools, nextRound, parseRoleCard, roleC
 
 describe('role cards', () => {
   it('ships a bounded, parseable role catalog', () => {
-    expect(DEFAULT_ROLE_CARDS).toHaveLength(4)
+    expect(DEFAULT_ROLE_CARDS).toHaveLength(8)
     for (const card of DEFAULT_ROLE_CARDS) expect(parseRoleCard(card)).toEqual(card)
     expect(roleCardById('router').forbidden_tools).toContain('rea.*')
+    // A card that declares skills must allow the loader those skills arrive through.
+    for (const card of DEFAULT_ROLE_CARDS) {
+      if (card.skills.length > 0) expect(card.allowed_tools).toContain('skill')
+      expect(new Set(card.skills).size).toBe(card.skills.length)
+    }
   })
 
   it('exposes only the role allow-list and wildcard families', () => {
