@@ -309,6 +309,27 @@ export class Sessions {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
+    // A live profile-patch reload disposes this plugin and mounts a new instance while the Sessions it composed keep
+    // running. The tools, the prompt section and the Router's allow-list mask the old instance installed were disposed
+    // with it, and `agent/created` never fires for those Agents again — the Router would silently become an ordinary
+    // conversation with the profile's whole tool surface. Adopt what already exists before the new instance serves a turn.
+    void this.adoptLiveSessions()
+  }
+  /**
+   * Compose every Session this plugin already owns, for an instance that was just mounted over them.
+   *
+   * `install()` runs once per plugin instance and normally only sees `agent/created`; a plugin that is replaced in place
+   * (a live patch reload, or a pluck by the loader) leaves the old Agents alive with no decoration. This is the same
+   * `decorate` that creation uses, so a Router regains its own tools and mask together, a role-carded direct worker
+   * regains the card, and a conversation this plugin does not own is left as it is. A failure on one Session must not
+   * stop the others: each is reported and the rest are still adopted.
+   */
+  async adoptLiveSessions(): Promise<void> {
+    const agents = this.ctx.agents as unknown as { list?: () => Agent[] }
+    let live: Agent[]
+    try { live = agents.list?.() ?? [] } catch (error) { this.ctx.logger.warn('dsh-superagent could not list the live Sessions to adopt: %s', String(error)); return }
+    await Promise.all(live.map(agent => this.decorate(agent).catch((error: unknown) =>
+      this.ctx.logger.warn('dsh-superagent could not adopt the live Session %s: %s', agent.id, String(error)))))
   }
   /**
    * Ensures a Session exists in one Workspace, composed for its role.

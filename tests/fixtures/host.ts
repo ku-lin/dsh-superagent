@@ -160,7 +160,8 @@ export async function startRuntime(seed?: (store: Store) => void) {
     const done = argv[0] === 'sh' && hooks.prepare ? hooks.prepare.then(() => exited) : Promise.resolve(exited)
     return { done, collected: { stdout: reader(answers[argv.join(' ')] ?? ''), stderr: reader('') } }
   }) }
-  const agents = new Map<string, FakeAgent>()
+  // DSH's Agent service is a registry, not only the map by id: `list()` is how a remounted plugin adopts live Sessions.
+  const agents = Object.assign(new Map<string, FakeAgent>(), { list: () => [...agents.values()] })
   /** Each Session's next step, which takes the messages that wait for one. */
   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
   const tools = new Map<string, Map<string, RegisteredTool>>()

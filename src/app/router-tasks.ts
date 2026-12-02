@@ -75,13 +75,15 @@ export class RouterTasks {
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         session_id TEXT, ticket_id TEXT, worker_id TEXT, project_id TEXT);
       CREATE INDEX IF NOT EXISTS router_task_session ON router_task(session_id);
-      CREATE INDEX IF NOT EXISTS router_task_updated ON router_task(updated_at);
-      CREATE INDEX IF NOT EXISTS router_task_project ON router_task(project_id);`))
-    // A database from before the project column keeps every row: the column is added, the table is not rebuilt.
+      CREATE INDEX IF NOT EXISTS router_task_updated ON router_task(updated_at);`))
+    // A database from before the project column keeps every row: the column is added, the table is not rebuilt. The index
+    // must be created AFTER that: on an old table `CREATE INDEX ... (project_id)` throws "no such column" before the ALTER
+    // has run, which fails the whole plugin mount.
     const columns = store.db.prepare('PRAGMA table_info(router_task)').all() as unknown as { name: string }[]
     if (!columns.some(column => column.name === 'project_id')) {
       store.atomic(() => store.db.exec('ALTER TABLE router_task ADD COLUMN project_id TEXT'))
     }
+    store.atomic(() => store.db.exec('CREATE INDEX IF NOT EXISTS router_task_project ON router_task(project_id)'))
   }
 
   /** Every row, newest change first. */

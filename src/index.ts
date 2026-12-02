@@ -1,5 +1,7 @@
 /** Main plugin entry: mounts the Runtime and provides its restart callback for deployment account changes. */
 import type { Context } from '@deepseek-ai/cordis'
+import { appendFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
@@ -20,19 +22,29 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const restart = (): void => {
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
-  const runtime = new Runtime(ctx, machine, restart)
-  ctx.effect(() => async () => { await runtime.stop() })
-  // app/context-relief.ts is intentionally NOT installed: it drops the oldest span without archiving it, which loses
-  // decisions permanently and violates the Router contract that archiving must succeed before context is replaced.
-  // Router context reduction goes through app/router-refresh.ts instead; a future deterministic relief must archive
-  // the dropped span into the project knowledge base first.
-  await runtime.ready
-  // A state directory another process holds keeps the plugin mounted and its routes answering; the panel reports the wait.
-  ctx.logger.info(runtime.lockWait ? 'dsh-superagent is waiting for the state directory lock of another process; the panel reports the wait'
-    : runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel'
-      // A deployment with no Source at all is ready too: nothing polls, and a Ticket a person hands it still runs.
-      : runtime.setup?.sourceless ? 'dsh-superagent ready without a Source: the Router and its workers run, and nothing polls for work'
-        : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
+  try {
+    const runtime = new Runtime(ctx, machine, restart)
+    ctx.effect(() => async () => { await runtime.stop() })
+    // app/context-relief.ts is intentionally NOT installed: it drops the oldest span without archiving it, which loses
+    // decisions permanently and violates the Router contract that archiving must succeed before context is replaced.
+    // Router context reduction goes through app/router-refresh.ts instead; a future deterministic relief must archive
+    // the dropped span into the project knowledge base first.
+    await runtime.ready
+    // A state directory another process holds keeps the plugin mounted and its routes answering; the panel reports the wait.
+    ctx.logger.info(runtime.lockWait ? 'dsh-superagent is waiting for the state directory lock of another process; the panel reports the wait'
+      : runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel'
+        // A deployment with no Source at all is ready too: nothing polls, and a Ticket a person hands it still runs.
+        : runtime.setup?.sourceless ? 'dsh-superagent ready without a Source: the Router and its workers run, and nothing polls for work'
+          : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
+  } catch (error) {
+    // A mount that fails during a live reload is otherwise visible only in the host's console, and the plugin then answers
+    // 404 with no trace of why. Leave the reason beside the state the operator already watches.
+    if (typeof config.stateDir === 'string' && config.stateDir !== '') {
+      await appendFile(join(config.stateDir, 'apply-error.log'),
+        `${new Date().toISOString()} ${String(error)}\n${error instanceof Error ? error.stack ?? '' : ''}\n`).catch(() => {})
+    }
+    throw error
+  }
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export { DEFAULT_ROLE_CARDS, RoleCardSchema, filterAllowedTools, nextRound, parseRoleCard, roleCardById } from './app/role-cards.ts'
