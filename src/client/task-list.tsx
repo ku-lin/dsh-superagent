@@ -90,7 +90,9 @@ export function TaskListPanel() {
   // A project whose every task is filtered out shows no heading, so an empty list is one sentence and not a stack of
   // empty groups.
   const groups = projects.map(project => ({ ...project, rows: project.tasks.filter(shown) })).filter(project => project.rows.length > 0)
-  const status = data ? !data.available ? t('tasksUnavailable', { detail: data.detail }) : '' : error ? t('tasksLoadFailed') : t('loading')
+  // One failure surface only: the "no data at all" case is the alert below, and a failed read on top of existing rows
+  // is the stale note underneath. Leaving the failure in `status` as well announced the same failure twice.
+  const status = data ? (!data.available ? t('tasksUnavailable', { detail: data.detail }) : '') : (error ? '' : t('loading'))
   if (prefs.collapsed) return <aside className="dt-tasks dt-tasks-collapsed" aria-label={t('tasksTitle')}>
     <button type="button" className="dt-tasks-toggle" aria-expanded={false} title={t('tasksTitle')}
       onClick={() => edit({ collapsed: false })}><Icon name="chevron-left" size={14} /><span className="dt-tasks-toggle-label">{t('tasksTitle')}</span>
@@ -102,8 +104,9 @@ export function TaskListPanel() {
       <h2 className="dt-tasks-heading"><span className="dt-tasks-heading-name">{t('tasksTitle')}</span>
         <span className="dt-count">{total}</span></h2>
       <div className="dt-tasks-actions">
-        {/* A live channel needs no refresh button; a dropped one needs exactly this, and says so below. */}
-        {!live.connected && <Button variant="ghost" size="sm" icon={<Icon name="refresh" size={14} />} aria-label={t('tasksRefresh')}
+        {/* A live channel needs no refresh button; a dropped channel — or a failed read on a live one, which the
+            failure sentence promises manual refresh for — needs exactly this. */}
+        {(!live.connected || error !== undefined) && <Button variant="ghost" size="sm" icon={<Icon name="refresh" size={14} />} aria-label={t('tasksRefresh')}
           title={t('tasksRefresh')} onClick={() => void reload()} />}
         <Button variant="ghost" size="sm" icon={<Icon name="chevron-right" size={14} />} aria-label={t('tasksCollapse')}
           title={t('tasksCollapse')} onClick={() => edit({ collapsed: true })} />
@@ -118,6 +121,10 @@ export function TaskListPanel() {
     </select>
     <div className="dt-tasks-summary">{counts.map(({ key, count }) => <span key={key} className="dt-tasks-count">{t(key, { count })}</span>)}</div>
     {status && <p className="dt-hint dt-tasks-status" role="status">{status}</p>}
+    {/* Nothing was ever read: this is the only interrupting failure, so it is the only `alert`. The raw failure
+        rides on `title` so the sentence stays the promise the copy makes and the diagnosis is still reachable. */}
+    {error && !data && <p className="dt-hint dt-tasks-status" role="alert" title={errorText(error)}>{t('tasksLoadFailed')}</p>}
+    {/* Rows survived the failure: a stale note, not a second announcement of the same failure. */}
     {error && data && <p className="dt-hint dt-tasks-status" role="status">{t('tasksLoadFailed')}</p>}
     <ul className="dt-tasks-groups">
       {groups.map(project => <li key={project.id} className="dt-tasks-group">
@@ -136,7 +143,9 @@ export function TaskListPanel() {
         </ul>
       </li>)}
     </ul>
-    {!status && !groups.length && <p className="dt-hint">{t('tasksEmpty')}</p>}
+    {/* Never alongside the failure alert: "no tasks" would then read as an empty filter rather than as "nothing could
+        be read at all". */}
+    {!status && !error && !groups.length && <p className="dt-hint" role="status">{t('tasksEmpty')}</p>}
     <div className="dt-tasks-foot">
       <label className="dt-tasks-switch">
         <input type="checkbox" checked={prefs.showDone} onChange={event => edit({ showDone: event.target.checked })} />
