@@ -62,11 +62,14 @@ export function relativeInside(root: string, target: string): string | undefined
  * `undefined` — the caller then leaves it alone rather than guessing.
  */
 export function logicalPath(workspace: string, ticketDirectory: string | undefined, target: string): string | undefined {
+  // A worktree can itself be inside the Workspace. Its repository-relative path still takes
+  // precedence over the physical '.worktrees/<ticket>/' prefix when comparing two tickets.
+  if (ticketDirectory !== undefined) {
+    const own = relativeInside(ticketDirectory, target)
+    if (own !== undefined) return own === '.' ? undefined : own
+  }
   const inside = relativeInside(workspace, target)
-  if (inside !== undefined) return inside === '.' ? undefined : inside
-  if (ticketDirectory === undefined) return undefined
-  const own = relativeInside(ticketDirectory, target)
-  return own === undefined || own === '.' ? undefined : own
+  return inside === undefined || inside === '.' ? undefined : inside
 }
 
 /** The absolute form of a logical path inside `workspace`, or `undefined` when it would escape it. */

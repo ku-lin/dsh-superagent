@@ -156,6 +156,18 @@ describe('the write guard', () => {
     expect(reason.toLowerCase()).toContain('report')
   })
 
+  it('denies a colliding write from a worktree nested inside the Workspace', () => {
+    const holder = ticket('A', ['src/panel'])
+    const writer = ticket('B', undefined)
+    const nested = path.join(ws, '.worktrees', 'worker-B')
+    const nestedWriter = { ...writer, execution: { ...writer.execution!, directory: nested } }
+    const { coordinator } = harness([holder, nestedWriter])
+    coordinator.admit(holder); coordinator.admit(nestedWriter)
+    expect(coordinator.check(write('worker-B', nested, 'src/panel/rows.tsx'))).toContain('[claim]')
+    expect(coordinator.check(write('worker-B', nested, 'src/other.ts'))).toBeUndefined()
+    expect(coordinator.check(write('worker-A', ws, 'src/panel/rows.tsx'))).toBeUndefined()
+  })
+
   it('allows the holder its own write, and anyone an unclaimed file', () => {
     const a = ticket('A', ['src/panel'])
     const b = ticket('B', undefined)

@@ -37,6 +37,13 @@ describe('logicalPath', () => {
     expect(logicalPath(ws, worktree, path.join(worktree, 'src/panel/rows.tsx'))).toBe(path.join('src', 'panel', 'rows.tsx'))
   })
 
+  it('maps a nested worktree by its repository path before the physical Workspace prefix', () => {
+    const nested = path.join(ws, '.worktrees', 'worker-A')
+    expect(logicalPath(ws, nested, path.join(nested, 'src/a.ts'))).toBe(path.join('src', 'a.ts'))
+    expect(logicalPath(ws, nested, path.join(ws, 'src/a.ts'))).toBe(path.join('src', 'a.ts'))
+    expect(logicalPath(ws, nested, nested)).toBeUndefined()
+  })
+
   it('leaves a write outside both unprotected', () => {
     expect(logicalPath(ws, worktree, path.resolve('/tmp/notes.txt'))).toBeUndefined()
     expect(logicalPath(ws, undefined, path.resolve('/tmp/notes.txt'))).toBeUndefined()
