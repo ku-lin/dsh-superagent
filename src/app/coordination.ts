@@ -195,7 +195,7 @@ export class WorkspaceCoordinator {
     const { grant, withheld } = division(paths, ticket.id, this.claimsOf(space))
     const all = [...invalid, ...withheld]
     space.withheld.set(ticket.id, all)
-    if (paths.length && grant.length === 0) {
+    if ((paths.length || invalid.length) && grant.length === 0) {
       this.notify(space, ticket.id, 'parked', `${ticket.id} is parked: ${this.describe(space, all)}`, all)
       return { kind: 'parked', region: [], withheld: all }
     }

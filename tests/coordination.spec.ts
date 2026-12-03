@@ -121,6 +121,16 @@ describe('admission', () => {
     expect(coordinator.admit(original)).toMatchObject({ kind: 'granted', region: [path.join(ws, 'src/current')] })
   })
 
+  it('parks a declaration whose paths are all invalid instead of launching it unprotected', () => {
+    const invalid = ticket('A', ['../outside', '.'])
+    const { coordinator, notices } = harness([invalid])
+    expect(coordinator.admit(invalid)).toMatchObject({ kind: 'parked', region: [],
+      withheld: [{ path: '../outside', ticket: '' }, { path: '.', ticket: '' }] })
+    expect(coordinator.snapshot()[0]?.holders).toEqual([])
+    coordinator.admit(invalid)
+    expect(notices).toHaveLength(1)
+  })
+
   it('refuses a declaration outside the Workspace without losing the rest', () => {
     const b = ticket('B', ['../escape.txt', 'docs/readme.md'])
     const { coordinator } = harness([b])

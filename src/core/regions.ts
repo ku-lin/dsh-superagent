@@ -112,6 +112,8 @@ export function comparePriority(a: Priority, b: Priority): number {
   const left = Date.parse(a.createdAt)
   const right = Date.parse(b.createdAt)
   if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return left < right ? -1 : 1
+  if (Number.isFinite(left) !== Number.isFinite(right)) return Number.isFinite(left) ? -1 : 1
+  if (a.ticket === b.ticket) return 0
   return a.ticket < b.ticket ? -1 : 1
 }
 

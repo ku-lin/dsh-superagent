@@ -92,6 +92,15 @@ describe('priority and wait-die', () => {
     expect(comparePriority(ticket('1'), ticket('1'))).toBe(0)
   })
 
+  it('keeps priority transitive when one timestamp is malformed', () => {
+    const malformed = ticket('A', 'not-a-date')
+    const datedOld = ticket('B', '2026-11-30T00:00:01Z')
+    const datedNew = ticket('C', '2026-11-30T00:00:02Z')
+    expect(comparePriority(datedOld, datedNew)).toBe(-1)
+    expect(comparePriority(datedNew, malformed)).toBe(-1)
+    expect(comparePriority(datedOld, malformed)).toBe(-1)
+  })
+
   it('lets an older ticket wait and refuses a younger one, which cannot cycle', () => {
     const older = ticket('1', '2026-11-30T00:00:01Z')
     const younger = ticket('2', '2026-11-30T00:00:02Z')
