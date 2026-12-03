@@ -24,6 +24,7 @@
  * durable record of that. A restart re-admits the assignments the Executor resumes, which is the same
  * state re-derived rather than a second copy that can disagree with the store.
  */
+import { randomUUID } from 'node:crypto'
 import { resolve as resolvePath } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { claimHit, denyText, normalizeClaims, type Claim } from '../core/claims.ts'
@@ -120,12 +121,14 @@ export interface WriteCandidate {
 
 interface Held { readonly claim: Claim; readonly strength: Strength; readonly createdAt: string; readonly title: string }
 interface Demand { paths: string[]; since: number; waitingFor: string[]; state: 'queued' | 'refused'; reason?: string }
+interface CoordinationNotice { key: string; kind: string; text: string; delivered: boolean }
 interface Space {
   readonly key: string
   readonly root: string
   readonly holders: Map<string, Held>
   readonly withheld: Map<string, Withheld[]>
   readonly demands: Map<string, Demand>
+  readonly notices: Map<string, CoordinationNotice>
 }
 
 /** The worker Session a ticket's own Agent runs as; borrowed conversations keep their own id. */
@@ -153,6 +156,10 @@ export class WorkspaceCoordinator {
   private readonly spaces = new Map<string, Space>()
   private readonly disposers: Array<() => void> = []
   private readonly now: () => number
+  private readonly notificationId = randomUUID()
+  private notificationSequence = 0
+  private operationDepth = 0
+  private notifying = false
 
   constructor(private readonly host: CoordinationHost) {
     this.now = host.now ?? (() => Date.now())
@@ -176,7 +183,9 @@ export class WorkspaceCoordinator {
    * say whether it may start at all. A ticket whose every declared path is withheld is `parked` and
    * must not start — starting it would run it with an empty region under its own declaration.
    */
-  admit(ticket: Ticket): Admission {
+  admit(ticket: Ticket): Admission { return this.withNotifications(() => this.admitTicket(ticket)) }
+
+  private admitTicket(ticket: Ticket): Admission {
     const current = this.host.store.tickets.get(ticket.id)
     const space = this.space(current ?? ticket)
     this.prune(space)
@@ -187,21 +196,25 @@ export class WorkspaceCoordinator {
     const all = [...invalid, ...withheld]
     space.withheld.set(ticket.id, all)
     if (paths.length && grant.length === 0) {
-      this.host.notify?.(`parked:${ticket.id}`, `${ticket.id} is parked: ${this.describe(space, all)}`)
+      this.notify(space, ticket.id, 'parked', `${ticket.id} is parked: ${this.describe(space, all)}`)
       return { kind: 'parked', region: [], withheld: all }
     }
     if (!paths.length) return { kind: 'unprotected', region: [], withheld: all }
     this.hold(space, ticket, grant)
-    if (all.length) this.host.notify?.(`partial:${ticket.id}`, `${ticket.id} starts without ${this.describe(space, all)}`)
+    if (all.length) this.notify(space, ticket.id, 'partial', `${ticket.id} starts without ${this.describe(space, all)}`)
+    else space.notices.delete(ticket.id)
     return { kind: 'granted', region: this.regionOf(space, ticket.id), withheld: all }
   }
 
   /** Give back everything a ticket holds. Called when it ends, and safe to call for an unknown ticket. */
-  release(ticketId: string): void {
+  release(ticketId: string): void { this.withNotifications(() => this.releaseTicket(ticketId)) }
+
+  private releaseTicket(ticketId: string): void {
     for (const space of this.spaces.values()) {
       const held = space.holders.delete(ticketId)
       space.withheld.delete(ticketId)
       space.demands.delete(ticketId)
+      space.notices.delete(ticketId)
       if (held) this.promote(space)
     }
   }
@@ -210,7 +223,9 @@ export class WorkspaceCoordinator {
    * Ask for more paths while running. Free paths are granted immediately; contested ones follow
    * wait-die (see the module doc). A queued demand is granted by `promote` when its holders release.
    */
-  request(ticket: Ticket, paths: readonly string[]): RegionRequest {
+  request(ticket: Ticket, paths: readonly string[]): RegionRequest { return this.withNotifications(() => this.requestPaths(ticket, paths)) }
+
+  private requestPaths(ticket: Ticket, paths: readonly string[]): RegionRequest {
     const current = this.host.store.tickets.get(ticket.id)
     const space = this.space(current ?? ticket)
     this.prune(space)
@@ -240,6 +255,7 @@ export class WorkspaceCoordinator {
     if (grant.length) this.hold(space, ticket, grant)
     if (!withheld.length) {
       space.demands.delete(ticket.id)
+      space.notices.delete(ticket.id)
       return { state: 'granted', granted: grant, withheld: invalid, waitingFor: [] }
     }
     const waitingFor = waitedOn(withheld)
@@ -248,18 +264,20 @@ export class WorkspaceCoordinator {
     const conflicts = [...withheld, ...invalid]
     if (older) {
       space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: pending?.since ?? this.now(), waitingFor, state: 'queued' })
-      this.host.notify?.(`queued:${ticket.id}`, `${ticket.id} queued for ${this.describe(space, withheld)}`)
+      this.notify(space, ticket.id, 'queued', `${ticket.id} queued for ${this.describe(space, withheld)}`)
       return { state: 'queued', granted: grant, withheld: conflicts, waitingFor }
     }
     space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: this.now(), waitingFor, state: 'refused' })
     this.breakCycles(space)
     const reason = `Wait-die: ${this.describe(space, withheld)} is held by an older ticket. Do not wait for it; report blocked if you need it now.`
-    this.host.notify?.(`refused:${ticket.id}`, `${ticket.id} was refused ${this.describe(space, withheld)}`)
+    this.notify(space, ticket.id, 'refused', `${ticket.id} was refused ${this.describe(space, withheld)}`)
     return { state: 'refused', granted: grant, withheld: conflicts, waitingFor, reason }
   }
 
   /** What one ticket holds, what it was refused, and who else is in its Workspace. */
-  view(ticket: Ticket): RegionView {
+  view(ticket: Ticket): RegionView { return this.withNotifications(() => this.ticketView(ticket)) }
+
+  private ticketView(ticket: Ticket): RegionView {
     const space = this.space(ticket)
     this.prune(space)
     return { ticket: ticket.id, workspace: space.root, region: this.regionOf(space, ticket.id),
@@ -282,7 +300,9 @@ export class WorkspaceCoordinator {
    * Session (a person's own conversation, a subagent) is left alone: refusing those would make claims a trap for
    * the very people meant to arbitrate them.
    */
-  check(candidate: WriteCandidate): string | undefined {
+  check(candidate: WriteCandidate): string | undefined { return this.withNotifications(() => this.checkWrite(candidate)) }
+
+  private checkWrite(candidate: WriteCandidate): string | undefined {
     if (!WRITING.has(candidate.name)) return undefined
     const agent = candidate.agent
     if (agent === undefined) return undefined
@@ -323,7 +343,9 @@ export class WorkspaceCoordinator {
   }
 
   /** A one-line note for a worker's assignment: its region, or what it lost. `undefined` when it declared nothing. */
-  note(ticket: Ticket): string | undefined {
+  note(ticket: Ticket): string | undefined { return this.withNotifications(() => this.ticketNote(ticket)) }
+
+  private ticketNote(ticket: Ticket): string | undefined {
     const space = this.space(ticket)
     const region = this.regionOf(space, ticket.id)
     const withheld = space.withheld.get(ticket.id) ?? []
@@ -337,6 +359,10 @@ export class WorkspaceCoordinator {
 
   /** Every Workspace and its allocation, for a test or a diagnostic route. */
   snapshot(): Array<{ workspace: string; holders: HolderView[]; demands: Array<{ ticket: string; paths: string[]; waitingFor: string[]; state: string }> }> {
+    return this.withNotifications(() => this.workspaceSnapshot())
+  }
+
+  private workspaceSnapshot(): ReturnType<WorkspaceCoordinator['snapshot']> {
     for (const space of this.spaces.values()) this.prune(space)
     return [...this.spaces.values()].map(space => ({ workspace: space.root,
       holders: [...space.holders.entries()].map(([id, held]) => ({ ticket: id, title: held.title, session: held.claim.owner,
@@ -346,6 +372,41 @@ export class WorkspaceCoordinator {
   }
 
   // --- internals ------------------------------------------------------------------------------
+
+  /** Finish allocation before calling the host: a callback may synchronously ask for status or release. */
+  private withNotifications<T>(operation: () => T): T {
+    this.operationDepth += 1
+    try { return operation() }
+    finally {
+      this.operationDepth -= 1
+      if (this.operationDepth === 0) this.flushNotifications()
+    }
+  }
+
+  /** Keep one notice per ticket's current transition; a failed delivery retries the same identity. */
+  private notify(space: Space, ticketId: string, kind: string, text: string): void {
+    const previous = space.notices.get(ticketId)
+    if (previous?.kind === kind && previous.text === text) return
+    space.notices.set(ticketId, { key: `${kind}:${ticketId}:${this.notificationId}:${++this.notificationSequence}`,
+      kind, text, delivered: false })
+  }
+
+  private flushNotifications(): void {
+    const notify = this.host.notify
+    if (notify === undefined || this.notifying) return
+    this.notifying = true
+    try {
+      // A finite copy prevents a reentrant callback from extending this delivery loop indefinitely.
+      const pending = [...this.spaces.values()].flatMap(space => [...space.notices.entries()]
+        .filter(([, notice]) => !notice.delivered).map(([ticketId, notice]) => ({ space, ticketId, notice })))
+      for (const { space, ticketId, notice } of pending) {
+        if (space.notices.get(ticketId) !== notice || notice.delivered) continue
+        notice.delivered = true
+        try { this.host.notify?.(notice.key, notice.text) }
+        catch { notice.delivered = false /* The next operation retries; allocation and write denials still hold. */ }
+      }
+    } finally { this.notifying = false }
+  }
 
   /** The ticket a Session works for: an owned `worker-<ticketId>` Session, or a borrowed conversation. */
   private ticketOf(sessionId: string): Ticket | undefined {
@@ -386,7 +447,7 @@ export class WorkspaceCoordinator {
     const key = process.platform === 'win32' ? root.toLowerCase() : root
     let space = this.spaces.get(key)
     if (space === undefined) {
-      space = { key, root, holders: new Map(), withheld: new Map(), demands: new Map() }
+      space = { key, root, holders: new Map(), withheld: new Map(), demands: new Map(), notices: new Map() }
       this.spaces.set(key, space)
     }
     return space
@@ -453,6 +514,10 @@ export class WorkspaceCoordinator {
       const ticket = this.host.store.tickets.get(id)
       if (ticket === undefined || !liveTicket(ticket)) { space.demands.delete(id); changed = true }
     }
+    for (const id of space.notices.keys()) {
+      const ticket = this.host.store.tickets.get(id)
+      if (ticket === undefined || !liveTicket(ticket)) space.notices.delete(id)
+    }
     if (changed) this.promote(space)
   }
 
@@ -472,13 +537,13 @@ export class WorkspaceCoordinator {
         if (!demand.waitingFor.every(id => { const held = holders.get(id); return held !== undefined && mayWait(priorityOf(ticket), held) })) {
           demand.state = 'refused'
           demand.reason = 'Wait-die: the remaining region is held by an older ticket. Report blocked instead of waiting.'
-          this.host.notify?.(`refused:${ticketId}`, `${ticketId} was refused ${this.describe(space, withheld)}`)
+          this.notify(space, ticketId, 'refused', `${ticketId} was refused ${this.describe(space, withheld)}`)
         }
         continue
       }
       space.demands.delete(ticketId)
       space.withheld.delete(ticketId)
-      this.host.notify?.(`promoted:${ticketId}`, `The region held by ${ticketId} is free now; its queued request was granted`)
+      this.notify(space, ticketId, 'promoted', `The region held by ${ticketId} is free now; its queued request was granted`)
     }
     this.breakCycles(space)
   }
@@ -511,7 +576,7 @@ export class WorkspaceCoordinator {
     const demand = space.demands.get(target)
     if (demand === undefined) return
     demand.state = 'refused'; demand.reason = 'deadlock'; demand.waitingFor = []
-    this.host.notify?.(`cycle:${target}`, `A region wait cycle was broken by refusing ${target}; it should report blocked`)
+    this.notify(space, target, 'cycle', `A region wait cycle was broken by refusing ${target}; it should report blocked`)
   }
 
   /** `path (held by ticket)` for each withheld entry, joined for a sentence. */

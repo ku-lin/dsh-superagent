@@ -9,7 +9,7 @@
  */
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { WorkspaceCoordinator } from '../src/app/coordination.ts'
+import { WorkspaceCoordinator, type CoordinationHost } from '../src/app/coordination.ts'
 import { overlaps } from '../src/core/claims.ts'
 import { cycleIn } from '../src/core/regions.ts'
 import { liveTicket, type Ticket } from '../src/core/model.ts'
@@ -33,7 +33,7 @@ function ticket(id: string, claims: string[] | undefined, options: { createdAt?:
 }
 
 /** The KV records a host would hold: only the direct-worker family is read by the guard. */
-function harness(tickets: Ticket[], directWorkers: string[] = []) {
+function harness(tickets: Ticket[], directWorkers: string[] = [], notify?: CoordinationHost['notify']) {
   const stored = new Map(tickets.map(item => [item.id, item]))
   const notices: string[] = []
   const clock = { now: Date.parse('2026-11-30T00:10:00Z') }
@@ -45,7 +45,7 @@ function harness(tickets: Ticket[], directWorkers: string[] = []) {
       keys: family => [...records.keys()].filter(name => name.startsWith(typeof family === 'string' ? family : family.prefix)),
       get: name => records.get(name) },
     stateDir, workspaceOf: () => ws, now: () => clock.now,
-    notify: (key, text) => { notices.push(`${key}: ${text}`) },
+    notify: (key, text) => { notify?.(key, text); notices.push(`${key}: ${text}`) },
   })
   return { coordinator, stored, notices, records, clock }
 }
@@ -408,6 +408,119 @@ describe('repeated runtime requests', () => {
     expect(coordinator.request(requester, ['tests', 'tests']).granted).toEqual([path.join(ws, 'tests')])
     expect(coordinator.request(requester, ['tests'])).toMatchObject({ state: 'granted', granted: [] })
     expect(coordinator.snapshot()[0]?.holders).toMatchObject([{ paths: [path.join(ws, 'docs'), path.join(ws, 'tests')], since }])
+  })
+})
+
+describe('coordination notices', () => {
+  it('notifies unchanged parked admissions once but names a new holder on the next conflict', () => {
+    const holder = ticket('A', ['src'])
+    const parked = ticket('B', ['src'])
+    const replacement = ticket('C', ['src'])
+    const { coordinator, notices } = harness([holder, parked, replacement])
+    coordinator.admit(holder)
+    for (let retry = 0; retry < 20; retry++) coordinator.admit(parked)
+    expect(notices).toHaveLength(1)
+    coordinator.release('A')
+    coordinator.admit(replacement)
+    coordinator.admit(parked)
+    expect(notices).toHaveLength(2)
+    expect(notices[1]).toContain('held by C “ticket C”')
+    expect(notices[0]?.split(': B is')[0]).not.toBe(notices[1]?.split(': B is')[0])
+  })
+
+  it('deduplicates queued requests but gives a later identical wait a fresh delivery identity', () => {
+    const requester = ticket('A', ['docs'])
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, notices } = harness([requester, holder])
+    coordinator.admit(requester); coordinator.admit(holder)
+    for (let retry = 0; retry < 20; retry++) coordinator.request(requester, ['src'])
+    expect(notices).toHaveLength(1)
+    coordinator.release('B')
+    expect(notices).toHaveLength(2)
+    coordinator.release('A')
+    coordinator.admit(holder)
+    coordinator.admit(requester)
+    coordinator.request(requester, ['src'])
+    expect(notices).toHaveLength(3)
+    expect(notices[2]).not.toEqual(notices[0])
+  })
+
+  it('retries a failed delivery with the same key and preserves write denials', () => {
+    const holder = ticket('A', ['src'])
+    const requester = ticket('B', ['docs'], { createdAt: '2026-11-30T00:00:01Z' })
+    const attempted: string[] = []
+    let fail = true
+    const { coordinator, notices } = harness([holder, requester], [], key => {
+      attempted.push(key)
+      if (fail) throw new Error('notice queue unavailable')
+    })
+    coordinator.admit(holder); coordinator.admit(requester)
+    expect(coordinator.request(requester, ['src']).state).toBe('refused')
+    expect(coordinator.check(write('worker-B', ws, 'src/a.ts'))).toContain('[claim]')
+    fail = false
+    coordinator.view(requester)
+    expect(new Set(attempted).size).toBe(1)
+    expect(notices).toHaveLength(1)
+    coordinator.view(requester)
+    expect(notices).toHaveLength(1)
+  })
+
+  it('finishes all promotions even if their first notification cannot be queued', () => {
+    const first = ticket('A', ['docs/alpha'])
+    const second = ticket('B', ['docs/beta'], { createdAt: '2026-11-30T00:00:01Z' })
+    const holder = ticket('C', ['src'], { createdAt: '2026-11-30T00:00:02Z' })
+    let fail = true
+    const { coordinator, notices } = harness([first, second, holder], [], key => {
+      if (fail && key.startsWith('promoted:')) throw new Error('notice queue unavailable')
+    })
+    for (const item of [first, second, holder]) coordinator.admit(item)
+    coordinator.request(first, ['src/alpha'])
+    coordinator.request(second, ['src/beta'])
+    expect(() => coordinator.release('C')).not.toThrow()
+    fail = false
+    expect(coordinator.snapshot()[0]?.demands).toEqual([])
+    expect(coordinator.view(first).region).toContain(path.join(ws, 'src/alpha'))
+    expect(coordinator.view(second).region).toContain(path.join(ws, 'src/beta'))
+    expect(notices.filter(item => item.startsWith('promoted:'))).toHaveLength(2)
+  })
+
+  it('lets a notification read status without recursion or duplicate promotions', () => {
+    const requester = ticket('A', ['docs'])
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    let active: WorkspaceCoordinator | undefined
+    const { coordinator, notices } = harness([requester, holder], [], () => { active?.snapshot() })
+    active = coordinator
+    coordinator.admit(requester); coordinator.admit(holder)
+    coordinator.request(requester, ['src'])
+    coordinator.release('B')
+    expect(notices).toHaveLength(2)
+    expect(coordinator.view(requester).queued).toEqual([])
+  })
+
+  it('does not replay a captured demand after a callback releases and requeues another ticket', () => {
+    const first = ticket('A', ['docs/alpha'])
+    const second = ticket('B', ['docs/beta'], { createdAt: '2026-11-30T00:00:01Z' })
+    const holder = ticket('C', ['src'], { createdAt: '2026-11-30T00:00:02Z' })
+    const other = ticket('D', ['tests'], { createdAt: '2026-11-30T00:00:03Z' })
+    let active: WorkspaceCoordinator | undefined
+    let changed = false
+    const { coordinator, notices } = harness([first, second, holder, other], [], key => {
+      if (!key.startsWith('promoted:A') || changed) return
+      changed = true
+      active!.release('B')
+      active!.request(second, ['tests'])
+    })
+    active = coordinator
+    for (const item of [first, second, holder, other]) coordinator.admit(item)
+    coordinator.request(first, ['src/alpha'])
+    coordinator.request(second, ['src/beta'])
+    coordinator.release('C')
+    expect(changed).toBe(true)
+    expect(coordinator.view(second).region).toEqual([])
+    expect(coordinator.view(second).queued).toMatchObject([{ paths: [path.join(ws, 'tests')], waitingFor: ['D'] }])
+    expect(notices.filter(item => item.startsWith('promoted:B'))).toEqual([])
+    coordinator.release('D')
+    expect(coordinator.view(second).region).toEqual([path.join(ws, 'tests')])
   })
 })
 
