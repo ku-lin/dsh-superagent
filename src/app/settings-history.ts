@@ -9,7 +9,7 @@ type SourceSettings = SettingsVersion['settings']['sources'][string]
 export type SettingsChangeCode = 'ruleAdded' | 'ruleRenamed' | 'ruleInstruction' | 'ruleEnabled' | 'ruleDisabled' | 'ruleRemoved'
   | 'sourceEnabled' | 'sourceDisabled' | 'sourceField' | 'sourceRowsAdded' | 'sourceRowsRemoved' | 'sourceRowsChanged' | 'sourceAdmission'
   | 'mode' | 'timeout' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'workerWorkspace' | 'prepareCommand'
-  | 'blockedCommands'
+  | 'blockedCommands' | 'notifyRouterOnWorkerDone'
 /** A single settings diff entry rendered by the panel using `change.<code>` and field labels from the Source listing. */
 export interface SettingsChange {
   code: SettingsChangeCode; items?: string[]; from?: string | number | boolean; to?: string | number | boolean; name?: string; source?: string
@@ -67,6 +67,9 @@ function settingsChanges(before: SettingsVersion['settings'], after: SettingsVer
   if (!same(before.eval.model, after.eval.model)) changes.push({ code: 'evalModel' })
   if (!same(before.executor.model, after.executor.model)) changes.push({ code: 'executorModel' })
   if (before.executor.maxWorkers !== after.executor.maxWorkers) changes.push({ code: 'maxWorkers', from: before.executor.maxWorkers, to: after.executor.maxWorkers })
+  // Snapshots saved before this setting existed have the same default as a current schema read.
+  const notifiedBefore = before.executor.notifyRouterOnWorkerDone ?? true, notifiedAfter = after.executor.notifyRouterOnWorkerDone ?? true
+  if (notifiedBefore !== notifiedAfter) changes.push({ code: 'notifyRouterOnWorkerDone', from: notifiedBefore, to: notifiedAfter })
   if (before.paused !== after.paused) changes.push({ code: after.paused ? 'paused' : 'resumed' })
   if (before.executor.directory !== after.executor.directory) changes.push({ code: 'executionDirectory', from: before.executor.directory, to: after.executor.directory })
   if (before.executor.workspace !== after.executor.workspace) changes.push({ code: 'workerWorkspace', from: before.executor.workspace, to: after.executor.workspace })

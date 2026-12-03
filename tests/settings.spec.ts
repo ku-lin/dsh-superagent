@@ -41,6 +41,36 @@ it('refuses a save of a block that another save changed during its model or acco
   expect(store.settings().sources.github!.config).toMatchObject({ cli: value.config.cli, pollSeconds: 90 })
 })
 
+it('reads and saves worker completion notifications with the executor revision, refusing stale and invalid writes', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const executor = store.settings().executor
+  const before = settings.block('executor')
+  expect(before).toMatchObject({ value: { notifyRouterOnWorkerDone: true } })
+  // An unrelated block may advance the settings history without making this executor read stale.
+  await settings.pause(true, 'panel')
+  expect(settings.block('executor')).toEqual(before)
+  expect(await settings.save('executor', { ...executor, notifyRouterOnWorkerDone: false }, before.revision, 'panel'))
+    .toMatchObject({ saved: true, revision: before.revision + 1, policy_changed: false, restarting: false })
+  const disabled = settings.block('executor')
+  expect(disabled).toEqual({ block: 'executor', revision: before.revision + 1,
+    value: { ...executor, notifyRouterOnWorkerDone: false } })
+  expect(await h.api('GET', 'settings')).toMatchObject({ status: 200, body: { blocks: { executor: {
+    revision: disabled.revision, value: { notifyRouterOnWorkerDone: false } } } } })
+
+  const enabled = { ...executor, notifyRouterOnWorkerDone: true }
+  await expect(settings.save('executor', enabled, before.revision, 'panel')).rejects.toThrow(SettingsConflict)
+  expect(await h.api('PUT', 'settings/executor', { value: enabled, revision: before.revision })).toMatchObject({ status: 409 })
+  expect(await h.api('PUT', 'settings/executor', { value: { ...executor, notifyRouterOnWorkerDone: 'false' },
+    revision: disabled.revision })).toMatchObject({ status: 400 })
+  expect(settings.block('executor')).toEqual(disabled)
+
+  expect(await h.api('PUT', 'settings/executor', { value: enabled, revision: disabled.revision }))
+    .toMatchObject({ status: 200, body: { saved: true, revision: disabled.revision + 1 } })
+  expect(await h.api('GET', 'settings')).toMatchObject({ status: 200, body: { blocks: { executor: {
+    revision: disabled.revision + 1, value: { notifyRouterOnWorkerDone: true } } } } })
+})
+
 it('refuses a Policy sync that a Policy save outran, reports it on sync:feishu, and keeps the save', async () => {
   h = await startRuntime()
   const { settings, store } = h.runtime

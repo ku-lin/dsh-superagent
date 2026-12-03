@@ -6,10 +6,11 @@
  * @module dsh-superagent/src/client/router-control
  */
 import type { DeleteReport, RouterSwitch } from '../app/control.ts'
+import type { ApiResponse } from '../app/api.ts'
 
 /** A refusal the host worded, with the code it named so the page can localize it. */
 export class ControlRefusal extends Error {
-  constructor(readonly code: string | undefined, message: string) { super(message) }
+  constructor(readonly code: string | undefined, message: string, readonly status?: number) { super(message) }
 }
 
 /** One request to the host's management routes, with the panel's own headers. */
@@ -20,11 +21,11 @@ async function call<T>(path: string, init: { method: string; body?: unknown; tim
     ...init.body === undefined ? {} : { body: JSON.stringify(init.body) } })
   const text = await response.text()
   let parsed: unknown
-  try { parsed = text ? JSON.parse(text) as unknown : undefined } catch { throw new ControlRefusal(undefined, `${path} ${response.status}`) }
+  try { parsed = text ? JSON.parse(text) as unknown : undefined } catch { throw new ControlRefusal(undefined, `${path} ${response.status}`, response.status) }
   if (!response.ok) {
     const failure = parsed as { error?: unknown; code?: unknown } | undefined
     throw new ControlRefusal(typeof failure?.code === 'string' ? failure.code : undefined,
-      typeof failure?.error === 'string' ? failure.error : `${path} ${response.status}`)
+      typeof failure?.error === 'string' ? failure.error : `${path} ${response.status}`, response.status)
   }
   return parsed as T
 }
@@ -39,6 +40,23 @@ export function loadRouterState(): Promise<{ router: RouterSwitch; masterId: str
   return Promise.all([call<{ router: RouterSwitch; masterId: string }>('state', { method: 'GET' }),
     call<{ masterId: string }>('router-sessions', { method: 'GET' })]).then(([state, sessions]) =>
     ({ router: state.router, masterId: sessions.masterId || state.masterId }))
+}
+
+/** The complete Executor block and its revision, so saving one switch cannot overwrite a concurrent edit. */
+export type ExecutorSettingsBlock = ApiResponse<'GET settings'>['blocks']['executor']
+/** Read the saved worker-completion switch together with the block it belongs to. */
+export async function loadWorkerDoneNotification(): Promise<ExecutorSettingsBlock> {
+  return (await call<ApiResponse<'GET settings'>>('settings', { method: 'GET' })).blocks.executor
+}
+/** Save only this intended change against the revision read by the page; stale revisions remain refusals. */
+export async function saveWorkerDoneNotification(block: ExecutorSettingsBlock, enabled: boolean): Promise<{
+  block: ExecutorSettingsBlock; restarting: boolean
+}> {
+  const value = { ...block.value, notifyRouterOnWorkerDone: enabled }
+  const saved = await call<ApiResponse<'PUT settings/:block'>>('settings/executor', {
+    method: 'PUT', body: { value, revision: block.revision },
+  })
+  return { block: { value, revision: saved.revision }, restarting: saved.restarting }
 }
 
 /**

@@ -2,8 +2,9 @@
 import { useEffect, useState } from 'react'
 import type { RouterSwitch } from '../app/control.ts'
 import type { RouterSessionRow } from '../app/router-sessions.ts'
-import { ControlRefusal, deleteSession, loadManagedRouters, loadRouterState, refreshRouter, startRouter, stopRouter,
-  type ManagedRouterRow } from './router-control.ts'
+import { ControlRefusal, deleteSession, loadManagedRouters, loadRouterState, loadWorkerDoneNotification, refreshRouter,
+  saveWorkerDoneNotification, startRouter, stopRouter, type ExecutorSettingsBlock, type ManagedRouterRow } from './router-control.ts'
+import { Switch } from './controls.tsx'
 import { loadRouterSessions } from './router-sessions-client.ts'
 import { when, type T } from './text.ts'
 
@@ -16,6 +17,57 @@ export interface RouterWorkspacePanelProps {
   readonly openSession: (sessionId: string) => void
   /** Select the dsh-superagent management panel, registered in the main slot. */
   readonly openPanel: () => void
+}
+
+/** One saved switch, scoped to its own load/save state rather than the Router's stop/start controls. */
+function WorkerDoneSetting({ t }: { t: T }) {
+  const [block, setBlock] = useState<ExecutorSettingsBlock>()
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState<string>()
+  const [saved, setSaved] = useState<string>()
+  const [reload, setReload] = useState(0)
+  useEffect(() => {
+    let live = true
+    setBlock(undefined); setFailure(undefined); setSaved(undefined)
+    void loadWorkerDoneNotification().then(value => { if (live) setBlock(value) }, error => {
+      if (live) setFailure(`${t('workerDoneUnavailable')}: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return () => { live = false }
+  }, [reload, t])
+  const save = async (enabled: boolean): Promise<void> => {
+    if (!block || busy) return
+    setBusy(true); setFailure(undefined); setSaved(undefined)
+    try {
+      const result = await saveWorkerDoneNotification(block, enabled)
+      setBlock(result.block)
+      setSaved(t(result.restarting ? 'savedRestarting' : 'saved'))
+    } catch (error) {
+      if (error instanceof ControlRefusal && error.status === 409) {
+        // Never retry a stale whole block: reload it and let the person decide whether to switch again.
+        try { setBlock(await loadWorkerDoneNotification()); setFailure(t('workerDoneConflict')) }
+        catch (readError) {
+          setBlock(undefined)
+          setFailure(`${t('workerDoneUnavailable')}: ${readError instanceof Error ? readError.message : String(readError)}`)
+        }
+      } else setFailure(`${t('workerDoneSaveFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+    } finally { setBusy(false) }
+  }
+  return <section className="dsr-switch">
+    <h3 className="dsr-page-subtitle">{t('workerDoneTitle')}</h3>
+    <fieldset className="dt-fieldset" disabled={!block || busy}>
+      <div className="dsr-page-toggle">
+        <span>{t('notifyRouterOnWorkerDone')}</span>
+        <Switch checked={block?.value.notifyRouterOnWorkerDone ?? true} label={t('notifyRouterOnWorkerDone')}
+          onChange={enabled => { void save(enabled) }} />
+      </div>
+    </fieldset>
+    <p className="dsr-page-hint">{t('workerDoneHint')}</p>
+    {failure && <p className="dsr-page-note" role="alert">{failure}</p>}
+    {saved && <p className="dsr-page-note" role="status">{saved}</p>}
+    {!block && failure && <button type="button" className="dsr-page-locate" onClick={() => { setReload(value => value + 1) }}>
+      {t('retry')}
+    </button>}
+  </section>
 }
 
 /**
@@ -104,6 +156,7 @@ export function RouterWorkspacePanel({ t, close, openSession, openPanel }: Route
       </button>
     </header>
     <p className="dsr-page-hint">{t('superagentSettingsHint')}</p>
+    <WorkerDoneSetting t={t} />
     {/* The switch: stopping keeps every message and every running ticket, which is what the hint says. */}
     <section className="dsr-switch">
       <h3 className="dsr-page-subtitle">{t('routerSwitchTitle')}</h3>

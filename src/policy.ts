@@ -95,6 +95,8 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
 export const ExecutorConfigSchema = z.object({
   model: RoleModelSchema.nullable().default(null),
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
+  /** Send a completed worker turn's final reply to its Router as a separate message. */
+  notifyRouterOnWorkerDone: z.boolean().default(true),
   directory: z.string().trim().refine(path => path === '' || ABSOLUTE_PATH.test(path), 'An absolute path, or empty for <stateDir>/work').default(''),
   /**
    * The directory whose Workspace every worker Session joins; empty keeps the legacy rule.

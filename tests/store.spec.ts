@@ -9,6 +9,8 @@ import { MemoryRepositories, key, type Assignment, type Decision, type Repositor
 import { threadFacts } from '../src/app/views/records.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { policyHistory } from '../src/app/settings-history.ts'
+import { SourceRegistry } from '../src/sources/registry.ts'
 
 
 let directory: string
@@ -198,6 +200,32 @@ it('keeps the settings as versions: the current settings are the snapshot of the
   expect(store.settingsHistory().map(version => [version.revision, version.source])).toEqual([[2, 'internal'], [1, 'panel']])
   expect([store.get(KV.settings.revision), store.blockRevision('pause'), store.keys('settings').filter(name => name === 'settings')]).toEqual([2, 1, []])
   store.close()
+})
+
+it('keeps worker completion notification choices across SQLite reopen and compares legacy history with the true default', () => {
+  const path = join(directory, 'orchestrator.sqlite')
+  let store = new Store(path)
+  try {
+    store.saveSettings(store.settings())
+    // An old saved snapshot has no field; history must compare that raw snapshot with the current default.
+    store.db.prepare("UPDATE kv SET value=json_remove(value, '$.settings.executor.notifyRouterOnWorkerDone') WHERE key=?")
+      .run(KV.settings.version(1))
+    store.close(); store = new Store(path)
+    expect(store.settingsHistory()[0]!.settings.executor).not.toHaveProperty('notifyRouterOnWorkerDone')
+    expect(store.settings().executor.notifyRouterOnWorkerDone).toBe(true)
+    const sources = new SourceRegistry(() => store.settings())
+    store.saveSettings(store.settings())
+    expect(policyHistory(store, sources, 'v').items[0]!.changes).toEqual([])
+
+    for (const [from, to] of [[true, false], [false, true]] as const) {
+      const settings = store.settings()
+      store.saveSettings({ ...settings, executor: { ...settings.executor, notifyRouterOnWorkerDone: to } })
+      store.close(); store = new Store(path)
+      expect(store.settings().executor.notifyRouterOnWorkerDone).toBe(to)
+      expect(policyHistory(store, sources, 'v').items[0]!.changes)
+        .toEqual([{ code: 'notifyRouterOnWorkerDone', from, to }])
+    }
+  } finally { store.close() }
 })
 
 it('replaces a working-set column an earlier build defined otherwise, and drops one this version no longer has', () => {
