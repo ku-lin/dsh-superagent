@@ -301,7 +301,12 @@ export class WorkspaceCoordinator {
    * Session (a person's own conversation, a subagent) is left alone: refusing those would make claims a trap for
    * the very people meant to arbitrate them.
    */
-  check(candidate: WriteCandidate): string | undefined { return this.withNotifications(() => this.checkWrite(candidate)) }
+  check(candidate: WriteCandidate): string | undefined {
+    // Pruning may promote a waiter and notify the Router, whose synchronous callback can acquire
+    // another claim. Finish those callbacks before the final lookup, with no flush after its verdict.
+    this.withNotifications(() => this.checkWrite(candidate))
+    return this.checkWrite(candidate)
+  }
 
   private checkWrite(candidate: WriteCandidate): string | undefined {
     if (!WRITING.has(candidate.name)) return undefined

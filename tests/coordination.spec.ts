@@ -553,6 +553,40 @@ describe('coordination notices', () => {
     expect(coordinator.view(requester).queued).toEqual([])
   })
 
+  it('checks the claims acquired by a promotion callback before allowing a write', () => {
+    const requester = ticket('A', ['docs/alpha'])
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const writer = ticket('C', ['docs/beta'], { createdAt: '2026-11-30T00:00:02Z' })
+    let active: WorkspaceCoordinator | undefined
+    const { coordinator, stored } = harness([requester, holder, writer], [], key => {
+      if (key.startsWith('promoted:A')) active!.request(requester, ['tests'])
+    })
+    active = coordinator
+    for (const item of [requester, holder, writer]) coordinator.admit(item)
+    coordinator.request(requester, ['src'])
+    stored.set('B', ticket('B', ['src'], { ended: true }))
+    expect(coordinator.check(write('worker-C', ws, 'tests/new.ts'))).toContain('[claim]')
+    expect(coordinator.view(requester).region).toContain(path.join(ws, 'tests'))
+  })
+
+  it('checks a failed notice retry callback before returning its final write verdict', () => {
+    const requester = ticket('A', ['docs/alpha'])
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const writer = ticket('C', ['docs/beta'], { createdAt: '2026-11-30T00:00:02Z' })
+    let active: WorkspaceCoordinator | undefined
+    let fail = true
+    const { coordinator } = harness([requester, holder, writer], [], key => {
+      if (!key.startsWith('queued:A')) return
+      if (fail) throw new Error('notice queue unavailable')
+      active!.request(requester, ['tests'])
+    })
+    active = coordinator
+    for (const item of [requester, holder, writer]) coordinator.admit(item)
+    coordinator.request(requester, ['src'])
+    fail = false
+    expect(coordinator.check(write('worker-C', ws, 'tests/new.ts'))).toContain('[claim]')
+  })
+
   it('does not replay a captured demand after a callback releases and requeues another ticket', () => {
     const first = ticket('A', ['docs/alpha'])
     const second = ticket('B', ['docs/beta'], { createdAt: '2026-11-30T00:00:01Z' })
