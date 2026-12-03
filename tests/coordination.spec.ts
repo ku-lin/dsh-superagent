@@ -329,6 +329,22 @@ describe('runtime expansion and wait-die', () => {
     expect(coordinator.snapshot()).toMatchObject([{ holders: [], demands: [] }])
   })
 
+  it('keeps live holders and their waiters across a long pause without a lease timeout', () => {
+    const requester = ticket('A', ['docs'])
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, stored, clock } = harness([requester, holder])
+    coordinator.admit(requester); coordinator.admit(holder)
+    coordinator.request(requester, ['src'])
+    const since = coordinator.view(requester).queued[0]?.since
+    clock.now += 15 * 60 * 60 * 1000
+    expect(coordinator.check(write('worker-A', ws, 'src/a.ts'))).toContain('[claim]')
+    expect(coordinator.view(requester).queued).toMatchObject([{ waitingFor: ['B'], since }])
+    stored.delete('B')
+    expect(coordinator.note(requester)).toContain('src')
+    expect(coordinator.view(requester).queued).toEqual([])
+    expect(coordinator.view(requester).region).toContain(path.join(ws, 'src'))
+  })
+
   it('refuses runtime expansion for a ticket that is no longer live', () => {
     const ended = ticket('A', ['src/core'], { ended: true })
     const { coordinator } = harness([ended])
@@ -576,6 +592,42 @@ describe('the assignment note', () => {
     expect(note).toContain('Region: docs/readme.md')
     expect(note).toContain('Withheld')
     expect(note).toContain('held by A')
+  })
+
+  it('prunes a ticket that ended before its assignment note is read', () => {
+    const original = ticket('A', ['src'])
+    const { coordinator, stored } = harness([original])
+    coordinator.admit(original)
+    stored.set('A', ticket('A', ['src'], { ended: true }))
+    expect(coordinator.note(original)).toBeUndefined()
+  })
+
+  it('clears an ended parked ticket and refreshes stale holder names without granting a path', () => {
+    const holder = ticket('A', ['src'])
+    const parked = ticket('B', ['src'])
+    const partial = ticket('C', ['src', 'docs'])
+    const replacement = ticket('D', ['src'])
+    const { coordinator, stored } = harness([holder, parked, partial, replacement])
+    coordinator.admit(holder); coordinator.admit(parked); coordinator.admit(partial)
+    stored.set('B', ticket('B', ['src'], { ended: true }))
+    expect(coordinator.view(parked).withheld).toEqual([])
+    coordinator.release('A')
+    expect(coordinator.view(partial).withheld).toEqual([])
+    expect(coordinator.view(partial).region).toEqual([path.join(ws, 'docs')])
+    coordinator.admit(replacement)
+    expect(coordinator.view(partial).withheld).toMatchObject([{ ticket: 'D', title: 'ticket D' }])
+    expect(coordinator.note(partial)).toContain('held by D')
+  })
+
+  it('preserves an invalid declaration when another requested path is promoted', () => {
+    const requester = ticket('A', ['../outside', 'docs'])
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator } = harness([requester, holder])
+    coordinator.admit(requester); coordinator.admit(holder)
+    coordinator.request(requester, ['src'])
+    coordinator.release('B')
+    expect(coordinator.view(requester).withheld).toMatchObject([{ path: '../outside', reason: 'outside the Workspace' }])
+    expect(coordinator.note(requester)).toContain('../outside')
   })
 
   it('says nothing for a ticket that declared nothing', () => {

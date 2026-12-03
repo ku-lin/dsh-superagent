@@ -281,7 +281,7 @@ export class WorkspaceCoordinator {
     const space = this.space(ticket)
     this.prune(space)
     return { ticket: ticket.id, workspace: space.root, region: this.regionOf(space, ticket.id),
-      withheld: (space.withheld.get(ticket.id) ?? []).map(item => ({ path: item.path, ticket: item.ticket,
+      withheld: this.withheldFor(space, ticket.id).map(item => ({ path: item.path, ticket: item.ticket,
         title: this.titleOf(item.ticket), holderPath: item.holderPath, ...item.reason === undefined ? {} : { reason: item.reason } })),
       holders: [...space.holders.entries()].filter(([id]) => id !== ticket.id).map(([id, held]) =>
         ({ ticket: id, title: held.title, session: held.claim.owner, paths: [...held.claim.paths], since: held.claim.at, strength: held.strength })),
@@ -347,8 +347,9 @@ export class WorkspaceCoordinator {
 
   private ticketNote(ticket: Ticket): string | undefined {
     const space = this.space(ticket)
+    this.prune(space)
     const region = this.regionOf(space, ticket.id)
-    const withheld = space.withheld.get(ticket.id) ?? []
+    const withheld = this.withheldFor(space, ticket.id)
     if (!region.length && !withheld.length) return undefined
     const shown = (paths: readonly string[]): string => paths.map(item => this.display(space, item)).join(', ')
     return [
@@ -473,6 +474,15 @@ export class WorkspaceCoordinator {
     return out
   }
 
+  /** Status describes current conflicts, including runtime demand, rather than a former holder's name. */
+  private withheldFor(space: Space, ticketId: string): Withheld[] {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (ticket === undefined || !liveTicket(ticket)) return []
+    const { paths, invalid } = this.wanted(ticket, space)
+    const wanted = [...new Set([...paths, ...(space.demands.get(ticketId)?.paths ?? [])])]
+    return [...invalid, ...division(wanted, ticketId, this.claimsOf(space)).withheld]
+  }
+
   /** Resolve one declaration inside `space`, or `undefined` when `normalizeClaims` refuses it. */
   private normalizeOne(raw: string, space: Space): string | undefined {
     try {
@@ -514,9 +524,9 @@ export class WorkspaceCoordinator {
       const ticket = this.host.store.tickets.get(id)
       if (ticket === undefined || !liveTicket(ticket)) { space.demands.delete(id); changed = true }
     }
-    for (const id of space.notices.keys()) {
+    for (const id of new Set([...space.withheld.keys(), ...space.notices.keys()])) {
       const ticket = this.host.store.tickets.get(id)
-      if (ticket === undefined || !liveTicket(ticket)) space.notices.delete(id)
+      if (ticket === undefined || !liveTicket(ticket)) { space.withheld.delete(id); space.notices.delete(id) }
     }
     if (changed) this.promote(space)
   }
