@@ -740,7 +740,11 @@ export class Sessions {
   /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
   private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
     return (name, description, schema, execute) => {
-      binding.disposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
+      binding.disposers.push(agent.ctx.tools.register({ name, description,
+        // The tool service projects `parameters` through a lossless-JSON snapshot. zod's toJSONSchema returns an object
+        // that fails that test as-is (a JSON round trip of it passes), and a schema that cannot be projected makes the
+        // whole turn reject before its first step — measured as a blocked turn with no request header.
+        parameters: JSON.parse(JSON.stringify(z.toJSONSchema(schema))) as Record<string, unknown>,
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
           const text = { type: 'text' as const, text: JSON.stringify(value) }
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
