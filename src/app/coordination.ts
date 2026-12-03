@@ -322,6 +322,7 @@ export class WorkspaceCoordinator {
 
   /** Every Workspace and its allocation, for a test or a diagnostic route. */
   snapshot(): Array<{ workspace: string; holders: HolderView[]; demands: Array<{ ticket: string; paths: string[]; waitingFor: string[]; state: string }> }> {
+    for (const space of this.spaces.values()) this.prune(space)
     return [...this.spaces.values()].map(space => ({ workspace: space.root,
       holders: [...space.holders.entries()].map(([id, held]) => ({ ticket: id, title: held.title, session: held.claim.owner,
         paths: [...held.claim.paths], since: held.claim.at, strength: held.strength })),

@@ -237,6 +237,29 @@ describe('runtime expansion and wait-die', () => {
     expect(coordinator.view(a).region).toHaveLength(2)
   })
 
+  it('prunes an ended holder when a diagnostic snapshot is requested', () => {
+    const holder = ticket('A', ['src/panel'], { createdAt: '2026-11-30T00:00:02Z' })
+    const requester = ticket('B', ['src/core'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, stored } = harness([holder, requester])
+    coordinator.admit(holder); coordinator.admit(requester)
+    expect(coordinator.request(requester, ['src/panel'])).toMatchObject({ state: 'queued', waitingFor: ['A'] })
+
+    stored.set('A', ticket('A', ['src/panel'], { ended: true }))
+    expect(coordinator.snapshot()).toMatchObject([{ holders: [{ ticket: 'B', paths: expect.arrayContaining([path.join(ws, 'src/panel')]) }], demands: [] }])
+  })
+
+  it('prunes a removed holder and its ended queued requester in one snapshot', () => {
+    const holder = ticket('A', ['src/panel'], { createdAt: '2026-11-30T00:00:02Z' })
+    const requester = ticket('B', ['src/core'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, stored } = harness([holder, requester])
+    coordinator.admit(holder); coordinator.admit(requester)
+    expect(coordinator.request(requester, ['src/panel'])).toMatchObject({ state: 'queued', waitingFor: ['A'] })
+
+    stored.delete('A')
+    stored.set('B', ticket('B', ['src/core'], { createdAt: '2026-11-30T00:00:01Z', ended: true }))
+    expect(coordinator.snapshot()).toMatchObject([{ holders: [], demands: [] }])
+  })
+
   it('refuses runtime expansion for a ticket that is no longer live', () => {
     const ended = ticket('A', ['src/core'], { ended: true })
     const { coordinator } = harness([ended])
