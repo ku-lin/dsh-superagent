@@ -237,6 +237,16 @@ describe('runtime expansion and wait-die', () => {
     expect(coordinator.view(a).region).toHaveLength(2)
   })
 
+  it('refuses runtime expansion for a ticket that is no longer live', () => {
+    const ended = ticket('A', ['src/core'], { ended: true })
+    const { coordinator } = harness([ended])
+
+    expect(coordinator.request(ended, ['src/panel'])).toMatchObject({
+      state: 'refused', granted: [], waitingFor: [], reason: 'Ticket is no longer live; request refused.',
+    })
+    expect(coordinator.snapshot()).toMatchObject([{ holders: [], demands: [] }])
+  })
+
   it('treats a request outside the Workspace as refused instead of claiming it', () => {
     const a = ticket('A', [])
     const { coordinator } = harness([a])

@@ -210,6 +210,10 @@ export class WorkspaceCoordinator {
   request(ticket: Ticket, paths: readonly string[]): RegionRequest {
     const space = this.space(ticket)
     this.prune(space)
+    const current = this.host.store.tickets.get(ticket.id)
+    if (current === undefined || !liveTicket(current)) {
+      return { state: 'refused', granted: [], withheld: [], waitingFor: [], reason: 'Ticket is no longer live; request refused.' }
+    }
     const normalized: string[] = []
     const invalid: Withheld[] = []
     for (const raw of paths) {
