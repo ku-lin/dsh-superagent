@@ -101,6 +101,25 @@ describe('admission', () => {
     expect(coordinator.admit(b)).toEqual({ kind: 'unprotected', region: [], withheld: [] })
   })
 
+  it.each(['ended', 'removed'] as const)('does not re-admit a stale ticket object after it is %s', state => {
+    const original = ticket('A', ['src/panel'])
+    const { coordinator, stored, notices } = harness([original])
+    coordinator.admit(original)
+    if (state === 'ended') stored.set('A', ticket('A', ['src/panel'], { ended: true }))
+    else stored.delete('A')
+
+    expect(coordinator.admit(original)).toEqual({ kind: 'parked', region: [], withheld: [] })
+    expect(coordinator.snapshot()).toMatchObject([{ holders: [], demands: [] }])
+    expect(notices).toEqual([])
+  })
+
+  it('uses the current declaration when admission receives an older ticket object', () => {
+    const original = ticket('A', ['src/old'])
+    const { coordinator, stored } = harness([original])
+    stored.set('A', ticket('A', ['src/current']))
+    expect(coordinator.admit(original)).toMatchObject({ kind: 'granted', region: [path.join(ws, 'src/current')] })
+  })
+
   it('refuses a declaration outside the Workspace without losing the rest', () => {
     const b = ticket('B', ['../escape.txt', 'docs/readme.md'])
     const { coordinator } = harness([b])
@@ -282,6 +301,27 @@ describe('runtime expansion and wait-die', () => {
       state: 'refused', granted: [], waitingFor: [], reason: 'Ticket is no longer live; request refused.',
     })
     expect(coordinator.snapshot()).toMatchObject([{ holders: [], demands: [] }])
+  })
+
+  it.each(['ended', 'removed'] as const)('refuses an old runtime request after its ticket is %s', state => {
+    const original = ticket('A', ['src/core'])
+    const { coordinator, stored } = harness([original])
+    coordinator.admit(original)
+    if (state === 'ended') stored.set('A', ticket('A', ['src/core'], { ended: true }))
+    else stored.delete('A')
+
+    expect(coordinator.request(original, ['src/panel'])).toMatchObject({ state: 'refused', granted: [], waitingFor: [] })
+    expect(coordinator.snapshot()).toMatchObject([{ holders: [], demands: [] }])
+  })
+
+  it('uses the current mandate priority for a request made with an older ticket object', () => {
+    const original = ticket('A', ['docs'], { strength: 'explicit' })
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, stored } = harness([original, holder])
+    coordinator.admit(original); coordinator.admit(holder)
+    stored.set('A', ticket('A', ['docs'], { strength: 'inferred' }))
+    expect(coordinator.request(original, ['src'])).toMatchObject({ state: 'refused', waitingFor: ['B'] })
+    expect(coordinator.view(original).queued).toEqual([])
   })
 
   it('treats a request outside the Workspace as refused instead of claiming it', () => {

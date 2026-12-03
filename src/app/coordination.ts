@@ -177,8 +177,11 @@ export class WorkspaceCoordinator {
    * must not start — starting it would run it with an empty region under its own declaration.
    */
   admit(ticket: Ticket): Admission {
-    const space = this.space(ticket)
+    const current = this.host.store.tickets.get(ticket.id)
+    const space = this.space(current ?? ticket)
     this.prune(space)
+    if (current === undefined || !liveTicket(current)) return { kind: 'parked', region: [], withheld: [] }
+    ticket = current
     const { paths, invalid } = this.wanted(ticket, space)
     const { grant, withheld } = division(paths, ticket.id, this.claimsOf(space))
     const all = [...invalid, ...withheld]
@@ -208,12 +211,13 @@ export class WorkspaceCoordinator {
    * wait-die (see the module doc). A queued demand is granted by `promote` when its holders release.
    */
   request(ticket: Ticket, paths: readonly string[]): RegionRequest {
-    const space = this.space(ticket)
-    this.prune(space)
     const current = this.host.store.tickets.get(ticket.id)
+    const space = this.space(current ?? ticket)
+    this.prune(space)
     if (current === undefined || !liveTicket(current)) {
       return { state: 'refused', granted: [], withheld: [], waitingFor: [], reason: 'Ticket is no longer live; request refused.' }
     }
+    ticket = current
     const normalized: string[] = []
     const invalid: Withheld[] = []
     for (const raw of paths) {
