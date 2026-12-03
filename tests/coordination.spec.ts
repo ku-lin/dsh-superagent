@@ -264,6 +264,46 @@ describe('runtime expansion and wait-die', () => {
     expect(coordinator.view(requester).region).toEqual(expect.arrayContaining([path.join(ws, 'src/alpha'), path.join(ws, 'src/beta')]))
   })
 
+  it('revalidates an existing wait before a changed priority can close a cycle', () => {
+    const older = ticket('A', ['src/alpha'])
+    const younger = ticket('B', ['src/beta'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, stored } = harness([older, younger])
+    coordinator.admit(older); coordinator.admit(younger)
+    coordinator.request(older, ['src/beta'])
+    stored.set('A', ticket('A', ['src/alpha'], { strength: 'inferred' }))
+    expect(coordinator.request(younger, ['src/alpha']).state).toBe('queued')
+    expect(coordinator.view(older).queued).toEqual([])
+    const demands = coordinator.snapshot()[0]!.demands
+    expect(demands).toMatchObject([{ ticket: 'A', state: 'refused' }, { ticket: 'B', state: 'queued' }])
+    expect(cycleIn(new Map(demands.filter(item => item.state === 'queued').map(item => [item.ticket, item.waitingFor])))).toBeUndefined()
+  })
+
+  it('refreshes a broad waiter when a new older holder claims one of its requested children', () => {
+    const older = ticket('A', ['docs'])
+    const waiter = ticket('B', ['tests'], { createdAt: '2026-11-30T00:00:01Z' })
+    const holder = ticket('C', ['src/x'], { createdAt: '2026-11-30T00:00:02Z' })
+    const { coordinator } = harness([older, waiter, holder])
+    for (const item of [older, waiter, holder]) coordinator.admit(item)
+    coordinator.request(waiter, ['src'])
+    expect(coordinator.request(older, ['src/y']).state).toBe('granted')
+    expect(coordinator.view(waiter).queued).toEqual([])
+    expect(coordinator.snapshot()[0]?.demands).toMatchObject([{ ticket: 'B', state: 'refused', waitingFor: ['A', 'C'] }])
+    expect(coordinator.request(older, ['tests']).state).toBe('queued')
+    expect(coordinator.snapshot()[0]?.demands.filter(item => item.state === 'queued').map(item => item.ticket)).toEqual(['A'])
+  })
+
+  it('refreshes existing waiters when a newly admitted ticket obtains a conflicting child', () => {
+    const waiter = ticket('B', ['docs'], { createdAt: '2026-11-30T00:00:01Z' })
+    const holder = ticket('C', ['src/x'], { createdAt: '2026-11-30T00:00:02Z' })
+    const newcomer = ticket('A', ['src/y'])
+    const { coordinator } = harness([waiter, holder, newcomer])
+    coordinator.admit(waiter); coordinator.admit(holder)
+    coordinator.request(waiter, ['src'])
+    coordinator.admit(newcomer)
+    expect(coordinator.view(waiter).queued).toEqual([])
+    expect(coordinator.snapshot()[0]?.demands).toMatchObject([{ ticket: 'B', state: 'refused', waitingFor: ['C', 'A'] }])
+  })
+
   it('refuses a younger requester at once rather than letting it wait into a cycle', () => {
     const older = ticket('A', ['src/core'], { createdAt: '2026-11-30T00:00:01Z' })
     const younger = ticket('B', ['src/panel'], { createdAt: '2026-11-30T00:00:02Z' })
@@ -576,7 +616,14 @@ describe('the invariants over a random sequence', () => {
         }
         expect({ step, clash }).toEqual({ step, clash: [] })
         const edges = new Map(space.demands.filter(item => item.state === 'queued').map(item => [item.ticket, item.waitingFor]))
+        const actualEdges = new Map(space.demands.filter(item => item.state === 'queued').map(demand => {
+          const holders = space.holders.filter(holder => holder.ticket !== demand.ticket
+            && demand.paths.some(wanted => holder.paths.some(held => overlaps(wanted, held)))).map(holder => holder.ticket)
+          expect({ step, recorded: [...demand.waitingFor].sort() }).toEqual({ step, recorded: [...holders].sort() })
+          return [demand.ticket, holders] as const
+        }))
         expect({ step, cycle: cycleIn(edges) }).toEqual({ step, cycle: undefined })
+        expect({ step, cycle: cycleIn(actualEdges) }).toEqual({ step, cycle: undefined })
       }
     }
   })

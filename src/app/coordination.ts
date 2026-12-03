@@ -201,6 +201,7 @@ export class WorkspaceCoordinator {
     }
     if (!paths.length) return { kind: 'unprotected', region: [], withheld: all }
     this.hold(space, ticket, grant)
+    this.promote(space)
     if (all.length) this.notify(space, ticket.id, 'partial', `${ticket.id} starts without ${this.describe(space, all)}`)
     else space.notices.delete(ticket.id)
     return { kind: 'granted', region: this.regionOf(space, ticket.id), withheld: all }
@@ -252,7 +253,7 @@ export class WorkspaceCoordinator {
     const held = this.regionOf(space, ticket.id)
     const grant = divided.grant.filter(item => !held.includes(item))
     const withheld = divided.withheld
-    if (grant.length) this.hold(space, ticket, grant)
+    if (grant.length) { this.hold(space, ticket, grant); this.promote(space) }
     if (!withheld.length) {
       space.demands.delete(ticket.id)
       space.notices.delete(ticket.id)
@@ -512,23 +513,22 @@ export class WorkspaceCoordinator {
       strength: ticket.mandate.strength, createdAt: ticket.createdAt, title: ticket.title })
   }
 
-  /** Drop holders whose ticket is gone or ended, then move queued demands whose holders left. */
+  /** Reconcile live claims and waits: priorities can change even when no holder has ended. */
   private prune(space: Space): void {
-    let changed = false
     for (const id of [...space.holders.keys()]) {
       const ticket = this.host.store.tickets.get(id)
       if (ticket !== undefined && liveTicket(ticket)) continue
-      space.holders.delete(id); space.withheld.delete(id); space.demands.delete(id); changed = true
+      space.holders.delete(id); space.withheld.delete(id); space.demands.delete(id)
     }
     for (const id of [...space.demands.keys()]) {
       const ticket = this.host.store.tickets.get(id)
-      if (ticket === undefined || !liveTicket(ticket)) { space.demands.delete(id); changed = true }
+      if (ticket === undefined || !liveTicket(ticket)) space.demands.delete(id)
     }
     for (const id of new Set([...space.withheld.keys(), ...space.notices.keys()])) {
       const ticket = this.host.store.tickets.get(id)
       if (ticket === undefined || !liveTicket(ticket)) { space.withheld.delete(id); space.notices.delete(id) }
     }
-    if (changed) this.promote(space)
+    this.promote(space)
   }
 
   /** Grant every queued demand that has become free, oldest first. */
@@ -578,8 +578,8 @@ export class WorkspaceCoordinator {
     if (cycle === undefined) return
     const priorities = new Map<string, Priority>()
     for (const id of cycle) {
-      const held = space.holders.get(id)
-      if (held !== undefined) priorities.set(id, { ticket: id, createdAt: held.createdAt, strength: held.strength })
+      const ticket = this.host.store.tickets.get(id)
+      if (ticket !== undefined && liveTicket(ticket)) priorities.set(id, priorityOf(ticket))
     }
     const target = youngestOn(cycle, priorities) ?? cycle[0]
     if (target === undefined) return
