@@ -228,6 +228,41 @@ describe('runtime expansion and wait-die', () => {
     expect(coordinator.snapshot()[0]?.demands).toMatchObject([{ ticket: 'B', waitingFor: ['A', 'C'], state: 'refused' }])
   })
 
+  it('promotes the oldest requester even when it holds no region, and rechecks other waiters', () => {
+    const oldest = ticket('Z', undefined, { createdAt: '2026-11-30T00:00:00Z' })
+    const next = ticket('A', ['docs'], { createdAt: '2026-11-30T00:00:01Z' })
+    const first = ticket('B', ['src/alpha'], { createdAt: '2026-11-30T00:00:02Z' })
+    const last = ticket('C', ['src/beta'], { createdAt: '2026-11-30T00:00:03Z' })
+    const { coordinator, notices } = harness([oldest, next, first, last])
+    for (const item of [oldest, next, first, last]) coordinator.admit(item)
+    expect(coordinator.request(next, ['src']).state).toBe('queued')
+    expect(coordinator.request(oldest, ['src']).state).toBe('queued')
+    expect(coordinator.view(oldest).queued[0]?.paths).toEqual([path.join(ws, 'src')])
+
+    coordinator.release('B')
+    expect(coordinator.view(oldest).queued[0]?.waitingFor).toEqual(['C'])
+    coordinator.release('C')
+    expect(coordinator.view(oldest).region).toEqual([path.join(ws, 'src')])
+    expect(coordinator.view(next).queued).toEqual([])
+    expect(coordinator.snapshot()[0]?.demands).toMatchObject([{ ticket: 'A', state: 'refused', waitingFor: ['Z'] }])
+    expect(notices.filter(item => item.startsWith('promoted:Z'))).toHaveLength(1)
+  })
+
+  it('removes already granted paths from a demand that still waits on another holder', () => {
+    const requester = ticket('A', ['docs'])
+    const first = ticket('B', ['src/alpha'], { createdAt: '2026-11-30T00:00:01Z' })
+    const last = ticket('C', ['src/beta'], { createdAt: '2026-11-30T00:00:02Z' })
+    const { coordinator } = harness([requester, first, last])
+    for (const item of [requester, first, last]) coordinator.admit(item)
+    coordinator.request(requester, ['src/alpha', 'src/beta'])
+    coordinator.release('B')
+    expect(coordinator.view(requester)).toMatchObject({ region: expect.arrayContaining([path.join(ws, 'src/alpha')]),
+      queued: [{ paths: [path.join(ws, 'src/beta')], waitingFor: ['C'] }] })
+    coordinator.release('C')
+    expect(coordinator.view(requester).queued).toEqual([])
+    expect(coordinator.view(requester).region).toEqual(expect.arrayContaining([path.join(ws, 'src/alpha'), path.join(ws, 'src/beta')]))
+  })
+
   it('refuses a younger requester at once rather than letting it wait into a cycle', () => {
     const older = ticket('A', ['src/core'], { createdAt: '2026-11-30T00:00:01Z' })
     const younger = ticket('B', ['src/panel'], { createdAt: '2026-11-30T00:00:02Z' })

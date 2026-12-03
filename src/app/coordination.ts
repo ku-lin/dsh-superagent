@@ -236,11 +236,11 @@ export class WorkspaceCoordinator {
     const older = waitingFor.every(id => { const held = holders.get(id); return held !== undefined && mayWait(priorityOf(ticket), held) })
     const conflicts = [...withheld, ...invalid]
     if (older) {
-      space.demands.set(ticket.id, { paths: [...withheld.map(item => item.path)], since: this.now(), waitingFor, state: 'queued' })
+      space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: this.now(), waitingFor, state: 'queued' })
       this.host.notify?.(`queued:${ticket.id}`, `${ticket.id} queued for ${this.describe(space, withheld)}`)
       return { state: 'queued', granted: grant, withheld: conflicts, waitingFor }
     }
-    space.demands.set(ticket.id, { paths: [...withheld.map(item => item.path)], since: this.now(), waitingFor, state: 'refused' })
+    space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: this.now(), waitingFor, state: 'refused' })
     this.breakCycles(space)
     const reason = `Wait-die: ${this.describe(space, withheld)} is held by an older ticket. Do not wait for it; report blocked if you need it now.`
     this.host.notify?.(`refused:${ticket.id}`, `${ticket.id} was refused ${this.describe(space, withheld)}`)
@@ -395,8 +395,8 @@ export class WorkspaceCoordinator {
   private prioritiesIn(space: Space, ids: readonly string[]): Map<string, Priority> {
     const out = new Map<string, Priority>()
     for (const id of ids) {
-      const held = space.holders.get(id)
-      if (held !== undefined) out.set(id, { ticket: id, createdAt: held.createdAt, strength: held.strength })
+      const ticket = this.host.store.tickets.get(id)
+      if (space.holders.has(id) && ticket !== undefined && liveTicket(ticket)) out.set(id, priorityOf(ticket))
     }
     return out
   }
@@ -448,13 +448,23 @@ export class WorkspaceCoordinator {
   /** Grant every queued demand that has become free, oldest first. */
   private promote(space: Space): void {
     const queued = [...space.demands.entries()].filter(([, demand]) => demand.state === 'queued')
-      .sort(([a], [b]) => this.compareTickets(space, a, b))
+      .sort(([a], [b]) => this.compareTickets(a, b))
     for (const [ticketId, demand] of queued) {
       const ticket = this.host.store.tickets.get(ticketId)
       if (ticket === undefined || !liveTicket(ticket)) { space.demands.delete(ticketId); continue }
       const { grant, withheld } = division(demand.paths, ticketId, this.claimsOf(space))
       if (grant.length) this.hold(space, ticket, grant)
-      if (withheld.length) { demand.waitingFor = waitedOn(withheld); continue }
+      if (withheld.length) {
+        demand.paths = [...new Set(withheld.map(item => item.path))]
+        demand.waitingFor = waitedOn(withheld)
+        const holders = this.prioritiesIn(space, demand.waitingFor)
+        if (!demand.waitingFor.every(id => { const held = holders.get(id); return held !== undefined && mayWait(priorityOf(ticket), held) })) {
+          demand.state = 'refused'
+          demand.reason = 'Wait-die: the remaining region is held by an older ticket. Report blocked instead of waiting.'
+          this.host.notify?.(`refused:${ticketId}`, `${ticketId} was refused ${this.describe(space, withheld)}`)
+        }
+        continue
+      }
       space.demands.delete(ticketId)
       space.withheld.delete(ticketId)
       this.host.notify?.(`promoted:${ticketId}`, `The region held by ${ticketId} is free now; its queued request was granted`)
@@ -462,16 +472,12 @@ export class WorkspaceCoordinator {
     this.breakCycles(space)
   }
 
-  private compareTickets(space: Space, a: string, b: string): number {
-    const left = space.holders.get(a)
-    const right = space.holders.get(b)
-    const asPriority = (id: string, held: Held | undefined): Priority | undefined => held === undefined ? undefined
-      : { ticket: id, createdAt: held.createdAt, strength: held.strength }
-    const one = asPriority(a, left), two = asPriority(b, right)
-    if (one === undefined && two === undefined) return a < b ? -1 : 1
+  private compareTickets(a: string, b: string): number {
+    const one = this.host.store.tickets.get(a), two = this.host.store.tickets.get(b)
+    if (one === undefined && two === undefined) return a === b ? 0 : a < b ? -1 : 1
     if (one === undefined) return 1
     if (two === undefined) return -1
-    return comparePriority(one, two)
+    return comparePriority(priorityOf(one), priorityOf(two))
   }
 
   /**
