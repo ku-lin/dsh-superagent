@@ -36,6 +36,7 @@ function ticket(id: string, claims: string[] | undefined, options: { createdAt?:
 function harness(tickets: Ticket[], directWorkers: string[] = []) {
   const stored = new Map(tickets.map(item => [item.id, item]))
   const notices: string[] = []
+  const clock = { now: Date.parse('2026-11-30T00:10:00Z') }
   const records = new Map(directWorkers.map((sessionId, index) =>
     [`direct-worker:${index}`, { signature: `${index}`, requestedId: `r${index}`, workspaceId: 'ws', sessionId }]))
   const coordinator = new WorkspaceCoordinator({
@@ -43,10 +44,10 @@ function harness(tickets: Ticket[], directWorkers: string[] = []) {
       settings: () => ({ executor: { workspace: ws } }),
       keys: family => [...records.keys()].filter(name => name.startsWith(typeof family === 'string' ? family : family.prefix)),
       get: name => records.get(name) },
-    stateDir, workspaceOf: () => ws, now: () => Date.parse('2026-11-30T00:10:00Z'),
+    stateDir, workspaceOf: () => ws, now: () => clock.now,
     notify: (key, text) => { notices.push(`${key}: ${text}`) },
   })
-  return { coordinator, stored, notices, records }
+  return { coordinator, stored, notices, records, clock }
 }
 
 const write = (sessionId: string, cwd: string, file: string) =>
@@ -365,6 +366,48 @@ describe('runtime expansion and wait-die', () => {
     const refused = coordinator.request(a, ['../outside.txt'])
     expect(refused.state).toBe('refused')
     expect(refused.withheld).toMatchObject([{ reason: 'outside the Workspace' }])
+  })
+})
+
+describe('repeated runtime requests', () => {
+  it('retains earlier pending paths when a ticket asks for another occupied path', () => {
+    const requester = ticket('A', ['docs'])
+    const first = ticket('B', ['src/alpha'], { createdAt: '2026-11-30T00:00:01Z' })
+    const last = ticket('C', ['src/beta'], { createdAt: '2026-11-30T00:00:02Z' })
+    const { coordinator } = harness([requester, first, last])
+    for (const item of [requester, first, last]) coordinator.admit(item)
+    coordinator.request(requester, ['src/alpha'])
+    expect(coordinator.request(requester, ['src/beta'])).toMatchObject({ state: 'queued', waitingFor: ['B', 'C'] })
+    expect(coordinator.view(requester).queued[0]?.paths).toEqual([path.join(ws, 'src/alpha'), path.join(ws, 'src/beta')])
+    coordinator.release('B')
+    coordinator.release('C')
+    expect(coordinator.view(requester).region).toEqual(expect.arrayContaining([path.join(ws, 'src/alpha'), path.join(ws, 'src/beta')]))
+    expect(coordinator.view(requester).queued).toEqual([])
+  })
+
+  it('keeps the original wait age through a retry, a free addition and an invalid request', () => {
+    const requester = ticket('A', ['docs'])
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, clock } = harness([requester, holder])
+    coordinator.admit(requester); coordinator.admit(holder)
+    coordinator.request(requester, ['src'])
+    const since = coordinator.view(requester).queued[0]?.since
+    clock.now += 60_000
+    coordinator.request(requester, ['src', 'src'])
+    expect(coordinator.view(requester).queued).toMatchObject([{ paths: [path.join(ws, 'src')], since }])
+    expect(coordinator.request(requester, ['tests'])).toMatchObject({ state: 'queued', granted: [path.join(ws, 'tests')] })
+    expect(coordinator.request(requester, ['../outside'])).toMatchObject({ state: 'refused' })
+    expect(coordinator.view(requester).queued).toMatchObject([{ paths: [path.join(ws, 'src')], since }])
+  })
+
+  it('does not report already held paths as newly granted on a replay', () => {
+    const requester = ticket('A', ['docs'])
+    const { coordinator } = harness([requester])
+    coordinator.admit(requester)
+    const since = coordinator.snapshot()[0]?.holders[0]?.since
+    expect(coordinator.request(requester, ['tests', 'tests']).granted).toEqual([path.join(ws, 'tests')])
+    expect(coordinator.request(requester, ['tests'])).toMatchObject({ state: 'granted', granted: [] })
+    expect(coordinator.snapshot()[0]?.holders).toMatchObject([{ paths: [path.join(ws, 'docs'), path.join(ws, 'tests')], since }])
   })
 })
 

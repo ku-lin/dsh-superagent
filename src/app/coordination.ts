@@ -228,15 +228,26 @@ export class WorkspaceCoordinator {
     if (!normalized.length) {
       return { state: 'refused', granted: [], withheld: invalid, waitingFor: [], reason: 'nothing to request' }
     }
-    const { grant, withheld } = division(normalized, ticket.id, this.claimsOf(space))
+    // Requests add to the outstanding demand. Retrying or asking for a second path must not silently
+    // cancel an earlier queued path, and a replay must not restart the wait's age.
+    const previous = space.demands.get(ticket.id)
+    const pending = previous?.state === 'queued' ? previous : undefined
+    const wanted = [...new Set([...(pending?.paths ?? []), ...normalized])]
+    const divided = division(wanted, ticket.id, this.claimsOf(space))
+    const held = this.regionOf(space, ticket.id)
+    const grant = divided.grant.filter(item => !held.includes(item))
+    const withheld = divided.withheld
     if (grant.length) this.hold(space, ticket, grant)
-    if (!withheld.length) return { state: 'granted', granted: grant, withheld: invalid, waitingFor: [] }
+    if (!withheld.length) {
+      space.demands.delete(ticket.id)
+      return { state: 'granted', granted: grant, withheld: invalid, waitingFor: [] }
+    }
     const waitingFor = waitedOn(withheld)
     const holders = this.prioritiesIn(space, waitingFor)
     const older = waitingFor.every(id => { const held = holders.get(id); return held !== undefined && mayWait(priorityOf(ticket), held) })
     const conflicts = [...withheld, ...invalid]
     if (older) {
-      space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: this.now(), waitingFor, state: 'queued' })
+      space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: pending?.since ?? this.now(), waitingFor, state: 'queued' })
       this.host.notify?.(`queued:${ticket.id}`, `${ticket.id} queued for ${this.describe(space, withheld)}`)
       return { state: 'queued', granted: grant, withheld: conflicts, waitingFor }
     }
