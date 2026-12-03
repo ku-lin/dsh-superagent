@@ -43,6 +43,10 @@ Five states, each carrying a shape as well as a colour: running (ring), waiting 
 
 A row says **ready** only when the read carried dependency edges at all; when it did not, the pane states that the order is by status and no row claims to be unblocked. An edge that was not read is unknown, not absent.
 
+The task aside used to keep a second, separate list of the same rows. It no longer does: the aside *is* the board now. Its project filter and "show finished" switch narrow the rows handed to it, and the two drawings stand where the grouped list stood; a row's press still copies its identifier (or the conversation link when the rail named one), and the collapse tab keeps counting what it counts. One arrangement of the work, drawn twice from one reading — not a list beside a board.
+
+The rail publishes the `blocks` relations it was actually given, keyed by identifier: a row whose relations were not supplied ships empty edges, which is a statement about what was read, not a claim that nothing precedes it. The pane's client-side reader is what turns an unread row into `relationsUnread`, so "we could not look" never becomes "there is nothing there".
+
 ## Settings groups
 
 - **Sources:** one card per Source with its switch, fields and verified account facts. GitHub also offers receive-all switches for new Issues, pull requests, comments and default-branch CI. Polling and read limits are under Advanced.
