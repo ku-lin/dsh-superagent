@@ -484,6 +484,61 @@ describe('coordination notices', () => {
     expect(notices[0]?.split(': B is')[0]).not.toBe(notices[1]?.split(': B is')[0])
   })
 
+  it('resets a conflict notice after admission becomes unprotected', () => {
+    const holder = ticket('A', ['src'])
+    const parked = ticket('B', ['src'])
+    const { coordinator, stored, notices } = harness([holder, parked])
+    coordinator.admit(holder)
+    coordinator.admit(parked)
+    stored.set('B', ticket('B', []))
+    expect(coordinator.admit(parked).kind).toBe('unprotected')
+    stored.set('B', parked)
+    coordinator.admit(parked)
+    expect(notices).toHaveLength(2)
+    expect(notices[1]).not.toEqual(notices[0])
+  })
+
+  it('drops an undelivered parked notice when admission no longer declares paths', () => {
+    const holder = ticket('A', ['src'])
+    const parked = ticket('B', ['src'])
+    let fail = true
+    const { coordinator, stored, notices } = harness([holder, parked], [], () => {
+      if (fail) throw new Error('notice queue unavailable')
+    })
+    coordinator.admit(holder)
+    coordinator.admit(parked)
+    stored.set('B', ticket('B', []))
+    fail = false
+    coordinator.admit(parked)
+    expect(notices).toEqual([])
+  })
+
+  it('deduplicates repeated partial admissions and refused requests', () => {
+    const holder = ticket('A', ['src'])
+    const partial = ticket('B', ['src', 'docs'], { createdAt: '2026-11-30T00:00:01Z' })
+    const { coordinator, notices } = harness([holder, partial])
+    coordinator.admit(holder)
+    for (let retry = 0; retry < 20; retry++) coordinator.admit(partial)
+    expect(notices).toHaveLength(1)
+    for (let retry = 0; retry < 20; retry++) coordinator.request(partial, ['src'])
+    expect(notices).toHaveLength(2)
+    expect(notices[1]).toMatch(/^refused:B:/)
+  })
+
+  it('detects a changed holder beyond the four names shown in a notice', () => {
+    const holders = ['A', 'B', 'C', 'D', 'E'].map(id => ticket(id, [`src/${id}`]))
+    const parked = ticket('Z', ['src'])
+    const replacement = ticket('F', ['src/F'])
+    const { coordinator, notices } = harness([...holders, parked, replacement])
+    for (const holder of holders) coordinator.admit(holder)
+    coordinator.admit(parked)
+    coordinator.release('E')
+    coordinator.admit(replacement)
+    coordinator.admit(parked)
+    expect(notices).toHaveLength(2)
+    expect(notices[1]).toContain('and 1 more')
+  })
+
   it('deduplicates queued requests but gives a later identical wait a fresh delivery identity', () => {
     const requester = ticket('A', ['docs'])
     const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })

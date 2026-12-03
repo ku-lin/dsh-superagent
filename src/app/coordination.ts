@@ -121,7 +121,7 @@ export interface WriteCandidate {
 
 interface Held { readonly claim: Claim; readonly strength: Strength; readonly createdAt: string; readonly title: string }
 interface Demand { paths: string[]; since: number; waitingFor: string[]; state: 'queued' | 'refused'; reason?: string }
-interface CoordinationNotice { key: string; kind: string; text: string; delivered: boolean }
+interface CoordinationNotice { key: string; kind: string; text: string; fingerprint: string; delivered: boolean }
 interface Space {
   readonly key: string
   readonly root: string
@@ -196,13 +196,16 @@ export class WorkspaceCoordinator {
     const all = [...invalid, ...withheld]
     space.withheld.set(ticket.id, all)
     if (paths.length && grant.length === 0) {
-      this.notify(space, ticket.id, 'parked', `${ticket.id} is parked: ${this.describe(space, all)}`)
+      this.notify(space, ticket.id, 'parked', `${ticket.id} is parked: ${this.describe(space, all)}`, all)
       return { kind: 'parked', region: [], withheld: all }
     }
-    if (!paths.length) return { kind: 'unprotected', region: [], withheld: all }
+    if (!paths.length) {
+      space.notices.delete(ticket.id)
+      return { kind: 'unprotected', region: [], withheld: all }
+    }
     this.hold(space, ticket, grant)
     this.promote(space)
-    if (all.length) this.notify(space, ticket.id, 'partial', `${ticket.id} starts without ${this.describe(space, all)}`)
+    if (all.length) this.notify(space, ticket.id, 'partial', `${ticket.id} starts without ${this.describe(space, all)}`, all)
     else space.notices.delete(ticket.id)
     return { kind: 'granted', region: this.regionOf(space, ticket.id), withheld: all }
   }
@@ -265,13 +268,13 @@ export class WorkspaceCoordinator {
     const conflicts = [...withheld, ...invalid]
     if (older) {
       space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: pending?.since ?? this.now(), waitingFor, state: 'queued' })
-      this.notify(space, ticket.id, 'queued', `${ticket.id} queued for ${this.describe(space, withheld)}`)
+      this.notify(space, ticket.id, 'queued', `${ticket.id} queued for ${this.describe(space, withheld)}`, withheld)
       return { state: 'queued', granted: grant, withheld: conflicts, waitingFor }
     }
     space.demands.set(ticket.id, { paths: [...new Set(withheld.map(item => item.path))], since: this.now(), waitingFor, state: 'refused' })
     this.breakCycles(space)
     const reason = `Wait-die: ${this.describe(space, withheld)} is held by an older ticket. Do not wait for it; report blocked if you need it now.`
-    this.notify(space, ticket.id, 'refused', `${ticket.id} was refused ${this.describe(space, withheld)}`)
+    this.notify(space, ticket.id, 'refused', `${ticket.id} was refused ${this.describe(space, withheld)}`, withheld)
     return { state: 'refused', granted: grant, withheld: conflicts, waitingFor, reason }
   }
 
@@ -391,11 +394,14 @@ export class WorkspaceCoordinator {
   }
 
   /** Keep one notice per ticket's current transition; a failed delivery retries the same identity. */
-  private notify(space: Space, ticketId: string, kind: string, text: string): void {
+  private notify(space: Space, ticketId: string, kind: string, text: string, withheld?: readonly Withheld[]): void {
+    const fingerprint = withheld === undefined ? text : JSON.stringify(withheld.map(item => JSON.stringify([
+      item.path, item.ticket, item.holderPath, item.reason ?? '', this.titleOf(item.ticket),
+    ])).sort())
     const previous = space.notices.get(ticketId)
-    if (previous?.kind === kind && previous.text === text) return
+    if (previous?.kind === kind && previous.fingerprint === fingerprint) return
     space.notices.set(ticketId, { key: `${kind}:${ticketId}:${this.notificationId}:${++this.notificationSequence}`,
-      kind, text, delivered: false })
+      kind, text, fingerprint, delivered: false })
   }
 
   private flushNotifications(): void {
@@ -552,7 +558,7 @@ export class WorkspaceCoordinator {
         if (!demand.waitingFor.every(id => { const held = holders.get(id); return held !== undefined && mayWait(priorityOf(ticket), held) })) {
           demand.state = 'refused'
           demand.reason = 'Wait-die: the remaining region is held by an older ticket. Report blocked instead of waiting.'
-          this.notify(space, ticketId, 'refused', `${ticketId} was refused ${this.describe(space, withheld)}`)
+          this.notify(space, ticketId, 'refused', `${ticketId} was refused ${this.describe(space, withheld)}`, withheld)
         }
         continue
       }
