@@ -195,6 +195,20 @@ describe('runtime expansion and wait-die', () => {
     expect(coordinator.snapshot()).toMatchObject([{ holders: [{ ticket: 'A', paths: expect.arrayContaining([path.join(ws, 'src/panel')]) }], demands: [] }])
   })
 
+  it('refuses a mixed-priority multi-holder request without reporting it as queued', () => {
+    const olderHolder = ticket('A', ['src/alpha'], { createdAt: '2026-11-30T00:00:01Z' })
+    const requester = ticket('B', ['docs/current.md'], { createdAt: '2026-11-30T00:00:02Z' })
+    const youngerHolder = ticket('C', ['src/beta'], { createdAt: '2026-11-30T00:00:03Z' })
+    const { coordinator } = harness([olderHolder, requester, youngerHolder])
+    coordinator.admit(olderHolder); coordinator.admit(requester); coordinator.admit(youngerHolder)
+
+    const result = coordinator.request(requester, ['docs/next.md', 'src'])
+    expect(result).toMatchObject({ state: 'refused', granted: [path.join(ws, 'docs/next.md')], waitingFor: ['A', 'C'] })
+    expect(result.withheld.map(item => item.ticket)).toEqual(['A', 'C'])
+    expect(coordinator.view(requester).queued).toEqual([])
+    expect(coordinator.snapshot()[0]?.demands).toMatchObject([{ ticket: 'B', waitingFor: ['A', 'C'], state: 'refused' }])
+  })
+
   it('refuses a younger requester at once rather than letting it wait into a cycle', () => {
     const older = ticket('A', ['src/core'], { createdAt: '2026-11-30T00:00:01Z' })
     const younger = ticket('B', ['src/panel'], { createdAt: '2026-11-30T00:00:02Z' })

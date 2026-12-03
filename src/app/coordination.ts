@@ -252,7 +252,7 @@ export class WorkspaceCoordinator {
         title: this.titleOf(item.ticket), holderPath: item.holderPath, ...item.reason === undefined ? {} : { reason: item.reason } })),
       holders: [...space.holders.entries()].filter(([id]) => id !== ticket.id).map(([id, held]) =>
         ({ ticket: id, title: held.title, session: held.claim.owner, paths: [...held.claim.paths], since: held.claim.at, strength: held.strength })),
-      queued: [...space.demands.entries()].filter(([id]) => id === ticket.id).map(([, demand]) =>
+      queued: [...space.demands.entries()].filter(([id, demand]) => id === ticket.id && demand.state === 'queued').map(([, demand]) =>
         ({ paths: [...demand.paths], waitingFor: [...demand.waitingFor], since: new Date(demand.since).toISOString() })) }
   }
 
