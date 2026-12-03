@@ -83,6 +83,12 @@ export interface FailureInput {
   readonly sessionId?: string
   readonly assignmentId?: string
   readonly exitCode?: number
+  /** Target the Router that dispatched this worker; omission keeps the primary Router. */
+  readonly routerId?: string
+  /** A Router's own terminal failure must be recorded without starting another turn on that Router. */
+  readonly notifyRouter?: boolean
+  /** Exact terminal turn/handoff identity; distinct failures on one session must not suppress each other. */
+  readonly dedupeKey?: string
 }
 
 /** The Router message a failure produces, as JSON text the Router reads like any other worker report. */
@@ -99,7 +105,7 @@ export function failureRelay(record: FailureRecord): string {
 export interface FailureHost {
   readonly store: Pick<Store, 'get' | 'set' | 'atomic'>
   /** Queues one message for the Router conversation; a stopped Router holds it in the durable queue. */
-  routerMessage(requestId: string, text: string): void
+  routerMessage(requestId: string, text: string, routerId?: string): void
   /** Announces a new record to every live panel; a host without a stream simply has none. */
   publish?(record: FailureRecord): void
 }
@@ -129,14 +135,14 @@ export class FailureLog {
    */
   record(input: FailureInput): FailureRecord | undefined {
     const detail = oneLine(input.detail)
-    const dedupe = `${input.ticketId ?? ''}|${input.sessionId ?? ''}|${input.kind}`
+    const dedupe = `${input.ticketId ?? ''}|${input.sessionId ?? ''}|${input.kind}|${input.dedupeKey ?? ''}`
     const at = this.now()
     const previous = this.seen.get(dedupe)
     if (previous !== undefined && at - previous < FAILURE_DEDUPE_MS) return undefined
     // Prune the window so a long-lived process does not grow one entry per incident for ever.
     for (const [name, when] of this.seen) if (at - when >= FAILURE_DEDUPE_MS) this.seen.delete(name)
     this.seen.set(dedupe, at)
-    const record: FailureRecord = { id: key('failure', input.ticketId ?? '', input.sessionId ?? '', input.kind, detail, String(at)),
+    const record: FailureRecord = { id: key('failure', input.ticketId ?? '', input.sessionId ?? '', input.kind, detail, String(at), input.dedupeKey ?? ''),
       at: new Date(at).toISOString(), kind: input.kind, source: input.source, detail,
       ...input.ticketId === undefined ? {} : { ticketId: input.ticketId },
       ...input.sessionId === undefined ? {} : { sessionId: input.sessionId },
@@ -147,7 +153,10 @@ export class FailureLog {
     // caller whose ticket write rolls back leaves neither the record nor the alert behind.
     store.atomic(() => {
       store.set(KV.runtime.failures, [...this.list(), record].slice(-FAILURE_LIMIT))
-      this.host.routerMessage(`failure:${record.id}`, failureRelay(record))
+      if (input.notifyRouter !== false) {
+        if (input.routerId === undefined) this.host.routerMessage(`failure:${record.id}`, failureRelay(record))
+        else this.host.routerMessage(`failure:${record.id}`, failureRelay(record), input.routerId)
+      }
     })
     this.host.publish?.(record)
     return record

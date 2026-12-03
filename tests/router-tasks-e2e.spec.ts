@@ -165,3 +165,45 @@ it('names a task\'s round from the iterator\'s Session binding, over the real ro
   // And still no invented card-to-card edges: three columns, gates between them, zero task dependencies.
   expect(rail.tasks.every(task => task.blocksIds.length === 0)).toBe(true)
 })
+
+it('exercises task create, message and detail routes without inventing a manual conversation binding', async () => {
+  const exchanges: Record<string, unknown>[] = []
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await host.api(method, path, body)
+    exchanges.push({ request: { method, path, ...body === undefined ? {} : { body } }, response })
+    return response
+  }
+  try {
+    const manual = await call('POST', 'tasks', { title: '  Typed task probe  ', projectId: 'manual-project' })
+    expect(manual.status).toBe(200)
+    const manualId = encodeURIComponent(String(manual.body.id))
+    const unbound = await call('GET', `tasks/${manualId}`)
+    expect(unbound.body).not.toHaveProperty('sessionId')
+    expect(unbound.body).not.toHaveProperty('link')
+    expect((await call('POST', `tasks/${manualId}/message`, { text: 'Do not fabricate a session' })).status).toBe(409)
+
+    const created = await host.runTool(host.runtime.masterId, 'orchestrator_worker_create', {
+      request_id: 'task-api-bound-worker', title: 'Bound worker probe', directory: host.directory, text: 'Read the task.' })
+    expect(created.refused).toBeUndefined()
+    const sessionId = String(created.session)
+    const list = await call('GET', 'tasks')
+    const groups = list.body.projects as { id: string; collapsed?: boolean; tasks: { id: string; sessionId?: string; source: string }[] }[]
+    const row = groups.flatMap(group => group.tasks).find(task => task.sessionId === sessionId && task.source === 'router')!
+    expect(row).toBeDefined()
+    expect(groups.find(group => group.id === 'project:manual-project')?.collapsed).toBe(true)
+    const text = 'A unique task API message probe'
+    const sent = await call('POST', `tasks/${encodeURIComponent(row.id)}/message`, { text: `  ${text}  ` })
+    expect(sent).toMatchObject({ status: 200, body: { id: row.id, sessionId, delivery: 'queued' } })
+    expect(host.deliveries.mock.calls.map(([item]) => item).filter(item => item.sessionId === sessionId && item.text === text))
+      .toEqual([expect.objectContaining({ sessionId, text, mode: 'queue' })])
+    const detail = await call('GET', `tasks/${encodeURIComponent(row.id)}`)
+    expect(detail).toMatchObject({ status: 200, body: { id: row.id, origin: 'worker', sessionId, link: `dsh://session/${sessionId}` } })
+  } finally {
+    mkdirSync(join(process.cwd(), '.artifacts'), { recursive: true })
+    writeFileSync(join(process.cwd(), '.artifacts', 'router-tasks-api-runtime.json'), JSON.stringify({
+      at: new Date().toISOString(), scope: 'Real Runtime, SQLite Store, tools and HTTP handler; native Agent/controller/persistence are fixture doubles; no listening Web host',
+      limitation: 'Manual tasks have no session binding API. The successful message/link path belongs to a genuinely published worker, not the manual task.',
+      exchanges,
+    }, null, 2) + '\n')
+  }
+})

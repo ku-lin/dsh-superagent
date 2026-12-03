@@ -14,6 +14,7 @@ import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { exitCodeOf, type FailureKind, type FailureLog } from '../app/failures.ts'
+import { transientTurnError, requestRetried } from '../app/turn-recovery.ts'
 import type { StreamTopic } from '../app/stream.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import { WorkspaceCoordinator, type Admission } from '../app/coordination.ts'
@@ -81,18 +82,8 @@ const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ?
  * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
  */
 class PrepareFailed extends Error {}
-const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
-  'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b'].join('|'), 'i')
-/**
- * True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
- * connection that was refused, reset, timed out, or could not resolve its host.
- */
-export function transient(error: unknown): boolean {
-  const status = (error as { status?: unknown } | undefined)?.status
-  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
-  const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
-  return PASSING.test(text)
-}
+/** Classify launch/legacy errors by structured failure facts before considering transport symptoms. */
+export const transient = transientTurnError
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
@@ -853,13 +844,21 @@ export class DshExecutor implements Executor {
     this.disposers.push(ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/end') {
         if (event.data.reason.kind !== 'error' || this.host.closing()) return
-        const ticketId = this.host.store.tickets.open().find(ticket => executionSessionId(ticket) === session.id)?.id
-        if (ticketId === undefined) return
+        const ticket = this.host.store.tickets.open().find(ticket => executionSessionId(ticket) === session.id)
+        if (!ticket || ticket.execution?.borrowedSession && !this.borrowedClaims.has(ticket.id)) return
+        // Capture ownership at the error boundary: the following idle event clears a borrowed claim.
+        const ticketId = ticket.id
+        const failedAssignment = runningAssignment(ticket)?.id
+        if (failedAssignment === undefined) return
         const failure = event.data.reason.error
         void this.background(Promise.resolve().then(() => {
-          this.host.failures.record({ kind: 'turn-error', source: 'session',
-            detail: `${failure.message}${failure.code ? ` (${failure.code})` : ''} — turn ${event.data.turn} of ${session.id} ended in error`,
-            ticketId, sessionId: session.id })
+          // Native order is agent/error then turn/end. The first path already records its failed report;
+          // only a turn/end without that report needs this fallback alert.
+          const current = this.host.store.tickets.get(ticketId)
+          const assignment = current && runningAssignment(current)
+          if (!current || !liveTicket(current) || assignment?.id !== failedAssignment
+            || assignment.report?.state === 'failed' || this.resuming.has(assignment.id)) return
+          this.failed(ticketId, `${failure.message}${failure.code ? ` (${failure.code})` : ''} — turn ${event.data.turn} of ${session.id} ended in error`, 'turn-error')
           this.host.stream?.('tickets')
         }))
         return
@@ -894,12 +893,16 @@ export class DshExecutor implements Executor {
         if (read.length) this.host.engine.inputsRead(ticketId, read)
       }))
     }))
-    this.disposers.push(ctx.on('agent/error', ({ agent, error }) => {
+    this.disposers.push(ctx.on('agent/error', ({ agent, error, turn, step }) => {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()
         || (ticket.execution?.borrowedSession && !this.borrowedClaims.has(ticket.id))) return
-      if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+      // A native model failure has finished the request-recovery waterfall already. Opening another turn here
+      // would multiply its budget and could wake work after a person cancelled a backoff.
+      const modelFailure = typeof error === 'object' && error !== null && 'failure' in error
+      const retried = requestRetried(agent.session.snapshotEvents(), turn, step)
+      if (!modelFailure && !retried && this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
       // A failure no retry covers: the kind follows the error, and the session is the one that raised it.
       const code = exitCodeOf(error)
       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error),

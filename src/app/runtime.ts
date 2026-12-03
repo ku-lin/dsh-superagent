@@ -23,7 +23,7 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, executionSessionId, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -32,6 +32,7 @@ import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { FailureLog } from './failures.ts'
+import { TurnRecovery, recoveryRunOf } from './turn-recovery.ts'
 import { StreamHub, type StreamTopic } from './stream.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, registerLockWaitHttp, registerStream, type HttpHost } from './http.ts'
@@ -259,6 +260,7 @@ export class Runtime extends Service implements SourceHost {
    * Set once the database is open; a host waiting for another process's lock has no log to write.
    */
   readonly failures!: FailureLog
+  private readonly turnRecovery!: TurnRecovery
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
@@ -445,8 +447,31 @@ export class Runtime extends Service implements SourceHost {
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : [...mainTools(this.toolHost, agent), ...roundTools(store, agent)] })
       // The failure log exists before the executor, which records into it, and pushes each record to every open panel.
       const stream = this.stream
-      this.failures = new FailureLog({ store, routerMessage: (id, text) => { sessions.routerMessage(id, text) },
+      this.failures = new FailureLog({ store, routerMessage: (id, text, routerId) => { sessions.routerMessage(id, text, routerId) },
         publish: record => { stream.publish('failures', record) } })
+      this.turnRecovery = new TurnRecovery({ store, lifetime: this.lifetime,
+        target: sessionId => {
+          if (sessionId === runtime.masterId) return { key: sessionId, role: 'router' }
+          if (routers.list().some(router => router.sessionId === sessionId))
+            return { key: sessionId, role: 'router', routerId: runtime.masterId }
+          const ticket = store.tickets.open().find(item => executionSessionId(item) === sessionId)
+          if (ticket) return { key: ticket.assignments.at(-1)?.id ?? ticket.id, role: 'ticket' }
+          const runs = runtime.watchdog?.list().filter(item => item.run.sessionId === sessionId).map(item => item.run) ?? []
+          const events = ctx.agents.get(sessionId as SessionId)?.session.snapshotEvents() ?? []
+          const watched = recoveryRunOf(runs, events)
+          const task = routerTasks.read().find(item => item.source === 'worker' && item.sessionId === sessionId)
+          if (!watched && (!task || runs.length > 0)) return undefined
+          return { key: watched?.id ?? task!.id, role: 'worker', routerId: watched?.routerId ?? runtime.masterId }
+        },
+        blocked: target => this.paused() || target.role !== 'ticket' && routerStopped(store), closing: () => this.closing(),
+        failed: (sessionId, target, detail, eventId) => {
+          store.atomic(() => {
+            this.failures.record({ kind: 'turn-error', source: 'session', sessionId, detail, dedupeKey: eventId,
+              notifyRouter: target.role === 'worker' || sessionId !== runtime.masterId,
+              ...target.routerId === undefined ? {} : { routerId: target.routerId } })
+            if (target.role === 'worker') routerTasks.touchSession(sessionId, 'blocked')
+          })
+        } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -512,13 +537,28 @@ export class Runtime extends Service implements SourceHost {
       const watchdog = this.watchdog = new WorkerWatchdog({
         store,
         observe: async run => {
+          // A terminal model error has already returned to its Router. The idle watchdog must not spend a second
+          // recovery budget on it; a newly started turn clears this hold through the native session event.
+          const live = ctx.agents.get(run.sessionId as SessionId)
+          if (live) this.turnRecovery.restore(run.sessionId, live.session.snapshotEvents())
+          if (live && this.turnRecovery.terminal(run.sessionId)) return { state: 'unknown' }
           const seen: Probed = await probeAgent({ context: ctx }, run, watchOptions(store.settings()).probeTimeoutMs)
+          const agent = ctx.agents.get(run.sessionId as SessionId)
+          if (agent) this.turnRecovery.restore(run.sessionId, agent.session.snapshotEvents())
+          if (this.turnRecovery.terminal(run.sessionId)) return { state: 'unknown' }
           return { state: seen.state, ...seen.activeBackground === undefined ? {} : { activeBackground: seen.activeBackground },
             ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
             ...seen.answer === undefined ? {} : { answer: seen.answer },
             ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
         },
-        send: (run, id, text) => sessions.prompt(run.sessionId, id, text, 'queue'),
+        send: (run, id, text) => sessions.prompt(run.sessionId, id, text, 'queue', () => {
+          const agent = ctx.agents.get(run.sessionId as SessionId)
+          if (agent) this.turnRecovery.restore(run.sessionId, agent.session.snapshotEvents())
+          const runs = this.watchdog?.list().filter(item => item.run.sessionId === run.sessionId).map(item => item.run) ?? []
+          const owner = recoveryRunOf(runs, agent?.session.snapshotEvents() ?? [])
+          if (this.closing() || this.paused() || routerStopped(store) || this.turnRecovery.terminal(run.sessionId)
+            || owner === undefined || owner.id !== run.id) throw new Error('Worker recovery is held or belongs to another hand-off')
+        }),
         notify: (run, name, text) => {
           sessions.routerMessage(name,
             name.startsWith('worker-answer:') ? text : JSON.stringify({ kind: 'worker_stalled', ...watchedRun(run), detail: text }), run.routerId)
@@ -572,10 +612,14 @@ export class Runtime extends Service implements SourceHost {
          * over, which is what makes the run's identity stable: the same hand-off replayed keeps the same id, so the
          * watchdog's durable record is the same record rather than a second one.
          */
+        watchCompleted: (sessionId, routerId, from) => { watchdog.complete(key(routerId, sessionId, String(from))) },
         watch: (sessionId, routerId, title, from, over) => {
           watchdog.track({ id: key(routerId, sessionId, String(from)), sessionId, routerId, title, from, startedAt: Date.now(),
             ...over?.ticketId === undefined ? {} : { ticketId: over.ticketId },
+            ...over?.messageId === undefined ? {} : { messageId: over.messageId },
             ...over?.expectsAnswer === undefined ? {} : { expectsAnswer: over.expectsAnswer } })
+          const agent = ctx.agents.get(sessionId as SessionId)
+          if (agent) this.turnRecovery.restore(sessionId, agent.session.snapshotEvents())
         } }
       this.ready = this.initialize()
     } catch (error) {
@@ -735,6 +779,8 @@ export class Runtime extends Service implements SourceHost {
     this.disposers.push(registerLockWaitHttp(this.ctx, { refusal, machine: this.machine, health: () => this.health }))
   }
   private async initialize(): Promise<void> {
+    this.disposers.push(this.ctx.on('agent/request-error', (payload, next) => this.turnRecovery.recover(payload, next)))
+    this.disposers.push(this.ctx.on('session/event', (session, event) => this.turnRecovery.observe(session.id, event)))
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     // The live channel is its own route: a host that refuses it (or a test's web-server double) loses only push
@@ -958,6 +1004,7 @@ export class Runtime extends Service implements SourceHost {
     if (this.lockWait) { for (const dispose of this.disposers.reverse()) dispose(); return }
     const passes = this.needs(this.passes).stop(); this.stopped.abort()
     try {
+      await this.turnRecovery?.dispose()
       // The patrol's timer goes first and a tick in flight is waited for: it writes the store and closes
       // nothing itself, but a tick still running while the database closed underneath it would throw.
       await this.patrol?.dispose()

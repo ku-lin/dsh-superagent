@@ -17,6 +17,8 @@ export const WATCH_DEFAULTS: WatchOptions = {
 export interface WatchRun {
   id: string; sessionId: string; routerId: string; title: string; from: number; startedAt: number
   ticketId?: string; assignmentId?: string
+  /** The actual dispatched inbox message, used to distinguish queued hand-offs from consumed work. */
+  messageId?: string
   /**
    * Whether the Router is actually waiting for an answer. A message whose answer came back inline, or a note that asks
    * nothing of the worker, has no answer that could be late — watching it would manufacture a stall out of a question
@@ -121,6 +123,18 @@ export class WorkerWatchdog {
       const record = this.host.store.get(name as Key<WatchRecord>)
       return record ? [{ ...record, run: { ...record.run }, history: record.history.map(item => ({ ...item })),
         pending: record.pending && { ...record.pending } }] : []
+    })
+  }
+
+  /** Retire a hand-off whose completed answer was already returned inline by its dispatch tool. */
+  complete(id: string): void {
+    this.host.store.atomic(() => {
+      const record = this.host.store.get(records(id))
+      if (!record || terminal(record.state)) return
+      delete record.pending
+      delete record.awaitingAnswer
+      this.transition(record, 'completed', 'Completed answer returned inline to the dispatching Router')
+      this.host.store.set(records(id), record)
     })
   }
 

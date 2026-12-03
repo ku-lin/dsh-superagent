@@ -16,6 +16,7 @@ import { readResource, type MainResourceHost, type ResourceHost } from '../resou
 import { ControlError, type Control } from '../control.ts'
 import { ROLE_CARD_IDS } from '../role-cards.ts'
 import { sessionLink } from '../session-link.ts'
+import { messageId } from '../delivery.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
@@ -50,7 +51,9 @@ export interface MainToolsHost {
    * Records that this Router handed a conversation work and now waits on it, so the watchdog can find it if the answer
    * never comes back. Registering is idempotent per `id`; a host without a watchdog simply has nothing to record.
    */
-  watch(sessionId: string, routerId: string, title: string, from: number, over?: { ticketId?: string; expectsAnswer?: boolean }): void
+  watch(sessionId: string, routerId: string, title: string, from: number, over?: { ticketId?: string; expectsAnswer?: boolean; messageId?: string }): void
+  /** The answer was returned inline, so no asynchronous answer should wake the Router again. */
+  watchCompleted?(sessionId: string, routerId: string, from: number): void
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -200,8 +203,13 @@ async function resolveWorker(host: MainToolsHost, agent: Agent, title: string | 
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 /** The answer a conversation produced after `from`, as its last assistant text; empty when it has not answered yet. */
 function answerAfter(agent: Agent, from: number): string {
-  const last = agent.session.snapshotEvents().slice(from).filter(event => event.type === 'assistant/message').at(-1)
-  return last?.type === 'assistant/message'
+  const events = agent.session.snapshotEvents().slice(from)
+  const ended = events.filter(event => event.type === 'turn/end').at(-1)
+  // Native turns record why they stopped. A partial answer before an error/cancellation is not a worker result.
+  if (ended?.type === 'turn/end' && ended.data.reason.kind !== 'completed') return ''
+  const last = events.filter(event => event.type === 'assistant/message').at(-1)
+  return last?.type === 'assistant/message' && !last.data.interrupted
+    && !last.data.message.content.some(block => block.type === 'tool-call')
     ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
 }
 /**
@@ -288,7 +296,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           // `answerLater` below never resolves: its promise is tied to this tool call's signal, so a turn that ends
           // elsewhere abandons the wait silently. The watchdog's own probe is what notices afterwards.
           // Registration is idempotent and also repairs the crash window after delivery is persisted.
-          host.watch(worker.id, agent.id, args.title, from)
+          host.watch(worker.id, agent.id, args.title, from, {
+            messageId: messageId(key(key('direct-worker-input', key(agent.id, args.request_id)))) })
           if (!replayed) void answerLater(host, agent, worker, from, args.title, signal).catch(error =>
             host.context.logger.warn('Worker answer relay failed: %s', String(error)))
           return { session: worker.id, title: args.title, link: sessionLink(worker.id, args.title), delivered: true, replayed }
@@ -481,7 +490,11 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         // A message id must be unique per delivery: two messages sent in the same millisecond are still two messages, and a
         // shared id would make the second look like a retry of the first and be dropped. `prompt` is still idempotent for a
         // genuine retry, because a retry re-sends the same call with the same id rather than minting a new one.
-        await host.sessions.prompt(sessionId, key('router-message', agent.id, randomUUID()), args.text, 'queue')
+        const requestId = key('router-message', agent.id, randomUUID())
+        const dispatched = messageId(key(requestId))
+        // Register ownership before delivery: a very fast failed turn must already have somewhere to report.
+        host.watch(sessionId, agent.id, title, from, { expectsAnswer: true, messageId: dispatched })
+        await host.sessions.prompt(sessionId, requestId, args.text, 'queue')
         // The Router published this task; a message to its conversation marks the row active on the workbench.
         host.routerTasks?.touchSession(sessionId)
         // The Router does not sit on a timer: by default it hands the message over and the answer comes back to this
@@ -490,14 +503,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (args.wait_seconds === 0) {
           // The same hand-off, and the same hole: the answer is awaited on this call's signal, so nothing would notice it
           // never arriving. `expectsAnswer` is false only for a message the caller waited out inline, which answered here.
-          host.watch(sessionId, agent.id, title, from, { expectsAnswer: true })
           void answerLater(host, agent, worker, from, title, signal)
           return { session: sessionId, title, link: sessionLink(sessionId, title), delivered: true, finished: false }
         }
         const finished = await untilIdle(worker, args.wait_seconds * 1000, signal)
         // A wait that timed out is a hand-off still outstanding, so it is watched like one; one that finished answered here.
-        if (!finished) host.watch(sessionId, agent.id, title, from, { expectsAnswer: true })
         const reply = answerAfter(worker, from)
+        if (finished && reply) host.watchCompleted?.(sessionId, agent.id, from)
         return { session: sessionId, title, link: sessionLink(sessionId, title), delivered: true, finished, ...(reply ? { reply } : {}) }
       },
     }),

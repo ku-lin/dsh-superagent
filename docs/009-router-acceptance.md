@@ -248,7 +248,15 @@ node scripts/verify-router-sessions-migrated.mjs   # 只读，不启停任何宿
 
 **验证**：`tsc = 0`；`tests/task-iteration.spec.ts` 7、`tests/task-routes.spec.ts` 5、`tests/router-tasks.spec.ts` 11、`tests/http.spec.ts` 13 全绿。未在 3080 上生效（需其下次自然重启），本地不重启。
 
-**未做**：前端 `app.tsx`/`task-list.tsx` 的「页顶整宽 + 项目折叠 + 点击导航」等 `client.css` 那条线收口后再动；`docs/007` 表行已加但随本批一起提交。
+**端到端验证方式与限制（2026-12-03，隔离实例）**：在独立 `DSH_HOME`、端口 3187 的旁路 Web 宿主上，以真实 HTTP 请求访问 `/orchestrator/api/tasks`，请求带 `Origin` 与 `x-orchestrator-request: 1`。无 Taskboard 时 `GET tasks` 返回 200、`available:true`、`detail` 明示 Router-only；`POST tasks` 建手输任务、`GET tasks/:id` 返回 200，项目分组 `collapsed:true`。挂载 Taskboard 并准备独立项目/任务后，`GET tasks` 仍为 200，Router 与 Taskboard 两路任务分别标 `source: router / taskboard`，两组都出现在项目分组中。逐条请求/响应保存于本地 `.artifacts/router-tasks-http-no-board.json` 与 `.artifacts/router-tasks-http-with-board.json`（验证产物不随仓库发布）。另跑 `pnpm exec vitest run tests/router-tasks-e2e.spec.ts tests/http.spec.ts`：16 项全绿。
+
+**限制**：当前 `POST tasks` 创建的 `manual:<uuid>` 行按设计没有 `sessionId`；实测详情不含 `sessionId`/`dsh://` 链接，随后对该行 `POST tasks/:id/message` 返回 409 `This task has no conversation to message yet`。因此“手输任务 → 给该任务会话补消息 → 详情返回会话与链接”的完整 happy path **目前无法由现有 API 达成**，本次未伪造会话绑定或向 3080 发消息。带真实会话的 Router worker/ticket 流程由自动化 E2E 覆盖，但不是手输任务流。另注意：Router 自有项目组默认折叠；Taskboard 自带项目组当前响应 `collapsed:false`，若验收要求所有项目组（含 Taskboard）都默认折叠，这仍未满足。
+
+**2026-12-03 补验（独立构建、独立 DSH_HOME、随机端口）**：先在旁路原生 Web 宿主 15841 走真实 HTTP：`POST tasks`/`GET tasks/:id` 为 200，手输任务发消息仍为 409；再由仅存在于验证快照中的夹具调用生产 `Sessions.createDirectWorker` 创建原生 worker（未向数据库补写会话绑定），对该行 `POST tasks/:id/message` 为 200/`queued`，`GET tasks/:id` 返回相同 `sessionId` 和 `dsh://session/<id>`。完整请求/响应在本地 `.artifacts/router-tasks-native-http.json`；同一路径的真实 Runtime/Store/HTTP handler 集成记录为 `.artifacts/router-tasks-api-runtime.json`（其中原生 Agent/controller/persistence 是替身，不能冒充 Web 实测）。`queued` 仅证明交给原生队列，不证明模型作答或任务完成。
+
+挂载真实 `@shengsheng/dsh-taskboard` 0.1.9 后，在同一独立 home 的 12720 宿主确认不同项目的两类任务合并并正确标 `source`，另实测同项目混合来源：当前返回两个同 id 的 Router 组、Taskboard 行被遮掉。证据为本地 `.artifacts/router-tasks-board-http.json`；验收保留三项未通过：手输任务没有会话绑定路径、Taskboard 项目组不默认折叠、同项目两来源未正确合并。本次依约不修改 `router-tasks.ts`、`task-list.tsx` 或 `client.css`，不将这些缺口计为通过。
+
+**模型响应失败恢复（2026-12-03）**：`turn-recovery.ts` 在原生 `agent/request-error` waterfall 内先委托宿主；原生已重试的同一请求不再额外开 turn。仅精确匹配旧版 malformed SSE JSON 的可恢复错误，在策略允许时补最多 3 次 15/30/60 秒、可取消的同 step 重试；裸 `PI_AI_ERROR`、鉴权/上下文/额度错误不盲重试，禁用策略保持禁用。补救计数写插件 SQLite KV，不向宿主版本化会话日志写未知必需事件。最终 worker 失败精确回流派发 Router，记录去重包含 hand-off/turn；primary Router 自身失败只留日志和面板记录，不以失败通知自唤醒。人工取消、停机、任务替换与重载后的终态均抑制 watchdog 再开恢复，原生策略的既有次数/always 模式不由此补丁改写。功能经隔离快照测试，未重启/重载 3080。
 
 ## 复验步骤
 
@@ -261,7 +269,7 @@ node scripts/verify-router-sessions-migrated.mjs   # 只读，不启停任何宿
 5. 点击该行，**以页头标题**判断会话是否切换；不要用 `[data-session-id]`，那是 Router 分组自己的行。
 6. 对一个受管 Router 点"归档并刷新"，确认归档成功才切换代际；失败时旧会话与其记录都保留。
 
-## 待办：worker 的工作区归属可配置（AC11）
+## 已收口：worker 的工作区归属可配置（AC11）
 
 **要求**：worker 会话创建时落在哪个工作区，必须可配置，不能是代码里写死的 `process.cwd()` 或"包含工单目录的那个工作区"；当前应指向 `dsh_work_space`。
 
@@ -271,7 +279,7 @@ node scripts/verify-router-sessions-migrated.mjs   # 只读，不启停任何宿
 
 **目标已定**：`S:\share\dsh_work_place`（注册表标题 `dsh_work_place`，44 个会话）。用户口中的 `dsh_work_space` 即此工作区；`dsh_superagent`（`S:\share\dsh_work_place\dsh_superagent`）是另一条要求里专用放「Router 修改与更新对话」的迁移目标，**不是** worker 的去处，两者不混。已核实该目录存在且已登记，无需新建。
 
-**写入路径**：经与管理面板相同的一条严格校验路径写入（`PUT settings/executor`，`revision` 乐观锁，`ExecutorConfigSchema` 解析），相对路径仍被拒（HTTP 400 `Invalid settings: workspace`）。**生产 3080 的配置尚未写入该值**——不改 3080，待宿主自然重启后由使用者在面板确认写入。（2026-11-30 复核：宿主已自然重启，`GET settings` 的 `executor.value.workspace` 仍为空。）
+**写入路径**：经管理面板校验路径写入（`PUT settings/executor`，`revision` 乐观锁，`ExecutorConfigSchema` 解析），相对路径仍被拒（HTTP 400 `Invalid settings: workspace`）。**现状：用户已在 3080 写入 `S:/share/dsh_work_place`（revision 2），并以新建 worker 的 `header.cwd = S:\share\dsh_work_place` 实测确认**；旧的「尚未写入」记录已被后续实测取代。
 
 **实测证据（隔离实例：另端口 3099、独立 DSH_HOME，未动 3080）**：
 
