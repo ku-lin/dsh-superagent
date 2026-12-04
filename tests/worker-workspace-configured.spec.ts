@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { ExecutorConfigSchema, SettingsSchema } from '../src/policy.ts'
+import { latestAssignment, type Ticket } from '../src/core/index.ts'
 import { waitUntil } from './fixtures/async.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
@@ -75,7 +76,7 @@ describe('a worker Session joins the configured Workspace', () => {
   })
 
   it('puts two Tickets in the same configured Workspace, where the legacy rule separated them', async () => {
-    const configured = join(h.directory, 'shared-workers')
+    const configured = join(h.directory, 'out', 'shared-workers')
     saveExecutor({ workspace: configured })
     h.controller.create.mockClear()
     // After startup: the Router registers its own Workspace too, which is not what this case is about.
@@ -192,6 +193,77 @@ describe('an installation that never sets it keeps the legacy placement', () => 
 
     expect(h.workspaceRegistry.create).toHaveBeenCalledTimes(1)
     expect(samePlace(h.workspaceRegistry.create.mock.calls[0]![0], ticket.execution!.directory)).toBe(true)
+  })
+})
+
+describe('claim handoff follows observed worker quiescence', () => {
+  const claim = (ticket: Ticket, paths: string[]) => {
+    const current = h.runtime.store.tickets.get(ticket.id)!
+    const updated = { ...current, mandate: { ...current.mandate, claims: paths } }
+    h.runtime.store.tickets.save(updated)
+    h.runtime.executor.coordination.admit(updated)
+    return updated
+  }
+
+  it('retains an ended worker claim until both its foreground turn and jobs finish', async () => {
+    saveExecutor({ workspace: join(h.directory, 'out', 'shared-claims') })
+    const first = await h.acceptedTicket(feishu('1', '@bot first'))
+    const second = await h.acceptedTicket(feishu('2', '@bot second'))
+    const holder = claim(first.ticket, ['src'])
+    const competitor = claim(second.ticket, ['docs'])
+    const agent = h.agents.get(first.sessionId)!
+    agent.cancel.mockImplementation(() => {})
+    const job = h.jobs.run(first.sessionId)
+    h.jobs.service.kill.mockImplementationOnce(() => 'requested')
+    h.runtime.engine.stopTicket(holder.id)
+    const coordinator = h.runtime.executor.coordination
+    expect(coordinator.request(competitor, ['src']).state).toBe('refused')
+    expect(coordinator.snapshot().flatMap(space => space.holders).some(item => item.ticket === holder.id)).toBe(true)
+    agent.status = 'idle'
+    await Promise.resolve()
+    expect(coordinator.request(competitor, ['src']).state).toBe('refused')
+    h.jobs.end(job, 'killed')
+    await waitUntil(() => !coordinator.snapshot().flatMap(space => space.holders).some(item => item.ticket === holder.id))
+    expect(coordinator.request(competitor, ['src']).state).toBe('granted')
+  })
+
+  it('keeps a live idle worker claim until disposal, then drains its jobs before release', async () => {
+    saveExecutor({ workspace: join(h.directory, 'out', 'shared-idle-claims') })
+    const first = await h.acceptedTicket(feishu('1', '@bot idle'))
+    const holder = claim(first.ticket, ['src'])
+    const coordinator = h.runtime.executor.coordination
+    const agent = h.agents.get(first.sessionId)!
+    agent.status = 'idle'
+    expect(coordinator.view(holder).region).toHaveLength(1)
+    const job = h.jobs.run(first.sessionId)
+    h.jobs.service.kill.mockImplementationOnce(() => 'requested')
+    await h.ctx.parallel('agent/disposed', { agent } as never)
+    expect(coordinator.view(holder).region).toHaveLength(1)
+    h.jobs.end(job, 'killed')
+    await waitUntil(() => coordinator.view(holder).region.length === 0)
+  })
+
+  it('does not let a late disposal of an old Agent release its replacement claim', async () => {
+    saveExecutor({ workspace: join(h.directory, 'out', 'shared-replacement-claims') })
+    const first = await h.acceptedTicket(feishu('1', '@bot replacement'))
+    const holder = claim(first.ticket, ['src'])
+    const agent = h.agents.get(first.sessionId)!
+    const old = { ...agent, status: 'idle' }
+    await h.ctx.parallel('agent/disposed', { agent: old } as never)
+    expect(h.runtime.executor.coordination.view(holder).region).toHaveLength(1)
+    expect(agent.cancel).not.toHaveBeenCalled()
+  })
+
+  it('stops and releases a host-failed assignment without ending its ticket', async () => {
+    saveExecutor({ workspace: join(h.directory, 'out', 'shared-failed-claims') })
+    const first = await h.acceptedTicket(feishu('1', '@bot failing'))
+    const holder = claim(first.ticket, ['src'])
+    const agent = h.agents.get(first.sessionId)!
+    await h.ctx.parallel('agent/error', { agent, error: new Error('terminal fixture failure'), turn: 1, step: 1 } as never)
+    await waitUntil(() => latestAssignment(h.runtime.store.tickets.get(holder.id)!)?.report?.state === 'failed')
+    await waitUntil(() => h.runtime.executor.coordination.view(holder).region.length === 0)
+    expect(h.runtime.store.tickets.get(holder.id)?.ended).toBeUndefined()
+    expect(agent.cancel).toHaveBeenCalled()
   })
 })
 

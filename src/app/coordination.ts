@@ -110,6 +110,8 @@ export interface CoordinationHost {
   now?: () => number
   /** Tells the Router about an allocation it could not make silently; a stopped Router holds it. */
   notify?(key: string, text: string): void
+  /** An ended/released holder still has an observed turn, job or stop in flight. Never release it early. */
+  retaining?(ticketId: string): boolean
 }
 
 /** The call the write guard sees: enough of `ToolExecution` to decide, and nothing that binds us to the host. */
@@ -154,6 +156,8 @@ const priorityOf = (ticket: Ticket): Priority => ({ ticket: ticket.id, createdAt
  */
 export class WorkspaceCoordinator {
   private readonly spaces = new Map<string, Space>()
+  /** Explicitly retired holders stay protected until their host has observed all writers settle. */
+  private readonly retiring = new Set<string>()
   private readonly disposers: Array<() => void> = []
   private readonly now: () => number
   private readonly notificationId = randomUUID()
@@ -189,7 +193,7 @@ export class WorkspaceCoordinator {
     const current = this.host.store.tickets.get(ticket.id)
     const space = this.space(current ?? ticket)
     this.prune(space)
-    if (current === undefined || !liveTicket(current)) return { kind: 'parked', region: [], withheld: [] }
+    if (current === undefined || !liveTicket(current) || this.retiring.has(ticket.id)) return { kind: 'parked', region: [], withheld: [] }
     ticket = current
     const { paths, invalid } = this.wanted(ticket, space)
     const { grant, withheld } = division(paths, ticket.id, this.claimsOf(space))
@@ -214,8 +218,11 @@ export class WorkspaceCoordinator {
   release(ticketId: string): void { this.withNotifications(() => this.releaseTicket(ticketId)) }
 
   private releaseTicket(ticketId: string): void {
+    const retained = this.host.retaining?.(ticketId) === true
+    if (retained) this.retiring.add(ticketId)
+    else this.retiring.delete(ticketId)
     for (const space of this.spaces.values()) {
-      const held = space.holders.delete(ticketId)
+      const held = !retained && space.holders.delete(ticketId)
       space.withheld.delete(ticketId)
       space.demands.delete(ticketId)
       space.notices.delete(ticketId)
@@ -233,7 +240,7 @@ export class WorkspaceCoordinator {
     const current = this.host.store.tickets.get(ticket.id)
     const space = this.space(current ?? ticket)
     this.prune(space)
-    if (current === undefined || !liveTicket(current)) {
+    if (current === undefined || !liveTicket(current) || this.retiring.has(ticket.id)) {
       return { state: 'refused', granted: [], withheld: [], waitingFor: [], reason: 'Ticket is no longer live; request refused.' }
     }
     ticket = current
@@ -316,7 +323,7 @@ export class WorkspaceCoordinator {
     const agent = candidate.agent
     if (agent === undefined) return undefined
     const ticket = this.ticketOf(agent.id)
-    if (ticket !== undefined && !liveTicket(ticket)) return undefined
+    if (ticket !== undefined && !liveTicket(ticket) && !this.host.retaining?.(ticket.id)) return undefined
     // `direct` only when there is no Ticket: a Ticket's Session is always governed through the Ticket.
     const direct = ticket === undefined && this.directWorkerSession(agent.id)
     if (ticket === undefined && !direct) return undefined
@@ -349,6 +356,7 @@ export class WorkspaceCoordinator {
   dispose(): void {
     for (const dispose of this.disposers.reverse()) dispose()
     this.spaces.clear()
+    this.retiring.clear()
   }
 
   /** A one-line note for a worker's assignment: its region, or what it lost. `undefined` when it declared nothing. */
@@ -481,7 +489,11 @@ export class WorkspaceCoordinator {
     const out = new Map<string, Priority>()
     for (const id of ids) {
       const ticket = this.host.store.tickets.get(id)
-      if (space.holders.has(id) && ticket !== undefined && liveTicket(ticket)) out.set(id, priorityOf(ticket))
+      if (space.holders.has(id) && ticket !== undefined && (liveTicket(ticket) || this.host.retaining?.(id))) out.set(id, priorityOf(ticket))
+      else if (this.host.retaining?.(id)) {
+        const held = space.holders.get(id)
+        if (held !== undefined) out.set(id, { ticket: id, strength: held.strength, createdAt: held.createdAt })
+      }
     }
     return out
   }
@@ -526,10 +538,15 @@ export class WorkspaceCoordinator {
 
   /** Reconcile live claims and waits: priorities can change even when no holder has ended. */
   private prune(space: Space): void {
+    for (const id of this.retiring) {
+      if (!this.host.retaining?.(id) && ![...this.spaces.values()].some(item => item.holders.has(id))) this.retiring.delete(id)
+    }
     for (const id of [...space.holders.keys()]) {
       const ticket = this.host.store.tickets.get(id)
-      if (ticket !== undefined && liveTicket(ticket)) continue
+      if (ticket !== undefined && liveTicket(ticket) && !this.retiring.has(id)) continue
+      if (this.host.retaining?.(id)) { space.demands.delete(id); continue }
       space.holders.delete(id); space.withheld.delete(id); space.demands.delete(id)
+      this.retiring.delete(id)
     }
     for (const id of [...space.demands.keys()]) {
       const ticket = this.host.store.tickets.get(id)

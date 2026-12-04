@@ -306,6 +306,8 @@ export class DshExecutor implements Executor {
   private readonly settling = new Map<string, AbortController>()
   /** The stops of tickets' background work that run, by ticket, which a launch or a delivery of the ticket waits for. */
   private readonly stopping = new Map<string, Promise<void>>()
+  /** A failed stop has not proved quiescence; only a successful retry can clear this retention. */
+  private readonly uncertainStops = new Set<string>()
   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
@@ -337,6 +339,7 @@ export class DshExecutor implements Executor {
       // The configured Workspace, or the ticket's own directory: with none configured every ticket keeps
       // its old isolation, and a claim then names a path inside that private directory only.
       workspaceOf: ticket => host.store.settings().executor.workspace.trim() || ticket.execution?.directory || process.cwd(),
+      retaining: ticketId => this.regionBusy(ticketId),
       // A notice rides the same durable queue every other Router message does; a stopped Router holds it.
       notify: (id, text) => { host.effects.enqueue('notice', `coordination:${id}`,
         { value: { coordination: { key: id, text } }, summary: text.slice(0, 160) }) },
@@ -489,6 +492,8 @@ export class DshExecutor implements Executor {
   deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue('delivery', ticket.id, { ticketId: ticket.id }) }
   /** Launches a queued assignment unless its ticket ended or a newer assignment replaced it meanwhile. */
   private async launchQueued({ ticketId, assignmentId }: { ticketId: string; assignmentId: string }): Promise<void> {
+    // A replacement must not inherit claims while the previous assignment can still write.
+    await this.stopped(ticketId)
     const ticket = this.host.store.tickets.get(ticketId)
     // A ticket that ended (or was swept) holds nothing: the next look at its Workspace is the cheapest place
     // to notice, and it keeps a claim from outliving the ticket that owns it.
@@ -629,6 +634,10 @@ export class DshExecutor implements Executor {
         if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
         // Owned workers alone have background processes managed by this executor.
         this.stopWork(ticket.id, reason)
+      } else {
+        const agent = this.host.context.agents.get(sessionId as SessionId)
+        this.track(ticket.id, agent?.whenIdle() ?? Promise.resolve(), true)
+        this.coordination.release(ticket.id)
       }
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
       this.borrowedClaims.delete(ticket.id)
@@ -638,19 +647,46 @@ export class DshExecutor implements Executor {
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (ticket?.execution?.borrowedSession) return
-    this.track(ticketId, stopBackground(this.host.context, workerSessionId(ticketId), reason, keepInbox))
+    const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+    const stop = stopBackground(this.host.context, workerSessionId(ticketId), reason, keepInbox)
+      .then(async () => {
+        await agent?.whenIdle()
+        if (runningJobs(this.host.context, workerSessionId(ticketId)).length) throw new Error('Worker jobs are still stopping')
+      })
+    this.track(ticketId, stop, true)
+    this.coordination.release(ticketId)
+  }
+  /** Ticket completion alone is not proof that its last tool call or process has stopped. */
+  private regionBusy(ticketId: string): boolean {
+    const ticket = this.host.store.tickets.get(ticketId)
+    const sessionId = ticket === undefined ? workerSessionId(ticketId) : executionSessionId(ticket)
+    return this.stopping.has(ticketId) || this.uncertainStops.has(ticketId) || this.launching.has(ticketId)
+      || this.host.context.agents.get(sessionId as SessionId)?.status === 'running'
+      || runningJobs(this.host.context, sessionId).length > 0
   }
   /** A stop of a ticket's background work, which a launch or a delivery of the ticket waits for while it runs. */
-  private track(ticketId: string, stop: Promise<void>): void {
-    const entry: Promise<void> = Promise.all([this.stopping.get(ticketId), stop.catch(() => {})]).then(() => {})
-      .finally(() => { if (this.stopping.get(ticketId) === entry) this.stopping.delete(ticketId) })
+  private track(ticketId: string, stop: Promise<void>, releaseRegion = false): void {
+    const observed = stop.then(() => { if (releaseRegion) this.uncertainStops.delete(ticketId) }, error => {
+      if (releaseRegion) this.uncertainStops.add(ticketId)
+      throw error
+    })
+    const entry: Promise<void> = Promise.all([this.stopping.get(ticketId), observed.catch(() => {})]).then(() => {})
+      .finally(() => {
+        if (this.stopping.get(ticketId) !== entry) return
+        this.stopping.delete(ticketId)
+        if (releaseRegion) this.coordination.release(ticketId)
+      })
     this.stopping.set(ticketId, entry)
     void this.background(stop)
   }
   /** Wait for a stop of the ticket's background work that runs, unless the host stops first. */
   private async stopped(ticketId: string): Promise<void> {
     const stopping = this.stopping.get(ticketId)
-    if (stopping) await until(stopping, this.host.lifetime)
+    if (stopping) {
+      const settled = await until(stopping, this.host.lifetime)
+      if (settled === false) throw new Later('The previous worker stop has not settled')
+    }
+    if (this.uncertainStops.has(ticketId)) throw new Later('The previous worker stop failed; quiescence is unknown')
   }
   /**
    * On a host stop, for a bounded time: stop each loaded worker's background work, keeping its inbox; then end the collecting
@@ -717,6 +753,12 @@ export class DshExecutor implements Executor {
       // report it describes; `FailureLog.record` joins the caller's transaction for exactly this reason.
       this.host.failures.record({ kind, source: 'executor', detail: summary, ticketId,
         sessionId: executionSessionId(updated), ...code === undefined ? {} : { exitCode: code } })
+    })
+    this.host.store.afterCommit(() => {
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (!ticket || ticket.execution?.borrowedSession) return
+      this.host.context.agents.get(executionSessionId(ticket) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
+      this.stopWork(ticketId, 'Worker assignment failed', true)
     })
     this.host.stream?.('tickets')
   }
@@ -914,8 +956,15 @@ export class DshExecutor implements Executor {
     this.disposers.push(ctx.on('agent/disposed', ({ agent }) => {
       if (this.host.closing()) return
       const ticket = this.ticketOf(agent)
-      const assignment = ticket && runningAssignment(ticket)
-      if (!ticket || !assignment || !liveTicket(ticket) || assignment.report) return
+      if (!ticket) return
+      const replacement = this.host.context.agents.get(agent.id)
+      if (replacement !== undefined && replacement !== agent) return
+      // Disposal is observed quiescence of this Agent, not of its background jobs. Drain those
+      // before a still-live waiting/blocked ticket relinquishes its claim; ignore stale old Agents.
+      if (!ticket.execution?.borrowedSession) this.stopWork(ticket.id, 'Worker session disposed', true)
+      else this.coordination.release(ticket.id)
+      const assignment = runningAssignment(ticket)
+      if (!assignment || !liveTicket(ticket) || assignment.report) return
       const status = agent.status
       // A disposed worker that was mid-turn broke; one that was idle was disposed by something other than its work.
       void this.background(Promise.resolve().then(() => {

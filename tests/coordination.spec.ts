@@ -33,7 +33,7 @@ function ticket(id: string, claims: string[] | undefined, options: { createdAt?:
 }
 
 /** The KV records a host would hold: only the direct-worker family is read by the guard. */
-function harness(tickets: Ticket[], directWorkers: string[] = [], notify?: CoordinationHost['notify']) {
+function harness(tickets: Ticket[], directWorkers: string[] = [], notify?: CoordinationHost['notify'], retaining?: CoordinationHost['retaining']) {
   const stored = new Map(tickets.map(item => [item.id, item]))
   const notices: string[] = []
   const clock = { now: Date.parse('2026-11-30T00:10:00Z') }
@@ -44,7 +44,7 @@ function harness(tickets: Ticket[], directWorkers: string[] = [], notify?: Coord
       settings: () => ({ executor: { workspace: ws } }),
       keys: family => [...records.keys()].filter(name => name.startsWith(typeof family === 'string' ? family : family.prefix)),
       get: name => records.get(name) },
-    stateDir, workspaceOf: () => ws, now: () => clock.now,
+    stateDir, workspaceOf: () => ws, now: () => clock.now, retaining,
     notify: (key, text) => { notify?.(key, text); notices.push(`${key}: ${text}`) },
   })
   return { coordinator, stored, notices, records, clock }
@@ -454,6 +454,39 @@ describe('runtime expansion and wait-die', () => {
     const refused = coordinator.request(a, ['../outside.txt'])
     expect(refused.state).toBe('refused')
     expect(refused.withheld).toMatchObject([{ reason: 'outside the Workspace' }])
+  })
+})
+
+describe('settling a retired holder', () => {
+  it.each(['ended', 'removed'] as const)('retains an %s holder until its host observes quiescence', state => {
+    const holder = ticket('B', ['src'], { createdAt: '2026-11-30T00:00:01Z' })
+    const waiter = ticket('A', ['docs'])
+    let busy = true
+    const { coordinator, stored } = harness([holder, waiter], [], undefined, id => id === 'B' && busy)
+    coordinator.admit(holder); coordinator.admit(waiter)
+    coordinator.request(waiter, ['src'])
+    if (state === 'ended') stored.set('B', ticket('B', ['src'], { ended: true }))
+    else stored.delete('B')
+    coordinator.release('B')
+    expect(coordinator.view(waiter).queued).toMatchObject([{ waitingFor: ['B'] }])
+    expect(coordinator.check(write('worker-A', ws, 'src/a.ts'))).toContain('[claim]')
+    busy = false
+    coordinator.release('B')
+    expect(coordinator.view(waiter).queued).toEqual([])
+    expect(coordinator.view(waiter).region).toContain(path.join(ws, 'src'))
+  })
+
+  it('defers explicit release of a live orphan and forbids expansion during teardown', () => {
+    const holder = ticket('B', ['src'])
+    let busy = true
+    const { coordinator } = harness([holder], [], undefined, () => busy)
+    coordinator.admit(holder)
+    coordinator.release('B')
+    expect(coordinator.request(holder, ['tests']).state).toBe('refused')
+    expect(coordinator.view(holder).region).toEqual([path.join(ws, 'src')])
+    busy = false
+    expect(coordinator.view(holder).region).toEqual([])
+    expect(coordinator.admit(holder).kind).toBe('granted')
   })
 })
 
