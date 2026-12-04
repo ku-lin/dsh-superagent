@@ -89,3 +89,37 @@ pnpm typecheck
 ```
 
 Session/tool integration is maintained separately. These checks alone do not establish end-to-end dispatch, enforcement of a host-visible tool allow-list, parallel execution, automatic usage metering, deployment readiness, or live performance on the user's running instance.
+
+## The tool surface a card worker actually gets (measured)
+
+A card-bound direct worker runs the `dsh-superagent-role` preset — filesystem, shell, jobs and `skill`, plus the
+prompt/compaction plumbing, and deliberately no delegation, web or todo. Its surface is then the card's:
+
+```
+session: agentPreset=dsh-superagent-role   (request/header of card-e2e-10, role_card_id=forensics-mobile)
+tools:   7 ['glob','grep','job_output','pwsh','read','read_image','skill']
+catalog: ABSENT — no <available_skills> block was injected
+reply:   ctf-forensics                     # the one skill the card declares
+```
+
+`catalog: ABSENT` is the card-scoped `skill` loader doing its job: DSH publishes the profile-wide catalog only while a
+Session resolves the host's own `skill` registration, and the card's loader wins that resolution for its Session.
+
+### The write/edit trade-off, stated plainly
+
+`tool-fs` registers `read`, `write`, `edit` and `read_image` as one family, and `tool-jobs` registers
+`job_output`, `job_list`, `job_kill` as one. `restrict` cannot mask an own-layer registration, so a card that does not
+name the extra members would be refused by the isolation check and could not start at all.
+
+The choice taken: mount those families and let the card name the extras in `pipeline_tools`. Consequence — the schema
+of `write`/`edit`/`job_list`/`job_kill` is **visible** to the model (it costs context), while every **call** is still
+refused by the card's execution guard (`cardAllows`). The alternative — not mounting `tool-fs` — also removes `read`
+and `read_image`, which no forensics card can work without. The four forensics cards therefore name
+`['write','edit','job_list','job_kill']`; the four generic cards stay empty and keep the strict fail-closed behaviour.
+
+### One more prerequisite that is not about the card at all
+
+A tool registered through `Sessions.registerTool` must reach the model as plain JSON: zod's `toJSONSchema` output fails
+the tool service's lossless-JSON snapshot as-is, and an unprojectable `parameters` throws inside `schemas()` — which the
+agent loop reads while preparing a step, so the turn ended `blocked` with no step and no `request/header`. The
+registrar now round-trips the schema through JSON before registering; that is what let the measurement above happen.
