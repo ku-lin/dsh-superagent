@@ -18,7 +18,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { probeAgent, watchOptions, watchedRun, type Probed } from '../src/app/watch-host.ts'
+import { completedWorkerTurn, probeAgent, watchOptions, watchedRun, type Probed } from '../src/app/watch-host.ts'
+import { workerCompletionKey } from '../src/app/worker-completion.ts'
 import { WorkerWatchdog, type WatchHost, type WatchOptions, type WatchRun } from '../src/app/worker-watchdog.ts'
 import { SettingsSchema } from '../src/policy.ts'
 
@@ -81,10 +82,12 @@ function harness(directory: string, lookup: (id: string) => unknown, predicate?:
       return { state: seen.state, ...seen.activeBackground === undefined ? {} : { activeBackground: seen.activeBackground },
         ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
         ...seen.answer === undefined ? {} : { answer: seen.answer },
+        ...seen.turn === undefined ? {} : { turn: seen.turn },
         ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
     },
     send: async (_run, id, text) => { sent.push({ id, text }) },
     notify: (_run, id, text) => { notices.push({ id, text }) },
+    complete: (run, turn, text) => { notices.push({ id: workerCompletionKey({ routerId: run.routerId, workerId: run.sessionId, turn }), text }) },
     fail: (run, reason) => { failures.push({ id: run.id, reason }) },
     stopped: () => false,
     closing: () => false,
@@ -114,11 +117,11 @@ describe('the three cases, through the real probe and the real record', () => {
     expect(h.sent).toEqual([])
     // No stall, no request, no failure. The one message is the answer itself, delivered because the Router never got it
     // (this conversation was handed work by a tool call whose relay is the very thing that can be lost).
-    expect(h.notices.map(item => item.id)).toEqual(['worker-answer:session-router:session-worker-1:0'])
+    expect(h.notices.map(item => item.id)).toEqual([workerCompletionKey({ routerId: 'session-router', workerId: 'session-worker-1', turn: 1 })])
     expect(h.notices[0]?.text).toBe('Fixed the parser and the tests pass.')
     expect(h.record('watch-1')).toMatchObject({ state: 'completed' })
     // The probe saw an idle conversation that had answered, which is what makes the closure a fact rather than a guess.
-    expect(h.observations[0]).toMatchObject({ state: 'idle', answer: 'Fixed the parser and the tests pass.' })
+    expect(h.observations[0]).toMatchObject({ state: 'idle', turn: 1, turnCompleted: true, answer: 'Fixed the parser and the tests pass.' })
   })
 
   it('ignores a reused worker’s earlier completed answer and activity before the hand-off seq', async () => {
@@ -138,16 +141,18 @@ describe('the three cases, through the real probe and the real record', () => {
   })
 
   it('accepts only the new completed turn of a reused worker after a nonzero hand-off seq', async () => {
-    const h = harness(open(), () => session('session-worker-1', { events: [
+    const worker = session('session-worker-1', { events: [
       { type: 'turn/start', turn: 1 }, { type: 'assistant/message', turn: 1, text: 'Old result.' }, { type: 'turn/end', turn: 1 },
       { type: 'turn/start', turn: 2 }, { type: 'assistant/message', turn: 2, text: 'New result verified.' }, { type: 'turn/end', turn: 2 },
-    ] }))
+    ] })
+    expect(completedWorkerTurn(worker.session.snapshotEvents() as never, 3)).toEqual({ turn: 2, answer: 'New result verified.' })
+    const h = harness(open(), () => worker)
     h.watchdog.track(run({ from: 3 }))
     h.at(15_000)
     await h.watchdog.run()
     expect(h.record('watch-1')?.state).toBe('completed')
-    expect(h.observations[0]).toMatchObject({ turnCompleted: true, answer: 'New result verified.' })
-    expect(h.notices).toEqual([{ id: 'worker-answer:session-router:session-worker-1:3', text: 'New result verified.' }])
+    expect(h.observations[0]).toMatchObject({ turn: 2, turnCompleted: true, answer: 'New result verified.' })
+    expect(h.notices).toEqual([{ id: workerCompletionKey({ routerId: 'session-router', workerId: 'session-worker-1', turn: 2 }), text: 'New result verified.' }])
   })
 
   it.each(['running', 'idle'] as const)('does not complete from commentary in an unfinished %s turn', async status => {
@@ -222,7 +227,7 @@ describe('the three cases, through the real probe and the real record', () => {
     active = false
     await h.watchdog.run()
     expect(h.record('watch-1')?.state).toBe('completed')
-    expect(h.notices.map(item => item.id)).toEqual(['worker-answer:session-router:session-worker-1:0'])
+    expect(h.notices.map(item => item.id)).toEqual([workerCompletionKey({ routerId: 'session-router', workerId: 'session-worker-1', turn: 1 })])
   })
 
   it.each(['jobs', 'snapshot', 'seq', 'status'] as const)('records unknown when %s evidence is unreadable', async fault => {

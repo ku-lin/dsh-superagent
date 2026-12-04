@@ -5,13 +5,14 @@
  * plain variable so a grace or response window is crossed without waiting.
  *
  * Nothing touches the network, port 3080, the operator's state directory, or a worker session: `observe`, `send`,
- * `notify` and `fail` are the host's edges, and each case records exactly what crossed them.
+ * `notify`, `complete` and `fail` are the host's edges, and each case records exactly what crossed them.
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { workerCompletionKey } from '../src/app/worker-completion.ts'
 import { WATCH_DEFAULTS, WorkerWatchdog, type WatchHost, type WatchObservation, type WatchOptions, type WatchRun } from '../src/app/worker-watchdog.ts'
 import { deferred } from './fixtures/async.ts'
 
@@ -19,12 +20,12 @@ const START = Date.parse('2026-11-27T00:00:00.000Z')
 const OPTIONS: WatchOptions = { ...WATCH_DEFAULTS, intervalMs: 1_000, idleGraceMs: 10_000, quietMs: 60_000, probeTimeoutMs: 2_000,
   responseMs: 30_000, maxRecoveries: 1 }
 
-const answer = (text: string): WatchObservation => ({ state: 'idle', answer: text, turnCompleted: true, lastActivity: START })
+const answer = (text: string): WatchObservation => ({ state: 'idle', answer: text, turn: 1, turnCompleted: true, lastActivity: START })
 const idle: WatchObservation = { state: 'idle' }
 const running = (lastActivity = START): WatchObservation => ({ state: 'running', lastActivity })
 const missing: WatchObservation = { state: 'missing' }
 
-/** One watchdog over a real store on a temporary file, with the host's four edges recorded and re-scriptable. */
+/** One watchdog over a real store on a temporary file, with the host's edges recorded and re-scriptable. */
 function harness() {
   const directory = mkdtempSync(join(tmpdir(), 'watchdog-'))
   let store = new Store(join(directory, 'orchestrator.sqlite'))
@@ -48,6 +49,7 @@ function harness() {
       sends.push({ id, text })
     },
     notify: (_run, id, text) => { notices.push({ id, text }) },
+    complete: (run, turn, text) => { notices.push({ id: workerCompletionKey({ routerId: run.routerId, workerId: run.sessionId, turn }), text }) },
     fail: (_run, reason) => { failures.push(reason) },
     stopped: () => stopping,
     closing: () => shutting,
@@ -85,7 +87,7 @@ describe('a worker that answers', () => {
     h.see(answer('The parser is fixed and the suite passes.'))
     await h.watchdog.run()
     expect(h.record('run-1').state).toBe('completed')
-    expect(h.notices).toEqual([{ id: 'worker-answer:router-1:session-1:4', text: 'The parser is fixed and the suite passes.' }])
+    expect(h.notices).toEqual([{ id: workerCompletionKey({ routerId: 'router-1', workerId: 'session-1', turn: 1 }), text: 'The parser is fixed and the suite passes.' }])
     expect(h.sends).toEqual([])
 
     await h.watchdog.run()
@@ -111,12 +113,23 @@ describe('a worker that answers', () => {
 
   it.each([undefined, false])('requires completed-turn evidence even for convincing idle prose (%s)', async turnCompleted => {
     h.watchdog.track(run())
-    h.see({ state: 'idle', answer: 'The parser is fixed and all tests pass.', turnCompleted })
+    h.see({ state: 'idle', answer: 'The parser is fixed and all tests pass.', turn: 1, turnCompleted })
     await h.watchdog.run()
     expect(h.record('run-1').state).toBe('tracking')
     expect(h.notices).toEqual([])
     expect(h.sends).toEqual([])
   })
+
+  it.each([undefined, NaN, Infinity, -Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    'does not complete or deliver convincing completed prose without a safe turn (%s)', async turn => {
+      h.watchdog.track(run())
+      h.see({ ...answer('The parser is fixed and all tests pass.'), turn })
+      await h.watchdog.run()
+      expect(h.record('run-1').state).toBe('tracking')
+      expect(h.notices).toEqual([])
+      expect(h.sends).toEqual([])
+      expect(h.failures).toEqual([])
+    })
 
   it.each([
     { state: 'running' as const },
@@ -128,7 +141,7 @@ describe('a worker that answers', () => {
     h.see({ ...answer('Done.'), reported: true, ...observation })
     await h.watchdog.run()
     expect(h.record('run-1').state).not.toBe('completed')
-    expect(h.notices.some(item => item.id.endsWith(':answer'))).toBe(false)
+    expect(h.notices.filter(item => item.id.startsWith('worker-answer:'))).toEqual([])
     expect(h.sends).toEqual([])
     expect(h.failures).toEqual([])
   })

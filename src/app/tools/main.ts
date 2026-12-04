@@ -18,6 +18,8 @@ import { ROLE_CARD_IDS } from '../role-cards.ts'
 import { sessionLink } from '../session-link.ts'
 import { messageId } from '../delivery.ts'
 import type { Sessions } from '../sessions.ts'
+import { completedWorkerTurn, workerIsBusy } from '../watch-host.ts'
+import { meaningfulWorkerAnswer } from '../worker-completion.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import type { RouterTasks } from '../router-tasks.ts'
@@ -32,7 +34,7 @@ export interface MainToolsHost {
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'prompt' | 'routerMessage' | 'createDirectWorker'>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'prompt' | 'workerCompleted' | 'createDirectWorker'>
   /** The Router's own task board, so a message to a published worker marks its row active. */
   readonly routerTasks?: Pick<RouterTasks, 'touchSession'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
@@ -200,18 +202,6 @@ async function resolveWorker(host: MainToolsHost, agent: Agent, title: string | 
   if (partial.length === 1) return partial[0]!
   return { error: `No conversation is titled "${title}"${partial.length ? `; did you mean ${partial.map(item => item.title).join(', ')}?` : ''}` }
 }
-/** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
-/** The answer a conversation produced after `from`, as its last assistant text; empty when it has not answered yet. */
-function answerAfter(agent: Agent, from: number): string {
-  const events = agent.session.snapshotEvents().slice(from)
-  const ended = events.filter(event => event.type === 'turn/end').at(-1)
-  // Native turns record why they stopped. A partial answer before an error/cancellation is not a worker result.
-  if (ended?.type === 'turn/end' && ended.data.reason.kind !== 'completed') return ''
-  const last = events.filter(event => event.type === 'assistant/message').at(-1)
-  return last?.type === 'assistant/message' && !last.data.interrupted
-    && !last.data.message.content.some(block => block.type === 'tool-call')
-    ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
-}
 /**
  * Hands the worker's answer back to the Router as an ordinary message in its own conversation, once that worker's turn ends.
  * This is the inter-session conversation the Router runs on: no polling, no timer of its own, and the answer waits in the
@@ -227,10 +217,28 @@ async function answerLater(host: MainToolsHost, router: Agent, worker: Agent, fr
     })])
   }
   if (signal.aborted) return
-  const reply = answerAfter(worker, from)
-  if (!reply) return
-  // Through the Router's own delivery queue, so a stopped Router holds the answer instead of being woken by it.
-  host.sessions.routerMessage(key('worker-answer', router.id, worker.id, String(from)), `Answer from ${title} (${worker.id}):\n${reply}`, router.id)
+  // Use the watchdog's actual idle/background and completed-turn evidence; idle alone is not a final report.
+  if (workerIsBusy(host.context, worker)) return
+  const completed = completedWorkerTurn(worker.session.snapshotEvents(), from)
+  if (!completed || !meaningfulWorkerAnswer(completed.answer)) return
+  host.sessions.workerCompleted({ routerId: router.id, workerId: worker.id, title, turn: completed.turn, report: completed.answer })
+}
+/**
+ * The answer a conversation produced after `from`, as its last assistant text; empty when it has not answered yet.
+ *
+ * This is the inline reply of `orchestrator_worker_message`, not an automatic completion copy: it answers the caller that
+ * waited on this turn, so it keeps the looser evidence a live session log offers. The copy itself is judged by
+ * `completedWorkerTurn`, which proves the committed turn both observers must agree on.
+ */
+function answerAfter(agent: Agent, from: number): string {
+  const events = agent.session.snapshotEvents().slice(from)
+  const ended = events.filter(event => event.type === 'turn/end').at(-1)
+  // Native turns record why they stopped. A partial answer before an error/cancellation is not a worker result.
+  if (ended?.type === 'turn/end' && ended.data.reason.kind !== 'completed') return ''
+  const last = events.filter(event => event.type === 'assistant/message').at(-1)
+  return last?.type === 'assistant/message' && !last.data.interrupted
+    && !last.data.message.content.some(block => block.type === 'tool-call')
+    ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
 }
 /** Resolves when the conversation's turn ends, or false on timeout or when the caller is cancelled. */
 async function untilIdle(agent: Agent, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
@@ -270,6 +278,7 @@ export function workspaceProvisioner(context: Pick<Context, 'get' | 'workspaceRe
     repository: () => repository,
   }
 }
+/** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
   return [
@@ -503,12 +512,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (args.wait_seconds === 0) {
           // The same hand-off, and the same hole: the answer is awaited on this call's signal, so nothing would notice it
           // never arriving. `expectsAnswer` is false only for a message the caller waited out inline, which answered here.
-          void answerLater(host, agent, worker, from, title, signal)
+          void answerLater(host, agent, worker, from, title, signal).catch(error =>
+            host.context.logger.warn('Worker answer relay failed: %s', String(error)))
           return { session: sessionId, title, link: sessionLink(sessionId, title), delivered: true, finished: false }
         }
         const finished = await untilIdle(worker, args.wait_seconds * 1000, signal)
         // A wait that timed out is a hand-off still outstanding, so it is watched like one; one that finished answered here.
-        const reply = answerAfter(worker, from)
+        const reply = finished ? answerAfter(worker, from) : ''
         if (finished && reply) host.watchCompleted?.(sessionId, agent.id, from)
         return { session: sessionId, title, link: sessionLink(sessionId, title), delivered: true, finished, ...(reply ? { reply } : {}) }
       },

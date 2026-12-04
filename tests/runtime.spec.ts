@@ -1875,9 +1875,16 @@ it('returns a direct worker answer to the originating manual Router, never the m
   await tool.execute({ request_id: 'answer-origin', directory, title: 'Origin test', text: 'Report status' },
     { signal: new AbortController().signal })
   const worker = agents.get(workerId)! as unknown as {
-    status: string; session: { append: (type: string, data: unknown) => void }
+    status: string; inbox: { nextTurn: unknown[]; nextStep: unknown[] }
+    session: { append: (type: string, data: unknown) => void; snapshotEvents: () => readonly unknown[] }
   }
-  worker.session.append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Completed origin task' }] } })
+  worker.inbox.nextTurn.length = 0; worker.inbox.nextStep.length = 0
+  const at = Date.now(), turn = 3, from = 0
+  Object.assign(worker.session, { snapshotEvents: () => [
+    { type: 'turn/start', seq: from, time: at, data: { turn } },
+    { type: 'assistant/message', seq: from + 1, time: at, data: { turn, message: { role: 'assistant', content: [{ type: 'text', text: 'Completed origin task' }] } } },
+    { type: 'turn/end', seq: from + 2, time: at, data: { turn, reason: { kind: 'completed' } } },
+  ] })
   worker.status = 'idle'
   finish()
   await Promise.resolve()

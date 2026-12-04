@@ -369,8 +369,9 @@ describe('production Runtime event wiring', () => {
     Object.assign(agent, { session: { ...(agent as unknown as Agent).session, snapshotEvents: () => events },
       followup: (message: Parameters<Agent['followup']>[0]) => {
         original(message)
-        events.push({ type: 'assistant/message', seq: 0, data: { turn: 1, message: { content: [{ type: 'text', text: 'Inline result' }] } } },
-          { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'completed' } } })
+        events.push({ type: 'turn/start', seq: 0, data: { turn: 1 } },
+          { type: 'assistant/message', seq: 1, data: { turn: 1, message: { content: [{ type: 'text', text: 'Inline result' }] } } },
+          { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } })
         agent.status = 'idle'
       } })
     const result = await h.runTool(h.runtime.masterId, 'orchestrator_worker_message', { session: sessionId, text: 'Inline fixture', wait_seconds: 1 })

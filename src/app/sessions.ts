@@ -13,6 +13,7 @@ import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
+import { meaningfulWorkerAnswer, workerCompletionKey, workerCompletionText, type WorkerCompletion } from './worker-completion.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
@@ -86,7 +87,7 @@ export function nearestWorkspace<T extends { readonly path?: string }>(listed: r
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'atomic'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -265,8 +266,35 @@ export class Sessions {
     // Deliver relays and notices to the main Session in the order they were queued. A relay is held while the Router is
     // stopped: steering would start the Router's turn, and a queued one would too, so both kinds wait in the durable queue
     // instead — the row survives a restart, and a start hands it over in arrival order.
-    host.effects.handle('relay', ({ text, queue, sessionId }, requestId) => this.prompt(sessionId ?? host.masterId, requestId, text, queue ? 'queue' : 'steer'),
-      { ordered: true, limit: () => host.routerStopped() ? 0 : 1 })
+    host.effects.handle('relay', async ({ text, queue, sessionId, completion }, requestId) => {
+      const disabled = new Error('Worker completion copies are disabled')
+      const receipt = completion && KV.sessions.workerCompletion(completion.routerId, completion.workerId, completion.turn)
+      const decision = receipt && host.store.get(receipt)
+      if (decision === 'suppressed') return // A crash before effect acknowledgement must not resurrect a skipped copy.
+      let accepted = decision === 'accepted'
+      const enabled = () => accepted || host.store.settings().executor.notifyRouterOnWorkerDone
+      const suppress = () => { if (receipt) host.store.set(receipt, 'suppressed') }
+      if (completion && !enabled()) { suppress(); return }
+      try {
+        await this.prompt(sessionId ?? host.masterId, requestId, text, queue ? 'queue' : 'steer', completion ? () => {
+          // Resolution and persisted-history reads await IO; a switch changed during them applies before the inbox write.
+          if (!enabled()) throw disabled
+        } : undefined, completion ? () => {
+          accepted = true
+          if (receipt) host.store.set(receipt, 'accepted')
+        } : undefined)
+      } catch (error) {
+        if (completion && !accepted && (error === disabled || !enabled())) { suppress(); return }
+        if (completion) {
+          const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'delivery-error'
+          this.ctx.logger.warn('worker-completion delivery failed requestId=%s routerId=%s workerId=%s turn=%d code=%s error=%s',
+            requestId, completion.routerId, completion.workerId, completion.turn, code, String(error))
+          // Native controller refusals may be plain objects. Preserve their code in Effects' string error, too.
+          if (!(error instanceof Error)) throw new Error(`${code}: ${String(error)}`, { cause: error })
+        }
+        throw error // The first failure and retry intent remain durable in Effects, independently of its health threshold.
+      }
+    }, { ordered: true, limit: () => host.routerStopped() ? 0 : 1 })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
@@ -703,6 +731,24 @@ export class Sessions {
    */
   routerMessage(requestId: string, text: string, sessionId?: string): void {
     this.host.effects.enqueue('relay', requestId, { text, queue: true, ...(sessionId === undefined ? {} : { sessionId }) })
+  }
+  /** Decide once per worker turn, sharing a durable key and message format across the fast path and watchdog. */
+  workerCompleted(completion: WorkerCompletion): 'queued' | 'suppressed' | 'duplicate' | 'empty' {
+    if (!meaningfulWorkerAnswer(completion.report)) return 'empty'
+    const requestId = workerCompletionKey(completion)
+    const { routerId, workerId, turn } = completion
+    const receipt = KV.sessions.workerCompletion(routerId, workerId, turn)
+    return this.host.store.atomic(() => {
+      if (this.host.store.get(receipt) !== undefined) return 'duplicate'
+      if (!this.host.store.settings().executor.notifyRouterOnWorkerDone) {
+        this.host.store.set(receipt, 'suppressed')
+        return 'suppressed'
+      }
+      this.host.effects.enqueue('relay', requestId, { text: workerCompletionText(completion), queue: true,
+        sessionId: routerId, completion: { routerId, workerId, turn } })
+      this.host.store.set(receipt, 'queued')
+      return 'queued'
+    })
   }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }

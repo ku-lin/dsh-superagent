@@ -1,6 +1,7 @@
 /** Durable, independent supervision of worker runs; no worker is interrupted by this component. */
 import { family, type Key } from '../kv.ts'
 import type { Store } from './store.ts'
+import { meaningfulWorkerAnswer } from './worker-completion.ts'
 
 export interface WatchOptions {
   intervalMs: number
@@ -31,6 +32,8 @@ export interface WatchObservation {
   activeBackground?: boolean; lastActivity?: number; answer?: string; reported?: boolean
   /** The answer belongs to a completed turn after this run's hand-off boundary, proven by the host's session log. */
   turnCompleted?: boolean
+  /** The proven completed turn ordinal, required to send a deduplicated completion copy. */
+  turn?: number
 }
 export interface WatchHost {
   store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>
@@ -39,6 +42,8 @@ export interface WatchHost {
   send(run: WatchRun, id: string, text: string): Promise<void>
   /** Synchronously enqueue a durable notice in this store's current transaction; must not perform external IO. */
   notify(run: WatchRun, id: string, text: string): void
+  /** Record an evidenced ordinary worker completion, regardless of whether its separate Router copy is enabled. */
+  complete?(run: WatchRun, turn: number, report: string): void
   /** Synchronously persist terminal assignment failure in the current transaction. */
   fail?(run: WatchRun, reason: string): void
   stopped(): boolean
@@ -70,14 +75,6 @@ export interface WatchRecord {
 }
 const records = family<WatchRecord>('worker-watch:')
 const terminal = (state: WatchState) => state === 'completed' || state === 'failed'
-
-/** A completed turn still needs a non-empty result rather than an explicit announcement of future work. */
-function meaningful(answer: string | undefined): boolean {
-  const text = answer?.trim()
-  if (!text) return false
-  const planned = /^(?:plan\s*[:：]|next steps?[:：]|计划\s*[:：]|接下来(?:我)?(?:会|将)|i(?:['’]ll| will) (?:now )?(?:start|begin|proceed|first|take a look|look|inspect|check|read|continue|work on)\b)/iu
-  return !planned.test(text)
-}
 
 /**
  * Persists observations, incident transitions and outgoing intents per run.
@@ -234,14 +231,15 @@ export class WorkerWatchdog {
           }
           record.seenAt = now
         } else if (observation.state === 'idle' && (observation.reported
-          || (!record.run.ticketId && observation.turnCompleted === true && meaningful(observation.answer)))) {
+          || (!record.run.ticketId && observation.turnCompleted === true && Number.isSafeInteger(observation.turn) && observation.turn! >= 0
+            && meaningfulWorkerAnswer(observation.answer)))) {
           delete record.pending
           delete record.awaitingAnswer
           delete record.idleAfterSendMs
           delete record.idleAwaiting
           this.transition(record, 'completed', 'Worker supplied a completed-turn answer or completion report')
-          if (!record.run.ticketId && observation.turnCompleted === true && meaningful(observation.answer))
-           this.host.notify(record.run, `worker-answer:${record.run.routerId}:${record.run.sessionId}:${record.run.from}`, observation.answer!.trim())
+          if (!record.run.ticketId && observation.turnCompleted === true && Number.isSafeInteger(observation.turn) && observation.turn! >= 0
+            && meaningfulWorkerAnswer(observation.answer)) this.host.complete?.(record.run, observation.turn!, observation.answer!.trim())
           record.seenAt = now
         } else if (observation.state === 'missing') {
           delete record.idleSince

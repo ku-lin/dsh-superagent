@@ -41,6 +41,9 @@ export const KV = {
     loopGuardSpent: family<number, [session: string]>('router-loop-guard-spent:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
+    /** Worker completion-copy decisions by Router, worker and actual DSH turn: queued or suppressed once, never replayed when re-enabled. */
+    workerCompletion: family<'queued' | 'accepted' | 'suppressed', [router: string, worker: string, turn: number]>('worker-completion:',
+      (router, worker, turn) => `${router}:${worker}:turn:${turn}`),
     directWorker: family<{
       signature: string
       requestedId: string

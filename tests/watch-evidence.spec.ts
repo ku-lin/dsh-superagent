@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { afterEach, describe, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { probeAgent } from '../src/app/watch-host.ts'
+import { workerCompletionKey } from '../src/app/worker-completion.ts'
 import { WorkerWatchdog, type WatchHost, type WatchOptions, type WatchRun } from '../src/app/worker-watchdog.ts'
 
 const START = Date.parse('2026-11-26T20:00:00.000Z')
@@ -46,10 +47,12 @@ function harness(lookup: (id: string) => unknown, predicate?: (id: string) => bo
       return { state: seen.state, ...seen.activeBackground === undefined ? {} : { activeBackground: seen.activeBackground },
         ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
         ...seen.answer === undefined ? {} : { answer: seen.answer },
+        ...seen.turn === undefined ? {} : { turn: seen.turn },
         ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
     },
     send: async (_run, id) => { sent.push(id) },
     notify: (_run, id, text) => { notices.push(`${id} :: ${text.slice(0, 60)}`) },
+    complete: (run, turn, text) => { notices.push(`${workerCompletionKey({ routerId: run.routerId, workerId: run.sessionId, turn })} :: ${text.slice(0, 60)}`) },
     fail: (run, reason) => { failures.push(`${run.id} :: ${reason}`) },
     stopped: () => false, closing: () => false, now: () => clock,
   } as WatchHost, () => OPTIONS)

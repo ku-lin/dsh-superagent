@@ -549,6 +549,7 @@ export class Runtime extends Service implements SourceHost {
           return { state: seen.state, ...seen.activeBackground === undefined ? {} : { activeBackground: seen.activeBackground },
             ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
             ...seen.answer === undefined ? {} : { answer: seen.answer },
+            ...seen.turn === undefined ? {} : { turn: seen.turn },
             ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
         },
         send: (run, id, text) => sessions.prompt(run.sessionId, id, text, 'queue', () => {
@@ -559,12 +560,14 @@ export class Runtime extends Service implements SourceHost {
           if (this.closing() || this.paused() || routerStopped(store) || this.turnRecovery.terminal(run.sessionId)
             || owner === undefined || owner.id !== run.id) throw new Error('Worker recovery is held or belongs to another hand-off')
         }),
+        complete: (run, turn, report) => {
+          sessions.workerCompleted({ routerId: run.routerId, workerId: run.sessionId, title: run.title, turn, report })
+          // The copy's switch never gates round handling: a completed session is still not a passed round.
+          sessionCompleted(store, { notifyRouter: (id, message) => sessions.routerMessage(id, message, run.routerId) }, run.sessionId)
+        },
         notify: (run, name, text) => {
-          sessions.routerMessage(name,
-            name.startsWith('worker-answer:') ? text : JSON.stringify({ kind: 'worker_stalled', ...watchedRun(run), detail: text }), run.routerId)
-          // A round bound to this conversation does not pass because the session ended: the iterator reports the unmet
-          // conditions to the Router and leaves the round to be resolved or blocked, never silently advanced.
-          if (name.startsWith('worker-answer:') || name.endsWith(':failed')) {
+          sessions.routerMessage(name, JSON.stringify({ kind: 'worker_stalled', ...watchedRun(run), detail: text }), run.routerId)
+          if (name.endsWith(':failed')) {
             sessionCompleted(store, { notifyRouter: (id, message) => sessions.routerMessage(id, message, run.routerId) }, run.sessionId)
           }
         },
