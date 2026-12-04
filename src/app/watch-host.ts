@@ -132,7 +132,17 @@ export function lastCompletedTurn(events: readonly SessionEvent[], from = events
   }
   return -1
 }
-/** The last plain-text assistant reply bounded by this hand-off and a matching completed DSH turn. */
+/**
+ * The last plain-text assistant reply bounded by this hand-off and a matching completed DSH turn.
+ *
+ * A plain assistant reply is not a result on its own. It counts only when all of this holds: the turn that carries it
+ * began at or after the hand-off boundary (`from`), that turn ended with `reason.kind === 'completed'`, the reply is the
+ * turn's final `assistant/message`, it is not `interrupted`, it carries no tool-call block, and its text is non-empty.
+ * `meaningfulWorkerAnswer` then rejects a reply that only announces future work. Everything else — a reply to a later
+ * question, a turn that opened before the boundary, an interrupted turn, "I'll start now" — leaves completion unproven.
+ * Unproven is *no evidence*, so the watchdog may ask for status; it must never read it as proof of a stall, which is why
+ * a run that stays here is retired rather than re-announced when a new deployment takes over.
+ */
 export function completedWorkerTurn(events: readonly SessionEvent[], from: number): CompletedWorkerTurn | undefined {
   if (!Number.isSafeInteger(from) || from < 0 || from > events.length) throw new Error('The session snapshot cannot prove the hand-off boundary')
   let start = events.length - 1

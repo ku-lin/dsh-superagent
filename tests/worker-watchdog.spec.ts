@@ -594,3 +594,102 @@ describe('single flight and lifecycle', () => {
     expect(h.observed).toHaveLength(2)
   })
 })
+
+/**
+ * The regression this file was extended for: the Router received the same session's `worker_stalled` repeatedly with
+ * `handed_at` from four different days, while that worker was answering within seconds. Each of those was a durable
+ * record from an earlier deployment, re-read as freshly idle on the next start. These cases pin the two decisions that
+ * stop it — an inherited record is never announced, and a notice is only handed over after a fresh read agrees.
+ */
+describe('a deployment that inherits history', () => {
+  /** One observation per session, so a worker can be running while another is idle in the same pass. */
+  const perSession = (map: Record<string, WatchObservation>) => { h.host.observe = async item => map[item.sessionId] ?? idle }
+
+  it('announces nothing for hand-offs an earlier deployment watched, and still alerts on its own', async () => {
+    // What a restart inherits: three records from days ago. Two workers are idle, one is running.
+    h.watchdog.track(run({ id: 'old-1', sessionId: 'session-a', startedAt: START - 4 * 86_400_000 }))
+    h.watchdog.track(run({ id: 'old-2', sessionId: 'session-b', startedAt: START - 3 * 86_400_000 }))
+    h.watchdog.track(run({ id: 'old-3', sessionId: 'session-c', startedAt: START - 2 * 86_400_000 }))
+    h.advance(60 * 60_000)
+
+    // The restart: a new instance over the same store, which is exactly what a plugin reload looks like here.
+    const restart = new WorkerWatchdog(h.host, () => OPTIONS)
+    perSession({ 'session-a': idle, 'session-b': running(), 'session-c': idle, 'session-d': idle })
+    // The one hand-off this deployment took itself, after it started.
+    restart.track(run({ id: 'new-1', sessionId: 'session-d', startedAt: h.clock }))
+
+    await restart.run()
+    h.advance(OPTIONS.idleGraceMs)
+    await restart.run()
+
+    // Not one notice for the inherited three, idle or not; exactly one for the hand-off this deployment witnessed.
+    expect(h.notices.map(item => item.id)).toEqual(['worker-watch:new-1:idle:2'])
+    expect(h.sends.map(item => item.id)).toEqual(['worker-watch:new-1:probe:2'])
+    expect(restart.list().filter(item => item.historical === true).map(item => item.run.id).sort()).toEqual(['old-1', 'old-2', 'old-3'])
+    // Retiring them is a decision on the record, not an entry pretending a state changed: no probe, no notice, and no
+    // history line that a later reader could mistake for something the watchdog observed.
+    expect(restart.list().filter(item => item.run.id !== 'new-1').map(item => item.state)).toEqual(['tracking', 'tracking', 'tracking'])
+    expect(restart.list().find(item => item.run.id === 'old-1')!.history).toHaveLength(1)
+  })
+
+  it('finishes an intent an earlier deployment left in flight without announcing anything new', async () => {
+    h.watchdog.track(run({ id: 'old-1', sessionId: 'session-a' }))
+    h.see(idle)
+    await h.watchdog.run()
+    h.advance(OPTIONS.idleGraceMs)
+    // The probe was decided and announced by this deployment, then could not be delivered: work in flight, not history.
+    h.failSends(new Error('the host was restarting'))
+    await h.watchdog.run()
+    expect(h.record('old-1').pending).toMatchObject({ kind: 'probe', attempts: 1 })
+    const announced = h.notices.length
+
+    h.failSends(undefined)
+    h.advance(60 * 60_000)
+    const restart = new WorkerWatchdog(h.host, () => OPTIONS)
+    await restart.run()
+
+    // The intent is finished, and the incident it belongs to is not announced a second time.
+    expect(h.sends.map(item => item.id)).toEqual(['worker-watch:old-1:probe:2'])
+    expect(h.notices).toHaveLength(announced)
+    expect(restart.list()[0]).toMatchObject({ historical: true, awaitingAnswer: true })
+  })
+
+  it('drops a decided notice when a fresh read finds the worker running again', async () => {
+    h.watchdog.track(run())
+    // The pass that decides is looking at a stale answer: by the time the notice would leave, the worker is working.
+    const reads: WatchObservation[] = [idle, idle, running()]
+    h.host.observe = async () => reads.shift() ?? running()
+    await h.watchdog.run()
+    h.advance(OPTIONS.idleGraceMs)
+    await h.watchdog.run()
+
+    expect(h.notices).toEqual([])
+    expect(h.sends).toEqual([])
+    expect(h.record('run-1').alert).toBeUndefined()
+    expect(h.record('run-1').history.map(item => item.reason))
+      .toContain('Notice dropped: the worker was running again when the notice was about to be sent')
+  })
+
+  it('speaks once per idle interval and re-arms only after the worker moves on', async () => {
+    h.watchdog.track(run())
+    h.see(idle)
+    await h.watchdog.run()
+    h.advance(OPTIONS.idleGraceMs)
+    await h.watchdog.run()
+    const announced = h.record('run-1')
+    expect(announced.announcedIdleAt).toBe(announced.idleSince)
+    expect(h.notices.filter(item => item.id.includes(':idle:'))).toHaveLength(1)
+
+    // More passes over the same silence add nothing.
+    h.advance(1)
+    await h.watchdog.run()
+    h.advance(OPTIONS.responseMs - 1)
+    await h.watchdog.run()
+    expect(h.notices.filter(item => item.id.includes(':idle:'))).toHaveLength(1)
+
+    // Work ends the interval, so a later one is free to speak.
+    h.see(running())
+    await h.watchdog.run()
+    expect(h.record('run-1').announcedIdleAt).toBeUndefined()
+  })
+})

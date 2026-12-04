@@ -77,6 +77,21 @@ export interface WatchRecord {
   /** When this run was last observed at all; a gap is only credited between two consecutive idle sightings. */
   seenAt?: number
   pending?: Send
+  /**
+   * The `idleSince` whose status request was already announced: one idle interval speaks once, however many passes,
+   * restarts or delivery retries follow it. A new interval has its own `idleSince`, so it may speak again.
+   */
+  announcedIdleAt?: number
+  /**
+   * A notice this pass decided and has not handed over yet. It is persisted with the state that produced it, and is
+   * only flushed once a fresh read still sees the worker idle, so an alert never describes a worker that moved on.
+   */
+  alert?: { id: string; text: string; interval: number }
+  /**
+   * Inherited from an earlier deployment: this process may finish an intent that was already in flight, but it never
+   * announces a stall it did not witness. Set once, by the first pass that sees such a record.
+   */
+  historical?: true
 }
 const records = family<WatchRecord>('worker-watch:')
 const terminal = (state: WatchState) => state === 'completed' || state === 'failed'
@@ -95,6 +110,11 @@ const terminal = (state: WatchState) => state === 'completed' || state === 'fail
  * Two limits are deliberate. An async `send` is at-least-once — the intent is persisted first and retried with the same
  * stable ID, so a host must deduplicate it — and a pass never overlaps its own send. An unresolved `observe` is bounded
  * by `probeTimeoutMs` but cannot be cancelled through this API; its late result is discarded.
+ *
+ * A restart is not a reason to speak. Every record this process did not create was watched, decided and announced by
+ * the deployment that did, so the first pass that sees one marks it `historical`: it may finish the intent already in
+ * flight, and it never announces a stall again. Without that baseline, each restart re-reads days-old hand-offs as
+ * freshly idle and hands the Router the same stall under its original `handed_at` — history, replayed.
  * @module dsh-superagent/src/app/worker-watchdog
  */
 export class WorkerWatchdog {
@@ -103,8 +123,11 @@ export class WorkerWatchdog {
   private disposed = false
   private started = false
   private readonly now: () => number
+  /** The instant this deployment took over: a record handed over earlier is inherited history, not news. */
+  private readonly baseline: number
   constructor(private readonly host: WatchHost, private readonly options: () => WatchOptions = () => WATCH_DEFAULTS) {
     this.now = host.now ?? (() => Date.now())
+    this.baseline = this.now()
   }
 
   /**
@@ -243,6 +266,20 @@ export class WorkerWatchdog {
       this.host.store.atomic(() => {
         const record = this.host.store.get(records(entry.run.id))
         if (!record || terminal(record.state)) return
+        // An inherited hand-off belongs to the deployment that watched it: it is never probed, resumed, announced or
+        // failed again, because replaying it is the defect this guards. It may still be *closed* by a completed turn —
+        // that is how a restart adopts the history it inherited — and an intent already in flight is finished, since a
+        // message the previous deployment decided to send is work, not history.
+        if (record.run.startedAt < this.baseline && !record.historical) {
+          record.historical = true
+          // Persisted on its own, because the common case below returns before the record is written again: the flag is
+          // the only trace that this deployment saw the record and refused to re-announce it.
+          this.host.store.set(records(record.run.id), record)
+        }
+        const inFlight = record.pending !== undefined || record.awaitingAnswer === true
+        const closed = observation.state === 'idle' && (observation.reported
+          || (!record.run.ticketId && this.evidencedCompletion(observation)))
+        if (record.historical && !inFlight && !closed) return
         // An answer cannot close a live turn, a queued hand-off or background work.
         if (observation.state === 'running' || observation.activeBackground) {
           // A busy worker is left alone whatever messages are outstanding: it may be reading the last one right now.
@@ -250,6 +287,8 @@ export class WorkerWatchdog {
           delete record.missingSince
           // Work pauses the response clock; it must not erase an unanswered intervention or its persisted budget.
           delete record.idleAwaiting
+          // The idle interval that spoke is over, so the next one may speak again.
+          delete record.announcedIdleAt
           if (record.state !== 'tracking') this.transition(record, 'tracking', 'Worker is active; no intervention')
           if (Number.isFinite(observation.lastActivity)) record.lastActivity = Math.max(record.lastActivity, Math.min(now, observation.lastActivity!))
           if (!record.quietNotified && now - record.lastActivity >= options.quietMs) {
@@ -257,17 +296,28 @@ export class WorkerWatchdog {
             this.notice(record, 'quiet', `${record.run.title}: worker remains active but has been quiet; progress is uncertain. No recovery was attempted.`)
           }
           record.seenAt = now
-        } else if (observation.state === 'idle' && (observation.reported
-          || (!record.run.ticketId && this.evidencedCompletion(observation)))) {
+        } else if (closed) {
+          // What counts as a result, and what does not.
+          //
+          // `reported` is the host's own completion report; the production probe never sets it, so a plain assistant
+          // reply closes this run only through `evidencedCompletion`: the final text of a *completed* DSH turn that
+          // began at or after the hand-off boundary, carrying no tool-call block, not interrupted, non-empty, and not a
+          // promise of future work (`meaningfulWorkerAnswer`). A reply to some later question, a turn that opened
+          // before the boundary, an interrupted turn, and "I'll start now" are all NOT results. That is why a live,
+          // chatty worker can honestly sit at "no result" — which is exactly why "no result" must never be turned into
+          // an alert about a hand-off from days ago.
           delete record.pending
           delete record.awaitingAnswer
           delete record.idleAfterSendMs
           delete record.idleAwaiting
+          delete record.announcedIdleAt
+          delete record.alert
           this.transition(record, 'completed', 'Worker supplied a completed-turn answer or completion report')
           if (!record.run.ticketId && this.evidencedCompletion(observation)) this.completeCopy(record, observation)
           record.seenAt = now
         } else if (observation.state === 'missing') {
           delete record.idleSince
+          delete record.announcedIdleAt
           delete record.pending
           delete record.awaitingAnswer
           delete record.idleAfterSendMs
@@ -284,6 +334,7 @@ export class WorkerWatchdog {
           delete record.missingSince
           delete record.idleSince
           delete record.idleAwaiting
+          delete record.announcedIdleAt
         } else {
           delete record.missingSince
           // A hand-off that asks for nothing has no answer to be late. Once the conversation is seen idle with no
@@ -310,7 +361,9 @@ export class WorkerWatchdog {
                 this.failure(record, 'Watchdog recovery budget exhausted')
               } else {
                 this.transition(record, 'stalled', `Worker idle ${window}s after a watchdog message with no result`)
-                this.notice(record, `stalled:${record.recoveries}`, `${record.run.title}: worker is stalled after an unanswered watchdog message.`)
+                // Decided now, handed over only if a fresh read still finds the worker idle (see `flushAlert`).
+                if (!record.historical) record.alert = { id: `worker-watch:${record.run.id}:stalled:${record.recoveries}`,
+                  text: `${record.run.title}: worker is stalled after an unanswered watchdog message.`, interval: record.idleSince ?? now }
                 record.recoveries++
                 record.pending = { kind: 'resume', attempts: 0, id: `worker-watch:${record.run.id}:resume:${record.recoveries}`,
                   text: `Resume your original assignment${record.run.assignmentId ? ` ${record.run.assignmentId}` : ''} for ${record.run.title}. Continue from the existing work and report the actual result. Do not start a different assignment.` }
@@ -318,7 +371,13 @@ export class WorkerWatchdog {
             } else record.idleAwaiting = true
           } else if (now - record.idleSince >= options.idleGraceMs) {
             this.transition(record, 'probing', 'Worker idle without an answer beyond grace')
-            this.notice(record, `idle:${record.history.length}`, `${record.run.title}: worker is idle without a result; requesting status first.`)
+            // One idle interval speaks once. The marker names the interval, so a later pass over the same stretch of
+            // silence — including one that follows a restart, a replayed hand-off or a delivery retry — adds nothing.
+            if (!record.historical && record.announcedIdleAt !== record.idleSince) {
+              record.announcedIdleAt = record.idleSince
+              record.alert = { id: `worker-watch:${record.run.id}:idle:${record.history.length}`,
+                text: `${record.run.title}: worker is idle without a result; requesting status first.`, interval: record.idleSince }
+            }
             record.pending = { kind: 'probe', attempts: 0, id: `worker-watch:${record.run.id}:probe:${record.history.length}`,
               text: 'Status only: report the current status of your original assignment, any completed result, and any blocker. This message does not authorize resuming or starting work.' }
           }
@@ -326,9 +385,42 @@ export class WorkerWatchdog {
         }
         this.host.store.set(records(record.run.id), record)
       })
-      // Revalidate every asynchronous retry using this pass's fresh observation. Never send to busy/unknown/missing workers.
-      if (observation.state === 'idle' && !observation.activeBackground && !this.held()) await this.deliver(entry.run.id)
+      // A decided notice is handed over only after the conversation is read again, and that same read decides the send:
+      // a worker that resumed in between receives neither the alert nor the message it would have answered.
+      const fresh = await this.flushAlert(entry.run.id, options)
+      const latest = fresh ?? observation
+      if (latest.state === 'idle' && !latest.activeBackground && !this.held()) await this.deliver(entry.run.id)
     }
+  }
+  /**
+   * Hand over a decided notice only after reading the conversation again, and return that read.
+   *
+   * The observation that produced an alert is already a pass old when the message leaves, and the Router must not be
+   * told that a worker is stalled while that worker is running — the failure this exists for is a worker that answered
+   * within seconds of an alert about a hand-off from days ago. A dropped notice leaves a line in the history, so the
+   * decision stays auditable instead of vanishing; a notice that survives is enqueued in the same transaction that
+   * clears it, exactly like every other notice this component sends.
+   */
+  private async flushAlert(id: string, options: WatchOptions): Promise<WatchObservation | undefined> {
+    const decided = this.host.store.get(records(id))
+    const alert = decided?.alert
+    if (!decided || !alert || terminal(decided.state) || this.held()) return undefined
+    // An inherited record never announces: its alert was decided by a deployment that is gone.
+    const fresh = decided.historical ? undefined : await this.observe(decided.run, options.probeTimeoutMs)
+    if (this.held()) return undefined
+    const idle = fresh !== undefined && fresh.state === 'idle' && !fresh.activeBackground
+    this.host.store.atomic(() => {
+      const current = this.host.store.get(records(id))
+      if (!current?.alert || current.alert.id !== alert.id || terminal(current.state)) return
+      delete current.alert
+      if (!idle) {
+        current.history.push({ at: this.now(), state: current.state, reason: fresh === undefined
+          ? 'Notice dropped: the hand-off was inherited from an earlier deployment'
+          : 'Notice dropped: the worker was running again when the notice was about to be sent' })
+      } else this.host.notify(current.run, alert.id, alert.text)
+      this.host.store.set(records(id), current)
+    })
+    return fresh
   }
   private async deliver(id: string): Promise<void> {
     const record = this.host.store.get(records(id))
