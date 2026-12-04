@@ -633,10 +633,10 @@ export class DshExecutor implements Executor {
       if (!ticket.execution?.borrowedSession) {
         if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
         // Owned workers alone have background processes managed by this executor.
-        this.stopWork(ticket.id, reason)
+        this.stopWork(ticket.id, reason, false, !ownTurn)
       } else {
-        const agent = this.host.context.agents.get(sessionId as SessionId)
-        this.track(ticket.id, agent?.whenIdle() ?? Promise.resolve(), true)
+        // A borrowed conversation belongs to a person, not to this ticket: waiting for its turn to end would hold the
+        // ticket's next launch behind a session this executor does not control, so the claim goes back at once.
         this.coordination.release(ticket.id)
       }
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
@@ -644,24 +644,32 @@ export class DshExecutor implements Executor {
     })
   }
   /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
-  private stopWork(ticketId: string, reason: string, keepInbox = false): void {
+  private stopWork(ticketId: string, reason: string, keepInbox = false, waitForTurn = true): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (ticket?.execution?.borrowedSession) return
     const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
     const stop = stopBackground(this.host.context, workerSessionId(ticketId), reason, keepInbox)
       .then(async () => {
-        await agent?.whenIdle()
+        // A worker that ended its own turn with a ready or dropped report is not cancelled, and its Agent may still
+        // report `running` with nothing left to stop; every other stop cancels the turn, and waiting for that is what
+        // proves its writes stopped. A ticket that reported done may therefore be resumed without that wait, while
+        // the jobs it left are still waited for below.
+        if (waitForTurn) await agent?.whenIdle()
         if (runningJobs(this.host.context, workerSessionId(ticketId)).length) throw new Error('Worker jobs are still stopping')
       })
     this.track(ticketId, stop, true)
     this.coordination.release(ticketId)
   }
-  /** Ticket completion alone is not proof that its last tool call or process has stopped. */
+  /**
+   * Ticket completion alone is not proof that its last tool call or process has stopped. A running Agent is not a
+   * condition of its own: the stop that a release started is what waits for the turn (`whenIdle`), and reading the
+   * status here would keep the ticket parked if that wait resolved before the host flipped it — or if a test host
+   * resolves `whenIdle` at once. Jobs still running after the stop are already reported as an unknown stop.
+   */
   private regionBusy(ticketId: string): boolean {
     const ticket = this.host.store.tickets.get(ticketId)
     const sessionId = ticket === undefined ? workerSessionId(ticketId) : executionSessionId(ticket)
     return this.stopping.has(ticketId) || this.uncertainStops.has(ticketId) || this.launching.has(ticketId)
-      || this.host.context.agents.get(sessionId as SessionId)?.status === 'running'
       || runningJobs(this.host.context, sessionId).length > 0
   }
   /** A stop of a ticket's background work, which a launch or a delivery of the ticket waits for while it runs. */
