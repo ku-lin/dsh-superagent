@@ -436,6 +436,9 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 /* Router task list: a collapsible rail on the right of the management panel. */
 .dt-tasks { position: sticky; top: 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; max-height: calc(100vh - 56px); overflow: auto; padding: 12px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 14px; background: var(--dsw-alias-bg-layer-2); }
 .dt-tasks .superworker-page { padding: 0; border: 0; background: transparent; }
+/* The aside is already a scroller, so the board's list must not become a second one: two nested scrollers give the
+   pane two scrollbars and a first frame measured against the wrong height (ui-notes 011, "one scroll container"). */
+.dt-tasks .superworker-page .superworker-scroll { overflow: visible; }
 .dt-tasks-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* The rail's own heading: the weight of a section title, but not that class — the rail is not one of the page's sections. */
 .dt-tasks-heading { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-secondary); }

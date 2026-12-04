@@ -199,6 +199,12 @@
   background-image: linear-gradient(var(--dsw-alias-interactive-bg-hover), var(--dsw-alias-interactive-bg-hover));
 }
 
+/* A card takes the host's ring, not a brand-coloured one: two ring colours in one panel is the fault ui-notes 010 names. */
+.superworker-page .superworker-mnode:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
 /* ---- One line picked ----------------------------------------------------
  *
  * Picking a line is the reader asking for that line, so only the line's own cards keep a frame: a
@@ -414,6 +420,7 @@
 }
 
 .superworker-page .superworker-row:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -2px;
 }
 

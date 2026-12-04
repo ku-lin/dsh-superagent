@@ -89,27 +89,85 @@ export function DetailBody(props: {
 }): React.ReactElement {
   const t = useT()
   const { project, cycle } = props
+  /* Folding is held here rather than inside each section because the window below needs to know how many rows a
+   * section actually draws: a folded section contributes its head and nothing else. */
+  const [folded, setFolded] = React.useState<Readonly<Record<string, boolean>>>({})
+  const scroll = React.useRef<HTMLDivElement>(null)
+  const [view, setView] = React.useState<{ top: number; height: number }>({ top: 0, height: 0 })
+
+  const sections = project === null ? [] : GROUPS.flatMap(group => {
+    const nodes = nodesOf(group.key, cycle, project)
+    return nodes.length === 0 ? [] : [{ group, nodes }]
+  })
+  const rows = sections.reduce((sum, section) => sum + (folded[section.group.key] === true ? 0 : section.nodes.length), 0)
+  /* Below the gate every row is rendered: virtualising a handful of rows costs measurement and can blank the first
+   * frame (ui-notes 011). Above it, only the rows the scroller can see — plus an overscan — are mounted. */
+  const virtual = rows >= VIRTUAL_MIN
+
+  React.useEffect(() => {
+    if (!virtual) return
+    const element = scroll.current
+    if (element === null) return
+    const update = (): void => { setView({ top: element.scrollTop, height: element.clientHeight }) }
+    update()
+    element.addEventListener('scroll', update, { passive: true })
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update)
+    observer?.observe(element)
+    return () => { element.removeEventListener('scroll', update); observer?.disconnect() }
+  }, [virtual, rows])
+
+  /* Section offsets are estimates: the head is one fixed height and a row is one line of the same scale, so a window
+   * that is a little generous costs nothing and keeps the first frame from flickering. */
+  let offset = 0
   return (
-    <div className="superworker-scroll" role="region" aria-label={t('view.nodes')} tabIndex={0} hidden={props.hidden}>
-      {project === null ? null : GROUPS.map((group) => {
-        const list = nodesOf(group.key, cycle, project)
-        if (list.length === 0) return null
+    <div ref={scroll} className="superworker-scroll" role="region" aria-label={t('view.nodes')} tabIndex={0} hidden={props.hidden}>
+      {sections.map(({ group, nodes }) => {
+        const start = offset
+        const isFolded = folded[group.key] === true
+        offset = start + SECTION_HEAD + (isFolded ? 0 : nodes.length * ROW_ESTIMATE)
         return (
           <DetailGroup
             key={group.key}
             group={group}
-            nodes={list}
-            at={project.at}
+            nodes={nodes}
+            at={project!.at}
             cycle={cycle}
             go={props.go}
             stranded={props.stranded}
             openingNode={props.openingNode}
             onOpenNode={props.onOpenNode}
+            folded={isFolded}
+            onToggle={() => setFolded(current => ({ ...current, [group.key]: current[group.key] !== true }))}
+            slice={virtual && !isFolded ? windowOf(start + SECTION_HEAD, nodes.length, view) : undefined}
           />
         )
       })}
     </div>
   )
+}
+
+/** How many rows a section renders, and what stands above and below the slice to keep the scroll height honest. */
+interface Slice {
+  readonly first: number
+  readonly last: number
+  readonly padTop: number
+  readonly padBottom: number
+}
+
+const SECTION_HEAD = 40
+const ROW_ESTIMATE = 34
+const OVERSCAN = 12
+/** Below this many rows nothing is virtualised (ui-notes 011: a small list is safer fully mounted). */
+export const VIRTUAL_MIN = 200
+
+/** The rows of one section a scroller of `view.height` at `view.top` can see, plus the overscan. */
+function windowOf(start: number, count: number, view: { top: number; height: number }): Slice {
+  if (view.height === 0) return { first: 0, last: Math.min(count, OVERSCAN), padTop: 0, padBottom: Math.max(0, (count - OVERSCAN) * ROW_ESTIMATE) }
+  const top = view.top - OVERSCAN * ROW_ESTIMATE
+  const bottom = view.top + view.height + OVERSCAN * ROW_ESTIMATE
+  const first = Math.max(0, Math.min(count, Math.floor((top - start) / ROW_ESTIMATE)))
+  const last = Math.max(first, Math.min(count, Math.ceil((bottom - start) / ROW_ESTIMATE)))
+  return { first, last, padTop: first * ROW_ESTIMATE, padBottom: Math.max(0, (count - last) * ROW_ESTIMATE) }
 }
 
 /** A section's header and the rows under it. */
@@ -122,14 +180,19 @@ function DetailGroup(props: {
   readonly stranded: Readonly<Record<string, string>>
   readonly openingNode: string | null
   readonly onOpenNode: (nodeId: string, cycle: string) => void
+  readonly folded: boolean
+  readonly onToggle: () => void
+  /** The rows a long list actually mounts; `undefined` means all of them. */
+  readonly slice?: Slice | undefined
 }): React.ReactElement {
-  const { group } = props
+  const { group, slice } = props
   const t = useT()
-  const [folded, setFolded] = React.useState(false)
+  const folded = props.folded
+  const shown = slice === undefined ? props.nodes : props.nodes.slice(slice.first, slice.last)
   return (
     <FoldSection
       folded={folded}
-      onToggle={() => setFolded((value) => !value)}
+      onToggle={props.onToggle}
       title={t(group.word)}
       figs={folded ? (
         <React.Fragment>
@@ -139,7 +202,8 @@ function DetailGroup(props: {
       ) : null}
       figsClass="superworker-rowcount"
     >
-      {props.nodes.map((node) => (
+      {slice === undefined ? null : slice.padTop > 0 ? <div style={{ height: slice.padTop }} aria-hidden="true" /> : null}
+      {shown.map((node) => (
         <Row
           key={node.id}
           node={node}
@@ -152,6 +216,7 @@ function DetailGroup(props: {
           onOpenNode={props.onOpenNode}
         />
       ))}
+      {slice === undefined ? null : slice.padBottom > 0 ? <div style={{ height: slice.padBottom }} aria-hidden="true" /> : null}
     </FoldSection>
   )
 }
