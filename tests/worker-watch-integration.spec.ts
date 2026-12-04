@@ -18,7 +18,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { completedWorkerTurn, probeAgent, watchOptions, watchedRun, type Probed } from '../src/app/watch-host.ts'
+import { completedWorkerTurn, probeAgent, reportedAssignment, watchOptions, watchedRun, type Probed } from '../src/app/watch-host.ts'
+import type { Ticket } from '../src/core/model.ts'
 import { workerCompletionKey } from '../src/app/worker-completion.ts'
 import { WorkerWatchdog, type WatchHost, type WatchOptions, type WatchRun } from '../src/app/worker-watchdog.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -65,7 +66,8 @@ function contextOf(lookup: (id: string) => unknown, predicate?: (id: string) => 
 }
 
 /** A watchdog over a real Store, with the probe, the send and the notice all observable. */
-function harness(directory: string, lookup: (id: string) => unknown, predicate?: (id: string) => boolean) {
+function harness(directory: string, lookup: (id: string) => unknown, predicate?: (id: string) => boolean,
+  tickets: { get(id: string): Ticket | undefined } = { get: () => undefined }) {
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   cleanup.push(() => store.close())
   const sent: { id: string; text: string }[] = []
@@ -83,7 +85,9 @@ function harness(directory: string, lookup: (id: string) => unknown, predicate?:
         ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
         ...seen.answer === undefined ? {} : { answer: seen.answer },
         ...seen.turn === undefined ? {} : { turn: seen.turn },
-        ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
+        ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted },
+        // The same wiring `Runtime` uses: a ticket run's result is the Executor's report, not the conversation.
+        ...reportedAssignment(tickets, run) ? { reported: true } : {} }
     },
     send: async (_run, id, text) => { sent.push({ id, text }) },
     notify: (_run, id, text) => { notices.push({ id, text }) },
@@ -283,6 +287,49 @@ describe('the three cases, through the real probe and the real record', () => {
     expect(h.record('watch-1')?.state).toBe('failed')
     expect(h.failures).toEqual([{ id: 'watch-1', reason: expect.stringContaining('budget exhausted') }])
     expect(h.notices.map(item => item.id)).toContain('worker-watch:watch-1:failed')
+  })
+
+  it('takes the Executor report as the result a ticket run needs, so a reported worker is completed and never stalled', async () => {
+    const assignment = { id: 'assignment-1', sessionId: 'session-worker-1', state: 'running',
+      createdAt: new Date(START - 1_000).toISOString(),
+      report: { state: 'completed', summary: 'Fixed the parser and the tests pass.', at: new Date(START + 2 * MINUTE).toISOString() } }
+    const ticket = { id: 'ticket-1', assignments: [assignment] } as unknown as Ticket
+    const h = harness(open(), () => session('session-worker-1', { events: [{ type: 'user/message', time: START }] }), undefined,
+      { get: id => id === 'ticket-1' ? ticket : undefined })
+    h.watchdog.track(run({ ticketId: 'ticket-1', assignmentId: 'assignment-1' }))
+
+    h.at(1 * MINUTE)
+    await h.watchdog.run()
+    // The conversation said nothing at all; the report is the only thing that makes this a result, and it is what the
+    // probe used to drop on the floor.
+    expect(h.observations[0]).toMatchObject({ state: 'idle', answer: '' })
+    expect(h.record('watch-1')?.state).toBe('completed')
+    expect(h.notices).toEqual([])
+    expect(h.sent).toEqual([])
+
+    // Long past every window: a completed run is never re-read as a stall.
+    h.at(60 * MINUTE)
+    await h.watchdog.run()
+    expect(h.record('watch-1')?.state).toBe('completed')
+    expect(h.notices).toEqual([])
+    expect(h.sent).toEqual([])
+    expect(h.failures).toEqual([])
+  })
+
+  it('does not accept the Executor silent stand-in as that report', async () => {
+    const assignment = { id: 'assignment-1', sessionId: 'session-worker-1', state: 'running',
+      createdAt: new Date(START - 1_000).toISOString(),
+      report: { state: 'interrupted', summary: '', at: new Date(START + 2 * MINUTE).toISOString(), by: 'executor', unreported: true } }
+    const ticket = { id: 'ticket-1', assignments: [assignment] } as unknown as Ticket
+    const h = harness(open(), () => session('session-worker-1', { events: [{ type: 'user/message', time: START }] }), undefined,
+      { get: id => id === 'ticket-1' ? ticket : undefined })
+    h.watchdog.track(run({ ticketId: 'ticket-1', assignmentId: 'assignment-1' }))
+
+    h.at(1 * MINUTE)
+    await h.watchdog.run()
+    // The stand-in says only that the turn ended with nothing, which is exactly the case that is not a report.
+    expect(h.record('watch-1')?.state).toBe('tracking')
+    expect(h.notices).toEqual([])
   })
 
   it('confirms a vanished conversation twice before failing it, and never on a timeout', async () => {

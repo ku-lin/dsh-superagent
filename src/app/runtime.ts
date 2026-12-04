@@ -53,7 +53,7 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Patrol, PATROL_DEFAULTS } from './patrol.ts'
-import { lastCompletedTurn, probeAgent, watchOptions, watchedRun, type Probed } from './watch-host.ts'
+import { lastCompletedTurn, probeAgent, reportedAssignment, watchOptions, watchedRun, type Probed } from './watch-host.ts'
 import { WorkerWatchdog } from './worker-watchdog.ts'
 import { LoopGuard } from './loop-guard.ts'
 import { Setup } from './setup.ts'
@@ -550,7 +550,10 @@ export class Runtime extends Service implements SourceHost {
             ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
             ...seen.answer === undefined ? {} : { answer: seen.answer },
             ...seen.turn === undefined ? {} : { turn: seen.turn },
-            ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted } }
+            ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted },
+            // The one authority a ticket run has: the report the Executor wrote. Without it a ticket worker that said
+            // "done" in prose could only ever be judged silent by this probe, which is how a finished run became a stall.
+            ...reportedAssignment(store.tickets, run) ? { reported: true } : {} }
         },
         send: (run, id, text) => sessions.prompt(run.sessionId, id, text, 'queue', () => {
           const agent = ctx.agents.get(run.sessionId as SessionId)

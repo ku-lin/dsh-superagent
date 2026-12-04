@@ -24,8 +24,35 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { WatchObservation, WatchRun } from './worker-watchdog.ts'
 import type { WatchOptions } from './worker-watchdog.ts'
 import { PATROL_DEFAULTS } from './patrol.ts'
+import type { Ticket } from '../core/model.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from './store.ts'
+
+/**
+ * Whether the Executor has already written this hand-off's authoritative report.
+ *
+ * A ticket run has no other authority: a sentence on the conversation is not the report, which is why prose alone never
+ * closes one. `Assignment.report` is that report, and the one shape that is *not* the worker's word is the `unreported`
+ * stand-in the Executor writes when its turn ended with nothing — so that shape is excluded. A report written before the
+ * hand-off describes earlier work and says nothing about this run.
+ *
+ * A non-ticket run never needs this: its evidence is the completed turn and its answer, which the caller checks alone.
+ */
+export function reportedAssignment(tickets: { get(id: string): Ticket | undefined }, run: WatchRun): boolean {
+  if (run.ticketId === undefined) return false
+  const ticket = tickets.get(run.ticketId)
+  if (ticket === undefined) return false
+  // The assignment that carried this hand-off, or — for a hand-off that did not name one — the one on this conversation.
+  const candidates = run.assignmentId === undefined
+    ? ticket.assignments.filter(assignment => assignment.sessionId === run.sessionId)
+    : ticket.assignments.filter(assignment => assignment.id === run.assignmentId)
+  return candidates.some(assignment => {
+    const report = assignment.report
+    if (report === undefined || report.unreported === true) return false
+    const at = Date.parse(report.at)
+    return Number.isFinite(at) && at >= run.startedAt
+  })
+}
 
 /**
  * Bounds reply inspection to recent events from the hand-off's snapshot. Turn-start lookup may reach farther back
