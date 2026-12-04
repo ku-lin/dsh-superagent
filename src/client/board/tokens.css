@@ -500,7 +500,8 @@
   background: var(--dsw-alias-button-primary-fill);
   border-color: var(--dsw-alias-button-primary-fill);
   box-shadow: none;
-  color: var(--dsw-alias-brand-text);
+  /* The text the host puts on a primary fill: brand-text is the brand colour itself in the light theme. */
+  color: var(--dsw-alias-label-primary-inverted);
 }
 
 .superworker-page .superworker-segbtn:focus-visible {
