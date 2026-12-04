@@ -132,7 +132,18 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
 }
 
 /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
-export async function startRuntime(seed?: (store: Store) => void) {
+/**
+ * A skills service for the Agent contexts this fixture creates. Its default has no catalog: a plugin that wants the
+ * card-scoped loader must detect the missing registry and register nothing. A test that needs a real catalog passes one
+ * whose list/get read actual skill roots (or a temporary one), so the loader can be exercised end to end.
+ */
+export type SkillStub = {
+  register?: () => () => void
+  list?: (options?: unknown) => Promise<{ name: string; description: string }[]>
+  get?: (name: string, options?: unknown) => Promise<{ name: string; content: string } | undefined>
+}
+
+export async function startRuntime(seed?: (store: Store) => void, skills?: SkillStub) {
   const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
@@ -190,7 +201,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
       tools.set(sessionId, sessionTools)
       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
       agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
-      agentCtx.reflect.provide('skills', { register: () => () => {} })
+      agentCtx.reflect.provide('skills', skills ?? { register: () => () => {} })
       agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
         // A pending message taken out, as DSH's inbox does by its id.

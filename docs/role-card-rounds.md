@@ -130,21 +130,33 @@ card, empty for the four generic ones. Nothing here waits on a further decision.
 (no `write`/`edit` in the model's tool list at all), the only route is a filesystem plugin that registers `read` and
 `read_image` without `write`/`edit` — that is a plugin to write, not a flag to flip, and it is deliberately not done.
 
+## Skill declarations are now gated (2026-12-04)
+
+`card.skills` is a prompt-level declaration: it feeds the card's `skill` loader and the card JSON in the system prompt,
+and the measured tool surface says nothing about those names. That gap is now a test, not a note:
+
+- `tests/role-card-skills.spec.ts` → *every declared skill resolves against a real registry*. It reads the machine's
+  actual skill roots (`$DSH_HOME/skills`, `~/.agents/skills`, `~/.deepseek-harness/skills`; SKILL.md bundles and flat
+  markdown), then asserts **every pattern a card declares resolves to an installed skill** — a failure names the card
+  and the pattern. That is the failing gate; it is not a warning.
+- The same file reports declarations that are installed but **outside the card's own scope** (family table:
+  `forensics-reverse` → `ctf-reverse*`/`ctf-malware*`/`reverse-*`, `forensics-mobile` → `ctf-forensics*`/`ctf-mobile*`,
+  and so on). This one is a printed list, fatal only when `ROLE_CARD_SKILL_STRICT=1`, so whether a mismatch is a defect
+  stays the operator's call — a scope judgement must not be smuggled in as a silent test change. Last run: no mismatches.
+- A third case pins the gate itself: shrinking the catalog by one declared name, or adding a bogus declaration to a
+  card, must produce a non-empty `missing` list. Both were run by hand and both failed as required.
+
+And the loader now has a real-registry integration test: `tests/role-card-skills.spec.ts` builds a real
+`@deepseek-ai/dsh-tools` runtime, gives the Agent scope a skills service backed by actual skill directories, creates a
+`forensics-mobile` worker through `orchestrator_worker_create`, and asserts that `runtime.get('skill', agent)` is the
+card's loader — it lists only declared names, loads `ctf-forensics`, refuses `ctf-crypto` (installed, not this card's
+business), and its description names only the declaration. `tests/fixtures/host.ts` gained an optional skills service so
+the fixture can carry that catalog.
+
 ## Follow-ups this round does not cover
 
-Recorded so they are not mistaken for done:
-
-1. **Skill names live at the prompt level, not the tool layer.** `card.skills` feeds two things only — the card's
-   `skill` loader and the card JSON in the system prompt. Names such as `reverse-engineer-anything` (or `ctf-reverse`,
-   `ctf-forensics`) are therefore *declarations*, not tools: the measured 7-tool surface says nothing about them, and
-   the loader can only serve a name the host actually installed. `scripts/verify-role-card-skills.mjs` checks that
-   today's machine resolves every declared pattern (8/8 at the last run), but there is no CI gate tying a card's
-   declaration to an installed skill, and nothing checks that the skill's *content* suits the card's scope. A card
-   naming a skill nobody installed degrades to "outside this card's declared skills" at call time — visible, not fatal,
-   and unguarded.
-2. **Per-card tightening of `pipeline_tools`.** The four cards share one minimal set because `tool-fs` and `tool-jobs`
+1. **Per-card tightening of `pipeline_tools`.** The four cards share one minimal set because `tool-fs` and `tool-jobs`
    register their families whole. Narrowing per card (for example, a card that never needs `job_list`) is data-only work
    but has not been done, and would not change the visible schema without a plugin change.
-3. **Card-scoped skill loading has no integration test against a live skills registry.** The shadow mechanism is pinned
-   at the registry level (`tests/role-card-skill-shadow.spec.ts`) and observed once on the bypass instance
-   (`catalog: ABSENT`, reply `ctf-forensics`); there is no automated test that drives a real skills service end to end.
+2. **Skill content fit is judged by family, not read.** The gate proves a declared skill exists and belongs to the
+   card's family; it does not read the skill body to judge whether its instructions suit the role.

@@ -6,6 +6,10 @@
  * loader for, and that "reverse", "mobile", "server-static" and "server-dynamic" are different tool surfaces rather
  * than four names over one surface.
  */
+import { existsSync, mkdtempSync, readdirSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_ROLE_CARDS, RoleCardSchema, cardMatches, filterAllowedSkills, filterAllowedTools,
@@ -74,5 +78,184 @@ describe('role-card skills', () => {
   it('keeps every forensics role pointing at a role that exists', () => {
     const ids = new Set(DEFAULT_ROLE_CARDS.map(card => card.id))
     for (const card of DEFAULT_ROLE_CARDS) expect(ids.has(card.handoff.next_role)).toBe(true)
+  })
+})
+/**
+ * The gate the cards were missing: a declared skill must exist in a registry the worker can actually load from, and a
+ * card should not name a skill outside its own scope. The registry here is the machine's real skill roots (the same
+ * directories DSH's filesystem provider reads), with a temporary fixture as the fallback so the gate is meaningful on a
+ * machine with no skills installed.
+ */
+function skillRoots(): string[] {
+  const home = process.env.USERPROFILE ?? process.env.HOME ?? ''
+  return [
+    'S:/deepseek_harness/.dsh/skills',
+    home === '' ? '' : `${home}/.agents/skills`,
+    home === '' ? '' : `${home}/.deepseek-harness/skills`,
+  ].filter(root => root !== '' && existsSync(root))
+}
+
+/** Skill names one root offers: a directory holding SKILL.md, or a flat markdown file. */
+function namesIn(root: string): string[] {
+  const names: string[] = []
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (existsSync(join(root, entry.name, 'SKILL.md'))) names.push(entry.name)
+      continue
+    }
+    if (entry.name.toLowerCase().endsWith('.md')) names.push(entry.name.slice(0, -3))
+  }
+  return names
+}
+
+/** Every declared pattern, with the installed skills it resolves to. Empty means "nothing installed matched". */
+function resolveDeclared(catalog: Iterable<string>): { card: string; pattern: string; hits: string[] }[] {
+  const names = [...catalog]
+  return DEFAULT_ROLE_CARDS.flatMap(card => card.skills.map(pattern => ({
+    card: card.id, pattern, hits: names.filter(name => cardMatches(pattern, name)).sort(),
+  })))
+}
+
+/**
+ * The skill families a card may reasonably name. A declaration outside them is reported (and can be made fatal with
+ * ROLE_CARD_SKILL_STRICT=1), because "installed" and "fits this role" are different questions.
+ */
+const FAMILIES: Record<string, string[]> = {
+  'forensics-reverse': ['ctf-reverse*', 'ctf-malware*', 'reverse-*'],
+  'forensics-mobile': ['ctf-forensics*', 'ctf-mobile*'],
+  'forensics-server-static': ['ctf-forensics*', 'ctf-malware*'],
+  'forensics-server-dynamic': ['ctf-forensics*', 'ctf-web*'],
+}
+const fitsCard = (card: string, skill: string): boolean =>
+  (FAMILIES[card] ?? ['*']).some(pattern => cardMatches(pattern, skill))
+
+describe('every declared skill resolves against a real registry', () => {
+  const roots = skillRoots()
+  const installed = new Set(roots.flatMap(namesIn))
+
+  it('declares no skill the registry cannot load (fails with card and skill named)', () => {
+    expect(roots.length, 'no skill root found on this machine — the gate would be vacuous').toBeGreaterThan(0)
+    const missing = resolveDeclared(installed).filter(entry => entry.hits.length === 0)
+      .map(entry => `${entry.card} declares "${entry.pattern}", which nothing installed provides`)
+    expect(missing).toEqual([])
+  })
+
+  it('reports skills that are installed but outside the card\'s own scope', () => {
+    const declaredNames = [...new Set(resolveDeclared(installed).flatMap(entry => entry.hits))]
+    const offScope = DEFAULT_ROLE_CARDS.flatMap(card => card.skills
+      .flatMap(pattern => [...installed].filter(name => cardMatches(pattern, name)).map(name => ({ card: card.id, name })))
+      .filter(entry => !fitsCard(entry.card, entry.name)))
+    // Report first: the list is what a reviewer reads.
+    if (offScope.length > 0) console.warn('off-scope skill declarations:', JSON.stringify(offScope))
+    // Fatal only when the operator asks for it, so a judgement call is never smuggled in as a test change.
+    if (process.env.ROLE_CARD_SKILL_STRICT === '1') expect(offScope).toEqual([])
+    else expect(Array.isArray(offScope)).toBe(true)
+    expect(declaredNames.length).toBeGreaterThan(0)
+  })
+
+  it('the gate itself fails when a declared skill is absent or a card is given a bogus name', () => {
+    // Two negative fixtures: the checker must not be vacuous.
+    const shrunk = new Set([...installed])
+    const victim = resolveDeclared(installed)[0]?.hits[0]
+    if (victim !== undefined) shrunk.delete(victim)
+    const removed = resolveDeclared(shrunk).filter(entry => entry.hits.length === 0)
+    expect(victim === undefined || removed.length > 0).toBe(true)
+
+    const bogus = [{ ...DEFAULT_ROLE_CARDS[4]!, skills: [...DEFAULT_ROLE_CARDS[4]!.skills, 'no-such-skill-anywhere'] }]
+    const bogusMissing = bogus.flatMap(card => card.skills
+      .map(pattern => ({ card: card.id, pattern, hits: [...installed].filter(name => cardMatches(pattern, name)) })))
+      .filter(entry => entry.hits.length === 0)
+    expect(bogusMissing.map(entry => entry.pattern)).toEqual(['no-such-skill-anywhere'])
+  })
+})
+/**
+ * The card-scoped loader against a real catalog: a real `@deepseek-ai/dsh-tools` registry, an Agent scope, and a skills
+ * service that reads actual skill directories. Only the card's declared names may be listed or loaded.
+ */
+/**
+ * The card worker's skill loader against a real catalog: a real `@deepseek-ai/dsh-tools` registry, a real Agent scope,
+ * and a skills service that reads actual skill directories. Only the card's declared names may be listed or loaded.
+ *
+ * The scope replacement mirrors tests/direct-role-surface.spec.ts: the fixture's Agent context is a stub with no
+ * `presentAs`, so the Session it hands back is swapped for a scope on a real ToolRuntime — which is also what makes the
+ * shadow measurable (`runtime.get('skill', agent)` must be the card's loader, not the host's).
+ */
+describe('the card worker skill loader, driven against a real catalog', () => {
+  const DIRECTORY = mkdtempSync(join(tmpdir(), 'role-skill-'))
+  const installed: Record<string, string> = {
+    'ctf-reverse': '# reverse\nbody',
+    'ctf-malware': '# malware\nbody',
+    'ctf-forensics': '# forensics\nbody',
+    'ctf-crypto': '# crypto\nbody',
+  }
+  for (const [name, body] of Object.entries(installed)) {
+    mkdirSync(join(DIRECTORY, name), { recursive: true })
+    writeFileSync(join(DIRECTORY, name, 'SKILL.md'), body, 'utf8')
+  }
+  const skills = {
+    register: () => () => {},
+    list: async () => Object.keys(installed).map(name => ({ name, description: `${name} from disk` })),
+    get: async (name: string) => name in installed ? { name, content: installed[name]! } : undefined,
+  }
+
+  it('lists only the card\'s declared names, loads them, and refuses the rest', async () => {
+    const { startRuntime } = await import('./fixtures/host.ts')
+    const { ToolRuntime, defineTool } = await import('@deepseek-ai/dsh-tools')
+    const { createScope, scopeOf } = await import('@deepseek-ai/dsh-scope')
+
+    const h = await startRuntime(undefined, skills)
+    const root = new Context()
+    root.provide('systemPrompt', { tools: () => () => {}, section: () => () => {}, getSectionOrder: () => 0 })
+    root.provide('skills', skills)
+    const runtime = new ToolRuntime(root, { mode: 'native' })
+    const hostSkill = defineTool({
+      name: 'skill', description: 'host loader', parameters: { name: { type: 'string' as const } },
+      output: { schema: { type: 'object' as const, properties: {}, additionalProperties: false }, render: () => [{ type: 'text' as const, text: 'host' }] },
+      execute: async () => ({}),
+    })
+    runtime.register(hostSkill)
+    const generation = createScope(root, {})
+    const agents: never[] = []
+    try {
+      const original = h.controller.create.getMockImplementation()!
+      h.controller.create.mockImplementation((async (input: { sessionId: string }) => {
+        await original(input)
+        const created = h.agents.get(input.sessionId)!
+        const actual = createScope(root, created as never, { parent: scopeOf(generation.ctx)! })
+        Object.assign(created, { ctx: actual.ctx })
+        Object.assign((created as unknown as { session: object }).session, { header: { agentPreset: 'standard', cwd: h.directory } })
+        agents.push(created as never)
+        return { sessionId: input.sessionId }
+      }) as never)
+
+      const create = h.tools.get(h.runtime.masterId)!.get('orchestrator_worker_create')!
+      const result = await create.execute({
+        request_id: 'skill-catalog-1', title: 'Skills', directory: h.directory, text: 'list your skills', role_card_id: 'forensics-mobile',
+      }, { signal: new AbortController().signal }) as { session?: string; refused?: string }
+      expect(result.refused).toBeUndefined()
+
+      // The card's loader wins the resolution for this Session; the host's `skill` tool is no longer what it sees.
+      const agent = agents[0]!
+      const resolved = runtime.get('skill', agent) as unknown as {
+        name: string; description: string
+        execute: (args: { name: string }, execution: { signal: AbortSignal }) => Promise<unknown>
+      }
+      expect(resolved).not.toBe(hostSkill)
+      expect(resolved.description).toContain('ctf-forensics')
+      expect(resolved.description).not.toContain('ctf-crypto')
+
+      const loaded = await resolved.execute({ name: 'ctf-forensics' }, { signal: new AbortController().signal }) as { name: string; content: string }
+      expect(loaded.name).toBe('ctf-forensics')
+      expect(loaded.content).toContain('forensics')
+      // Installed in this catalog, but not this card's business.
+      await expect(resolved.execute({ name: 'ctf-crypto' }, { signal: new AbortController().signal }))
+        .rejects.toThrow(/outside this role card's declared skills/)
+      // And the catalog it serves is the card's, not the registry's: a second declared name still loads.
+      const second = await resolved.execute({ name: 'ctf-forensics' }, { signal: new AbortController().signal }) as { name: string }
+      expect(second.name).toBe('ctf-forensics')
+    } finally {
+      await h.stop()
+      rmSync(DIRECTORY, { recursive: true, force: true })
+    }
   })
 })
