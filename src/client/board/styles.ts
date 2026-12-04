@@ -6,8 +6,9 @@
  * `board.css` is the cascade that resolves against it. Mounted the other way round, every length and colour falls
  * back to nothing and the pane draws as unlabelled boxes.
  *
- * This module is not called yet: the board is mounted in R6.6, which is blocked on files another line holds. Until
- * then it exists so the build can prove the two sheets bundle, and so the mount has one obvious door.
+ * This module is called from `src/client/index.tsx`'s `apply()`, right after the panel's own sheet: the board renders
+ * inside the management panel, which is a different React tree from the sidebar foot, so the stylesheet has to be in
+ * `document.head` rather than inside a component. `tests/board-mount-styles.spec.ts` holds both the call and the tag.
  */
 import BOARD from './board.css?raw'
 import TOKENS from './tokens.css?raw'

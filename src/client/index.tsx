@@ -25,6 +25,7 @@ import { TaskRail } from './task-rail.tsx'
 import { defaultTreeStyle } from './trajectory-default.ts'
 import { loadSessionTitles, mountSessionLinks } from './session-links.ts'
 import { mountStyles } from './styles.ts'
+import { mountBoardStyles } from './board/styles.ts'
 import type { T } from './text.ts'
 
 type ClientContext = Context & { sessions: ISessions }
@@ -63,6 +64,10 @@ export function apply(ctx: ClientContext): void {
   // Before any slot renders: the sidebar foot renders outside the panel's React tree, so the panel's own <style> never
   // reached it and the Router button there fell back to user-agent button styling. See styles.ts.
   mountStyles()
+  // The board's own two sheets (the token ladder first, then the cascade). Mounted here rather than from the board
+  // component because the panel can render into more than one React tree, and a stylesheet that lives inside one of
+  // them never reaches the other — the same reason `mountStyles` exists.
+  mountBoardStyles()
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   // dsh-process-tree's own default renders every tool call as generated Python source; the panel's conversations are
   // about what the Router did, so the default moves to a plain outline unless the person has already chosen a style.

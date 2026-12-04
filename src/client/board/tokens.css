@@ -19,6 +19,17 @@
   height: 100%;
 }
 
+/* The four lengths the row and list layout read. They were defined by the upstream main panel's sheet, and the port
+ * carried every user of them without carrying the definitions: with these missing, a row has no fixed height and the
+ * detail list has no top/foot inset, so the list collapses to content height and the windowing estimate (34px) no
+ * longer matches what is drawn. Values are the upstream ones, verbatim. */
+.superworker-page {
+  --superworker-row: 34px;
+  --superworker-mark: 14px;
+  --superworker-detail-top: 12px;
+  --superworker-detail-foot: 20px;
+}
+
 .superworker-page {
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-s-14);
