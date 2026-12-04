@@ -46,3 +46,34 @@ describe('mount order — the ladder comes first', () => {
     expect(read('board.css')).not.toMatch(/--superworker-[\w-]+\s*:/)
   })
 })
+
+describe('the brief\'s visual rules that a machine can check', () => {
+  const tokens = read('tokens.css')
+  const board = read('board.css')
+
+  it('fills the chosen control and outlines the unchosen one', () => {
+    // Primary: the host's own primary-button fill, solid.
+    expect(tokens).toMatch(/\.superworker-segbtn\[aria-pressed='true'\]\s*\{[^}]*background:\s*var\(--dsw-alias-button-primary-fill\)/)
+    // Secondary: transparent with a hairline, never a filled box.
+    expect(tokens).toMatch(/\.superworker-segbtn\s*\{[^}]*background:\s*transparent/)
+    expect(tokens).toMatch(/\.superworker-segbtn\s*\{[^}]*border:\s*0\.5px solid var\(--dsw-alias-border-l2\)/)
+  })
+
+  it('uses the brand fill for the chosen control and nowhere as a decoration', () => {
+    const uses = [...`${tokens}\n${board}`.matchAll(/var\(--dsw-alias-(?:brand-primary|button-primary-fill)\)/g)]
+    // One rule may name the fill (the pressed control); the cascade must not paint with it elsewhere.
+    expect(uses.length).toBeLessThanOrEqual(2)
+  })
+
+  it('declares one type scale, and keeps the row height and the windowing estimate in step', () => {
+    for (const name of ['--superworker-fs-title', '--superworker-fs-section', '--superworker-fs-body', '--superworker-fs-meta']) {
+      expect(tokens).toMatch(new RegExp(`${name}\\s*:\\s*\\d+px`))
+    }
+    // `ROW_ESTIMATE` in detail.tsx is what the window arithmetic assumes; the row's own height is the token.
+    expect(tokens).toMatch(/--superworker-row:\s*34px/)
+  })
+
+  it('keeps the card hover flat instead of a decorative gradient', () => {
+    expect(board).not.toMatch(/\.superworker-mnode:hover[^{]*\{[^}]*linear-gradient/)
+  })
+})

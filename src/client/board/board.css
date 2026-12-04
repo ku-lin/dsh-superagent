@@ -196,7 +196,8 @@
  * amount. */
 .superworker-page .superworker-mnode:hover,
 .superworker-page .superworker-mnode:focus-visible {
-  background-image: linear-gradient(var(--dsw-alias-interactive-bg-hover), var(--dsw-alias-interactive-bg-hover));
+  /* A flat hover fill, not a gradient veil: the brief keeps decoration out of the way of the reading. */
+  background-color: var(--dsw-alias-interactive-bg-hover);
 }
 
 /* A card takes the host's ring, not a brand-coloured one: two ring colours in one panel is the fault ui-notes 010 names. */
@@ -238,9 +239,9 @@
 .superworker-page .superworker-mtitle {
   flex: none;
   overflow: hidden;
-  font-size: 18px;
+  font-size: var(--superworker-fs-section);
   font-weight: 500;
-  line-height: 26px;
+  line-height: 24px;
   color: var(--dsw-alias-label-tertiary);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -261,14 +262,14 @@
   gap: 8px;
   overflow: hidden;
   margin-top: auto;
-  font-size: 11px;
-  line-height: 15px;
+  font-size: var(--superworker-fs-meta);
+  line-height: 18px;
   white-space: nowrap;
 }
 
 .superworker-page .superworker-mtime {
   margin-left: auto;
-  font-size: 10px;
+  font-size: var(--superworker-fs-meta);
   color: var(--dsw-alias-label-caption);
 }
 
@@ -404,9 +405,9 @@
 .superworker-page .superworker-row {
   display: grid;
   grid-template-columns: var(--superworker-mark) minmax(0, 1fr) auto;
-  column-gap: 12px;
+  column-gap: var(--superworker-space);
   align-items: center;
-  padding: 0 8px;
+  padding: 0 var(--superworker-space);
   border-radius: var(--dsw-radius-xs);
   height: var(--superworker-row);
 }
@@ -450,8 +451,8 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 13px;
+  gap: var(--superworker-space);
+  font-size: var(--superworker-fs-meta);
   line-height: 20px;
   color: var(--dsw-alias-label-secondary);
   white-space: nowrap;
@@ -483,7 +484,7 @@
 }
 
 .superworker-page .superworker-board .superworker-sec + .superworker-sec {
-  margin-top: 22px;
+  margin-top: var(--superworker-space-block);
 }
 
 .superworker-page .superworker-board .superworker-rowhead {

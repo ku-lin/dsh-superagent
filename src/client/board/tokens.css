@@ -30,6 +30,21 @@
   --superworker-detail-foot: 20px;
 }
 
+/* One type scale and one spacing scale for the whole board, so no rule invents a fifth size.
+ *
+ * Four levels, as the front-end brief asks: a card's title at 20, a section head at 16, body and row titles at 14,
+ * metadata at 12. (The brief's 28 is for a page headline; this pane is a side column and has none — recorded here so
+ * the missing level is a decision, not an oversight.) Spacing is the 8px grid: related 8, same group 16, blocks 24. */
+.superworker-page {
+  --superworker-fs-title: 20px;
+  --superworker-fs-section: 16px;
+  --superworker-fs-body: 14px;
+  --superworker-fs-meta: 12px;
+  --superworker-space: 8px;
+  --superworker-space-group: 16px;
+  --superworker-space-block: 24px;
+}
+
 .superworker-page {
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-s-14);
@@ -325,8 +340,8 @@
   flex: none;
   overflow: hidden;
   font-family: var(--dsw-font-family);
-  font-size: 11px;
-  line-height: 15px;
+  font-size: var(--superworker-fs-meta);
+  line-height: 18px;
   color: var(--dsw-alias-label-caption);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -463,11 +478,13 @@
   height: 28px;
   margin: 0;
   padding: 0 12px;
-  border: 0;
+  /* A secondary control is an outline, not a filled box: the fill is reserved for the chosen one below. */
+  border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-secondary);
-  font: var(--dsw-font-xs-13);
+  font-size: var(--superworker-fs-body);
+  line-height: 20px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -477,10 +494,13 @@
   color: var(--dsw-alias-label-primary);
 }
 
+/* The chosen drawing is the one primary action this band has: a solid fill from the host's own primary button
+ * tokens, with the text colour the host pairs with that fill. */
 .superworker-page .superworker-segbtn[aria-pressed='true'] {
-  background: var(--dsw-alias-bg-layer-1);
-  box-shadow: var(--dsw-elevation-soft);
-  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-button-primary-fill);
+  border-color: var(--dsw-alias-button-primary-fill);
+  box-shadow: none;
+  color: var(--dsw-alias-brand-text);
 }
 
 .superworker-page .superworker-segbtn:focus-visible {
@@ -543,7 +563,10 @@
   grid-column: 1 / -1;
   grid-row: 1;
   justify-self: start;
-  font: var(--dsw-font-xs-strong-13);
+  /* A section head is the second level, not a bold body line: size carries it, weight stays 500. */
+  font-size: var(--superworker-fs-section);
+  line-height: 22px;
+  font-weight: 500;
   color: var(--dsw-alias-label-primary);
 }
 
