@@ -7,7 +7,7 @@ import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 import type { AuditEntry, RouterSwitch } from './app/control.ts'
-import type { FailureRecord } from './app/failures.ts'
+import type { FailureQuiet, FailureRecord } from './app/failures.ts'
 import type { PatrolState } from './app/patrol.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
@@ -37,7 +37,8 @@ export const KV = {
    * patrol's baseline (the finding set the Router was last told about). */
   runtime: { masterId: record<string>('master-id'), greeted: record<string>('master-greeted'),
     router: record<RouterSwitch>('router-switch'), audit: record<AuditEntry[]>('audit'),
-    failures: record<FailureRecord[]>('failures'), patrol: record<PatrolState>('patrol'),
+    failures: record<FailureRecord[]>('failures'), failureQuiet: record<Record<string, FailureQuiet>>('failure-quiet'),
+    patrol: record<PatrolState>('patrol'),
     loopGuardSpent: family<number, [session: string]>('router-loop-guard-spent:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),

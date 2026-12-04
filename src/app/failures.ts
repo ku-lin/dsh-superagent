@@ -40,18 +40,31 @@ export interface FailureRecord {
   readonly exitCode?: number
   /** The assignment that was running, when an executor path named it. */
   readonly assignmentId?: string
+  /** This record used the last alert the same failure will ever get; later occurrences are silent. */
+  readonly abandoned?: true
 }
 
 /** How many records the log keeps; older ones drop off the front. */
 export const FAILURE_LIMIT = 200
 /**
- * How long a repeated `ticket + session + kind` stays quiet.
+ * How long a repeated `ticket + session + kind` stays quiet, by occurrence.
  *
  * A single incident reaches several code paths at once — a turn errors, then the agent errors, then the session is
  * disposed — and each would otherwise wake the Router with its own alert. One alert per incident is what a person
- * reads; sixty seconds matches the window the panel and the Router both work on.
+ * reads; sixty seconds matches the window the panel and the Router both work on. A failure that keeps recurring is not
+ * a new incident every minute, so each further alert waits twice as long, up to half an hour.
  */
-export const FAILURE_DEDUPE_MS = 60_000
+export const FAILURE_QUIET_MS: readonly number[] = [60_000, 2 * 60_000, 4 * 60_000, 8 * 60_000, 16 * 60_000, 30 * 60_000]
+/** Alerts one failure key may ever produce; the last of them is marked `abandoned`. */
+export const FAILURE_ABANDON_AFTER = 6
+/** The dedupe window the first occurrence uses, kept as a named export for callers that reason about it. */
+export const FAILURE_DEDUPE_MS = FAILURE_QUIET_MS[0]!
+/**
+ * What the log remembers about one failure key between processes: how many alerts it has produced, and when the last
+ * one left. Persisted, because an in-memory window is re-opened by every restart — which is how one exhausted recovery
+ * became a stream of `worker_failure` messages under the same conditions.
+ */
+export interface FailureQuiet { count: number; notifiedAt: number }
 /** Characters kept from one failure's detail, so a stack trace cannot fill the log or the Router's queue. */
 export const FAILURE_DETAIL_CHARS = 600
 
@@ -96,9 +109,14 @@ export function failureRelay(record: FailureRecord): string {
   return JSON.stringify({ kind: 'worker_failure', failure_id: record.id, ticket_id: record.ticketId ?? null,
     session: record.sessionId ?? null, failure_kind: record.kind, reported_by: record.source, detail: record.detail,
     at: record.at, ...record.exitCode === undefined ? {} : { exit_code: record.exitCode },
-    note: 'A fixed code path recorded this, not a model: the worker or its process stopped because of an error. '
-      + 'Nothing is waiting on your judgement of the cause; read the failure list, then decide whether the ticket '
-      + 'needs a retry, a stop, or a person.' })
+    ...record.abandoned !== true ? {} : { abandoned: true },
+    note: record.abandoned === true
+      ? 'A fixed code path recorded this, not a model. This is the LAST alert for this failure: it has already been '
+        + 'reported and keeps recurring, so the log now keeps it quiet instead of waking you again. Read the failure '
+        + 'list; nothing further will arrive for it.'
+      : 'A fixed code path recorded this, not a model: the worker or its process stopped because of an error. '
+        + 'Nothing is waiting on your judgement of the cause; read the failure list, then decide whether the ticket '
+        + 'needs a retry, a stop, or a person.' })
 }
 
 /** Host dependencies of {@link FailureLog}. */
@@ -118,8 +136,6 @@ export interface FailureHost {
  * leaves neither a record nor an alert behind.
  */
 export class FailureLog {
-  /** When each `ticket|session|kind` was last recorded, in this process; the dedupe window needs no persistence. */
-  private readonly seen = new Map<string, number>()
   constructor(private readonly host: FailureHost, private readonly now: () => number = Date.now) {}
 
   /** The log, oldest first, as `GET worker/failures` and the panel list it. */
@@ -137,22 +153,35 @@ export class FailureLog {
     const detail = oneLine(input.detail)
     const dedupe = `${input.ticketId ?? ''}|${input.sessionId ?? ''}|${input.kind}|${input.dedupeKey ?? ''}`
     const at = this.now()
-    const previous = this.seen.get(dedupe)
-    if (previous !== undefined && at - previous < FAILURE_DEDUPE_MS) return undefined
-    // Prune the window so a long-lived process does not grow one entry per incident for ever.
-    for (const [name, when] of this.seen) if (at - when >= FAILURE_DEDUPE_MS) this.seen.delete(name)
-    this.seen.set(dedupe, at)
-    const record: FailureRecord = { id: key('failure', input.ticketId ?? '', input.sessionId ?? '', input.kind, detail, String(at), input.dedupeKey ?? ''),
+    const quiet = this.host.store.get(KV.runtime.failureQuiet) ?? {}
+    const previous = quiet[dedupe]
+    if (previous !== undefined) {
+      // Every alert this failure will ever produce has already been spent: a report that keeps recurring is the same
+      // report, and waking the Router with it again is what turned one exhausted recovery into a stream of messages.
+      if (previous.count >= FAILURE_ABANDON_AFTER) return undefined
+      const wait = FAILURE_QUIET_MS[Math.min(previous.count - 1, FAILURE_QUIET_MS.length - 1)]!
+      if (at - previous.notifiedAt < wait) return undefined
+    }
+    const count = (previous?.count ?? 0) + 1
+    // The last alert says so, because the record that follows it is never announced: this is the point where the log
+    // gives up on the failure instead of repeating it.
+    const abandoned = count >= FAILURE_ABANDON_AFTER
+    // Identity is the occurrence, not the clock: a restart that re-reads the same failure must not mint a new id, or the
+    // queue would deliver it as a different message.
+    const record: FailureRecord = { id: key('failure', input.ticketId ?? '', input.sessionId ?? '', input.kind, detail,
+      input.dedupeKey ?? '', String(count)),
       at: new Date(at).toISOString(), kind: input.kind, source: input.source, detail,
       ...input.ticketId === undefined ? {} : { ticketId: input.ticketId },
       ...input.sessionId === undefined ? {} : { sessionId: input.sessionId },
       ...input.assignmentId === undefined ? {} : { assignmentId: input.assignmentId },
-      ...input.exitCode === undefined ? {} : { exitCode: input.exitCode } }
+      ...input.exitCode === undefined ? {} : { exitCode: input.exitCode },
+      ...abandoned ? { abandoned: true } : {} }
     const store = this.host.store
     // The queue row joins the same transaction as the log entry, exactly as the executor's own failure relay does: a
     // caller whose ticket write rolls back leaves neither the record nor the alert behind.
     store.atomic(() => {
       store.set(KV.runtime.failures, [...this.list(), record].slice(-FAILURE_LIMIT))
+      store.set(KV.runtime.failureQuiet, quietWith(quiet, dedupe, { count, notifiedAt: at }))
       if (input.notifyRouter !== false) {
         if (input.routerId === undefined) this.host.routerMessage(`failure:${record.id}`, failureRelay(record))
         else this.host.routerMessage(`failure:${record.id}`, failureRelay(record), input.routerId)
@@ -161,4 +190,13 @@ export class FailureLog {
     this.host.publish?.(record)
     return record
   }
+}
+
+/** How many failure keys the quiet map remembers; older incidents drop off. */
+export const FAILURE_QUIET_LIMIT = 200
+/** The quiet map with this occurrence recorded, bounded so a long-lived process cannot grow one entry per incident. */
+function quietWith(quiet: Readonly<Record<string, FailureQuiet>>, dedupe: string, entry: FailureQuiet): Record<string, FailureQuiet> {
+  const kept = Object.entries(quiet).filter(([name]) => name !== dedupe)
+    .sort((a, b) => b[1].notifiedAt - a[1].notifiedAt).slice(0, FAILURE_QUIET_LIMIT - 1)
+  return Object.fromEntries([...kept, [dedupe, entry]])
 }

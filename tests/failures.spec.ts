@@ -8,7 +8,7 @@
  * Router and the panel would see.
  */
 import { describe, expect, it } from 'vitest'
-import { FailureLog, exitCodeOf, failureRelay, oneLine, FAILURE_DEDUPE_MS, FAILURE_LIMIT } from '../src/app/failures.ts'
+import { FailureLog, exitCodeOf, failureRelay, oneLine, FAILURE_ABANDON_AFTER, FAILURE_DEDUPE_MS, FAILURE_LIMIT, FAILURE_QUIET_MS } from '../src/app/failures.ts'
 import type { FailureRecord } from '../src/app/failures.ts'
 import { registerHttp } from '../src/app/http.ts'
 import type { HttpHost } from '../src/app/http.ts'
@@ -87,6 +87,52 @@ describe('FailureLog', () => {
     clock += 1_500
     expect(failures.record({ ...input, detail: 'a new incident' })).toBeDefined()
     expect(queued).toHaveLength(2)
+  })
+
+  it('keeps its quiet state across a restart, so one incident is not re-announced by the next process', () => {
+    let clock = 1_000_000
+    const first = log(() => clock)
+    const input = { kind: 'crash' as const, source: 'session' as const, detail: 'worker stopped', ticketId: 't1', sessionId: 'worker-t1' }
+    expect(first.failures.record(input)).toBeDefined()
+    expect(first.queued).toHaveLength(1)
+
+    // The process comes back with the same store: the window is durable, so the same incident stays quiet.
+    const restarted = new FailureLog({ store: first.store,
+      routerMessage: (id, text) => { first.queued.push({ id, text }) }, publish: () => {} }, () => clock)
+    clock += 1_000
+    expect(restarted.record({ ...input, detail: 'worker stopped again' })).toBeUndefined()
+    expect(first.queued).toHaveLength(1)
+  })
+
+  it('gives one failure a bounded number of alerts and then abandons it', () => {
+    let clock = 1_000_000
+    const { failures, queued } = log(() => clock)
+    const input = { kind: 'report-failed' as const, source: 'executor' as const, detail: 'recovery exhausted', ticketId: 't1' }
+    expect(failures.record(input)).toBeDefined()
+    // Each further alert waits twice as long as the one before it, up to the cap.
+    for (let occurrence = 2; occurrence <= FAILURE_ABANDON_AFTER; occurrence++) {
+      clock += FAILURE_QUIET_MS[Math.min(occurrence - 2, FAILURE_QUIET_MS.length - 1)]! - 1
+      expect(failures.record(input)).toBeUndefined()
+      clock += 1
+      expect(failures.record(input)).toBeDefined()
+    }
+    // The last one says so, and nothing follows it however long the failure keeps recurring.
+    expect(queued).toHaveLength(FAILURE_ABANDON_AFTER)
+    expect(failures.list().at(-1)?.abandoned).toBe(true)
+    expect(JSON.parse(queued.at(-1)!.text)).toMatchObject({ abandoned: true })
+    clock += FAILURE_QUIET_MS.at(-1)! * 100
+    expect(failures.record(input)).toBeUndefined()
+    expect(queued).toHaveLength(FAILURE_ABANDON_AFTER)
+    expect(failures.list()).toHaveLength(FAILURE_ABANDON_AFTER)
+  })
+
+  it('derives identity from the occurrence rather than the clock, so a replay is not a new message', () => {
+    // Two stores and two clocks: the same first occurrence must produce the same id, or a retried report would be
+    // queued under a second key and reach the Router twice.
+    const early = log(() => 1_000_000)
+    const later = log(() => 9_999_999)
+    const input = { kind: 'crash' as const, source: 'session' as const, detail: 'same words', ticketId: 't1', sessionId: 'worker-t1' }
+    expect(early.failures.record(input)!.id).toBe(later.failures.record(input)!.id)
   })
 
   it('treats a different kind or session as a different incident', () => {
