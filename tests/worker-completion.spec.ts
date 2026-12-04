@@ -101,6 +101,32 @@ it('delivers one copy when the fast path finishes before the watchdog, with anot
   expect(copies()).toHaveLength(2)
 })
 
+it('treats turns that ended before it started as delivered, so a restart announces no history', async () => {
+  h = await startRuntime()
+  await h.controller.create({ sessionId: 'session-old' })
+  const agent = h.agents.get('session-old')! as unknown as Agent & { status: string; session: { snapshotEvents: () => SessionEvent[] } }
+  const events: SessionEvent[] = []
+  Object.assign(agent.session, { snapshotEvents: () => events })
+  // Five turns finished under an earlier deployment, whose completion ledger did not exist yet.
+  for (const turn of [1, 2, 3, 4, 5]) events.push(...log(turn, `Result of turn ${turn}`, events.length))
+  agent.status = 'idle'
+  h.runtime.watchdog.track({ id: 'legacy-run', sessionId: 'session-old', routerId: h.runtime.masterId,
+    title: 'Fix the parser', from: 0, startedAt: 0 })
+  await h.runtime.watchdog.run(); await settle()
+  expect(copies()).toHaveLength(0)
+  // The first turn such a record sees is the baseline it adopts, never a copy.
+  expect(h.runtime.watchdog.list().find(item => item.run.id === 'legacy-run'))
+    .toMatchObject({ state: 'completed', run: { baselineTurn: 5 } })
+  // A hand-off registered now knows that history; only the turn it produces is announced.
+  const toolHost = (h.runtime as unknown as { toolHost: { watch: (sessionId: string, routerId: string, title: string,
+    from: number, over: Record<string, unknown>) => void } }).toolHost
+  toolHost.watch('session-old', h.runtime.masterId, 'Fix the parser', events.length, {})
+  events.push(...log(6, 'Turn six is the real result.', events.length))
+  await h.runtime.watchdog.run(); await settle()
+  expect(copies()).toHaveLength(1)
+  expect(copies()[0]!.text).toContain('worker: session-old\n标题: Fix the parser\nturn: 6')
+})
+
 it('deduplicates a watchdog-first copy against a late fast path and formats a long report identically', async () => {
   h = await startRuntime()
   const w = await worker()

@@ -18,6 +18,11 @@ export const WATCH_DEFAULTS: WatchOptions = {
 export interface WatchRun {
   id: string; sessionId: string; routerId: string; title: string; from: number; startedAt: number
   ticketId?: string; assignmentId?: string
+  /**
+   * The newest turn that had already finished when this hand-off was registered; a completion copy is only for a turn
+   * after it. Absent on records written before the baseline existed, whose first observed turn is treated as history.
+   */
+  baselineTurn?: number
   /** The actual dispatched inbox message, used to distinguish queued hand-offs from consumed work. */
   messageId?: string
   /**
@@ -135,6 +140,28 @@ export class WorkerWatchdog {
     })
   }
 
+  /** A completed turn the host proved, with a safe ordinal and a report that is a result rather than a promise of work. */
+  private evidencedCompletion(observation: WatchObservation): boolean {
+    return observation.turnCompleted === true && Number.isSafeInteger(observation.turn) && observation.turn! >= 0
+      && meaningfulWorkerAnswer(observation.answer)
+  }
+  /**
+   * Send the completion copy for a turn this deployment actually watched finish.
+   *
+   * A turn that had already ended when the hand-off was registered was delivered by whoever watched it then, and the
+   * copy ledger did not exist for it: re-sending it would replay history on every restart. A record written before the
+   * baseline existed therefore adopts its first observed turn as the baseline instead of announcing it.
+   */
+  private completeCopy(record: WatchRecord, observation: WatchObservation): void {
+    const turn = observation.turn!
+    if (record.run.baselineTurn === undefined) {
+      record.run.baselineTurn = turn
+      return
+    }
+    if (turn <= record.run.baselineTurn) return
+    this.host.complete?.(record.run, turn, observation.answer!.trim())
+  }
+
   /** Start periodic passes once; the interval is re-read before each pass, so a settings change applies without a restart. */
   start(): void {
     if (this.started || this.disposed) return
@@ -231,15 +258,13 @@ export class WorkerWatchdog {
           }
           record.seenAt = now
         } else if (observation.state === 'idle' && (observation.reported
-          || (!record.run.ticketId && observation.turnCompleted === true && Number.isSafeInteger(observation.turn) && observation.turn! >= 0
-            && meaningfulWorkerAnswer(observation.answer)))) {
+          || (!record.run.ticketId && this.evidencedCompletion(observation)))) {
           delete record.pending
           delete record.awaitingAnswer
           delete record.idleAfterSendMs
           delete record.idleAwaiting
           this.transition(record, 'completed', 'Worker supplied a completed-turn answer or completion report')
-          if (!record.run.ticketId && observation.turnCompleted === true && Number.isSafeInteger(observation.turn) && observation.turn! >= 0
-            && meaningfulWorkerAnswer(observation.answer)) this.host.complete?.(record.run, observation.turn!, observation.answer!.trim())
+          if (!record.run.ticketId && this.evidencedCompletion(observation)) this.completeCopy(record, observation)
           record.seenAt = now
         } else if (observation.state === 'missing') {
           delete record.idleSince

@@ -75,7 +75,7 @@ function harness() {
 }
 
 const run = (overrides: Partial<WatchRun> = {}): WatchRun => ({ id: 'run-1', sessionId: 'session-1', routerId: 'router-1',
-  title: 'worker-a · Fix the parser', from: 4, startedAt: START, ...overrides })
+  title: 'worker-a · Fix the parser', from: 4, startedAt: START, baselineTurn: -1, ...overrides })
 
 let h: ReturnType<typeof harness>
 beforeEach(() => { h = harness(); h.reset() })

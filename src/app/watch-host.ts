@@ -118,6 +118,20 @@ export async function probeAgent(deps: Pick<WatchHostDeps, 'context'>, run: Watc
 }
 
 export interface CompletedWorkerTurn { turn: number; answer: string }
+/**
+ * The newest turn that had already finished when `from` was reached, or -1 when none had.
+ *
+ * A hand-off registers this as its baseline: everything up to it was delivered by whoever watched it then, so only a
+ * later turn can be a completion copy of this hand-off.
+ */
+export function lastCompletedTurn(events: readonly SessionEvent[], from = events.length): number {
+  const limit = Number.isSafeInteger(from) ? Math.min(Math.max(from, 0), events.length) : events.length
+  for (let index = limit - 1; index >= 0; index--) {
+    const event = events[index]!
+    if (event.type === 'turn/end' && event.data.reason.kind === 'completed') return event.data.turn
+  }
+  return -1
+}
 /** The last plain-text assistant reply bounded by this hand-off and a matching completed DSH turn. */
 export function completedWorkerTurn(events: readonly SessionEvent[], from: number): CompletedWorkerTurn | undefined {
   if (!Number.isSafeInteger(from) || from < 0 || from > events.length) throw new Error('The session snapshot cannot prove the hand-off boundary')

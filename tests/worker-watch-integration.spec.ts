@@ -101,7 +101,7 @@ function harness(directory: string, lookup: (id: string) => unknown, predicate?:
 }
 
 const run = (over: Partial<WatchRun> = {}): WatchRun => ({ id: 'watch-1', sessionId: 'session-worker-1', routerId: 'session-router',
-  title: 'Fix the parser', from: 0, startedAt: START, ...over })
+  title: 'Fix the parser', from: 0, startedAt: START, baselineTurn: -1, ...over })
 
 describe('the three cases, through the real probe and the real record', () => {
   const open = () => { const directory = mkdtempSync(join(tmpdir(), 'watch-e2e-')); cleanup.push(() => rmSync(directory, { recursive: true, force: true })); return directory }

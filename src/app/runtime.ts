@@ -53,7 +53,7 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Patrol, PATROL_DEFAULTS } from './patrol.ts'
-import { probeAgent, watchOptions, watchedRun, type Probed } from './watch-host.ts'
+import { lastCompletedTurn, probeAgent, watchOptions, watchedRun, type Probed } from './watch-host.ts'
 import { WorkerWatchdog } from './worker-watchdog.ts'
 import { LoopGuard } from './loop-guard.ts'
 import { Setup } from './setup.ts'
@@ -617,12 +617,15 @@ export class Runtime extends Service implements SourceHost {
          */
         watchCompleted: (sessionId, routerId, from) => { watchdog.complete(key(routerId, sessionId, String(from))) },
         watch: (sessionId, routerId, title, from, over) => {
+          const agent = ctx.agents.get(sessionId as SessionId)
+          // A worker already in memory says which turns were finished before this hand-off; only a later one is news.
+          const events = agent?.session.snapshotEvents() ?? []
           watchdog.track({ id: key(routerId, sessionId, String(from)), sessionId, routerId, title, from, startedAt: Date.now(),
+            ...agent === undefined ? {} : { baselineTurn: lastCompletedTurn(events, from) },
             ...over?.ticketId === undefined ? {} : { ticketId: over.ticketId },
             ...over?.messageId === undefined ? {} : { messageId: over.messageId },
             ...over?.expectsAnswer === undefined ? {} : { expectsAnswer: over.expectsAnswer } })
-          const agent = ctx.agents.get(sessionId as SessionId)
-          if (agent) this.turnRecovery.restore(sessionId, agent.session.snapshotEvents())
+          if (agent) this.turnRecovery.restore(sessionId, events)
         } }
       this.ready = this.initialize()
     } catch (error) {
