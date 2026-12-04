@@ -64,12 +64,15 @@ export function relativeInside(root: string, target: string): string | undefined
 export function logicalPath(workspace: string, ticketDirectory: string | undefined, target: string): string | undefined {
   // A worktree can itself be inside the Workspace. Its repository-relative path still takes
   // precedence over the physical '.worktrees/<ticket>/' prefix when comparing two tickets.
-  if (ticketDirectory !== undefined) {
+  if (ticketDirectory !== undefined && relativeInside(workspace, ticketDirectory) !== undefined) {
     const own = relativeInside(ticketDirectory, target)
     if (own !== undefined) return own === '.' ? undefined : own
   }
   const inside = relativeInside(workspace, target)
-  return inside === undefined || inside === '.' ? undefined : inside
+  if (inside !== undefined) return inside === '.' ? undefined : inside
+  if (ticketDirectory === undefined) return undefined
+  const own = relativeInside(ticketDirectory, target)
+  return own === undefined || own === '.' ? undefined : own
 }
 
 /** The absolute form of a logical path inside `workspace`, or `undefined` when it would escape it. */
@@ -110,13 +113,12 @@ export function comparePriority(a: Priority, b: Priority): number {
   const rank = (strength: Strength): number => strength === 'explicit' ? 0 : 1
   const byStrength = rank(a.strength) - rank(b.strength)
   if (byStrength !== 0) return byStrength
-  // ISO instants compare correctly as strings; a malformed instant falls back to the id so the order
-  // stays total rather than depending on `NaN`.
+  // Keep valid timestamps ahead of malformed ones before comparing within either group. Falling
+  // back to id for a mixed pair but time for a valid pair would make the order non-transitive.
   const left = Date.parse(a.createdAt)
   const right = Date.parse(b.createdAt)
   if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return left < right ? -1 : 1
   if (Number.isFinite(left) !== Number.isFinite(right)) return Number.isFinite(left) ? -1 : 1
-  if (a.ticket === b.ticket) return 0
   return a.ticket < b.ticket ? -1 : 1
 }
 

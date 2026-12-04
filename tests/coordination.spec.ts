@@ -168,6 +168,16 @@ describe('the write guard', () => {
     expect(coordinator.check(write('worker-A', ws, 'src/panel/rows.tsx'))).toBeUndefined()
   })
 
+  it('denies Workspace writes when the writer ticket directory contains the Workspace', () => {
+    const holder = ticket('A', ['src/panel'])
+    const writer = ticket('B', undefined)
+    const outer = path.dirname(ws)
+    const outerWriter = { ...writer, execution: { ...writer.execution!, directory: outer } }
+    const { coordinator } = harness([holder, outerWriter])
+    coordinator.admit(holder); coordinator.admit(outerWriter)
+    expect(coordinator.check(write('worker-B', outer, path.join(ws, 'src/panel/rows.tsx')))).toContain('[claim]')
+  })
+
   it('allows the holder its own write, and anyone an unclaimed file', () => {
     const a = ticket('A', ['src/panel'])
     const b = ticket('B', undefined)

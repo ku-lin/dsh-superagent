@@ -44,6 +44,12 @@ describe('logicalPath', () => {
     expect(logicalPath(ws, nested, nested)).toBeUndefined()
   })
 
+  it('preserves Workspace coordinates when the ticket directory is an ancestor', () => {
+    const outer = path.dirname(ws)
+    expect(logicalPath(ws, outer, path.join(ws, 'src/a.ts'))).toBe(path.join('src', 'a.ts'))
+    expect(logicalPath(ws, outer, path.join(outer, 'tests/a.ts'))).toBe(path.join('tests', 'a.ts'))
+  })
+
   it('leaves a write outside both unprotected', () => {
     expect(logicalPath(ws, worktree, path.resolve('/tmp/notes.txt'))).toBeUndefined()
     expect(logicalPath(ws, undefined, path.resolve('/tmp/notes.txt'))).toBeUndefined()
