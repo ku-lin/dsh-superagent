@@ -240,13 +240,13 @@ existing holder-title change `3f62a52` was retained.
 | P2: all-invalid admission / malformed priority | Done: `bcfbe94` | All-invalid claims park; valid and malformed timestamps have a transitive order. |
 | P1: nested worktree guard coverage | Done: `ed6d2c3`; ancestor-directory regression covered in its follow-up | Nested worktree writes map to the same repository path; a ticket directory containing the Workspace preserves Workspace-first coordinates. Both directions deny another ticket's claimed file. |
 | P3: timeout policy | Verified without a TTL | A fifteen-hour clock advance keeps a live holder; ending/deleting its ticket allows promotion. |
+| P1: session/assignment orphan handoff | Done: `7866a5b` | A retired holder keeps its region until its foreground turn, jobs and stop settle; a failed stop counts as unknown rather than settled; an idle-but-live worker keeps its claim until disposal; a late disposal of a replaced Agent does not release its replacement; a host-failed assignment stops and releases without ending its ticket. |
 
 The following require another line's occupied host files and are deliberately deferred. Their
 acceptance is recorded so they can be integrated when those files are available:
 
 | Priority / deferred item | Occupied integration surface | Required acceptance |
 | --- | --- | --- |
-| P1: session/assignment orphan handoff | `src/executor/dsh.ts`, `src/app/runtime.ts` | After a missing/disposed worker or failed assignment, wait for all writes/jobs to settle before explicit region release; idle-but-live work retains its claim. Test replacement and resumed assignments together. |
 | P2: Router-created direct workers as holders | `src/app/sessions.ts`, `src/app/runtime.ts`, `src/app/tools/main.ts` | Persist explicit ownership/declared paths, resolve direct workers' nested cwd to the configured Workspace, support scoped requests, and release only at observed teardown. Personal sessions must remain unaffected. |
 | P2: publish actual claim waits on Router tasks | `src/app/router-tasks.ts`, `src/app/tasks.ts`, `src/app/http.ts`, `src/app/runtime.ts`, `src/client/client.css` | Claim wait edges must be published with their own source and lifecycle, without inventing task/round dependencies; ending a holder updates the published wait. |
 | P2: recovery of still-live claims after plugin restart | `src/executor/dsh.ts`, `src/app/runtime.ts` | Before adopting existing workers or admitting competitors, restore protected paths for still-live waiting/blocked assignments and verify no collision window. |
