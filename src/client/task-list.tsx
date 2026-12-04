@@ -16,37 +16,27 @@ import { Button, Icon } from './controls.tsx'
 import { useLive } from './live.ts'
 import { usePanel } from './provider.tsx'
 import { errorText, when } from './text.ts'
-import type { DshSuperagentKey } from './locales.ts'
+import { BoardPane } from './board/board.tsx'
+import { readBoard } from './board/board-data.ts'
+import { LocaleProvider } from './board/locale.tsx'
+import type { RailView } from '../app/tasks.ts'
 
 type Tasks = ApiResponse<'GET tasks'>
 type TaskRow = Tasks['projects'][number]['tasks'][number]
 /** Statuses the rail hides unless "show finished" is on: the two that mean nothing is left to do. */
 const FINISHED: readonly TaskStatus[] = ['done', 'canceled']
-/** Statuses the summary counts, in the order a person reads them. */
-const COUNTED: readonly { status: TaskStatus; key: DshSuperagentKey }[] = [
-  { status: 'in_progress', key: 'tasksCountWorking' },
-  { status: 'in_review', key: 'tasksCountReview' },
-  { status: 'blocked', key: 'tasksCountBlocked' },
-]
 const STORAGE = 'dsh-superagent/tasks.v1'
-interface Prefs { collapsed: boolean; showDone: boolean; project: string }
-const DEFAULTS: Prefs = { collapsed: false, showDone: false, project: '' }
+interface Prefs { collapsed: boolean; showDone: boolean; project: string; mode: 'map' | 'detail' }
+const DEFAULTS: Prefs = { collapsed: false, showDone: false, project: '', mode: 'detail' }
 /** The rail's own switches survive a panel remount; an unreadable value falls back to the defaults. */
 function stored(): Prefs {
   try {
     const value = JSON.parse(sessionStorage.getItem(STORAGE) ?? 'null') as Partial<Prefs> | null
     return { collapsed: value?.collapsed === true, showDone: value?.showDone === true,
-      project: typeof value?.project === 'string' ? value.project : '' }
+      project: typeof value?.project === 'string' ? value.project : '',
+      mode: value?.mode === 'map' ? 'map' : 'detail' }
   } catch { return DEFAULTS }
 }
-const statusKey = (status: TaskStatus): DshSuperagentKey => `taskStatus.${status}` as DshSuperagentKey
-const priorityKey = (priority: string): DshSuperagentKey => `taskPriority.${priority}` as DshSuperagentKey
-
-/** The order a reader cares about: what is moving now, then what waits on someone, then what has not started. */
-const WEIGHT: readonly TaskStatus[] = ['in_progress', 'in_review', 'blocked', 'todo', 'backlog', 'done', 'canceled']
-/** A rail task, ordered by that weight and then by the board's own recency. */
-const byStatus = (a: TaskRow, b: TaskRow): number =>
-  WEIGHT.indexOf(a.status) - WEIGHT.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt)
 
 export function TaskListPanel() {
   const { t, call, notify } = usePanel()
@@ -63,10 +53,15 @@ export function TaskListPanel() {
   const [error, setError] = useState<Error>()
   // A refetch asked for twice before the first answer lands runs once, so a burst of announcements costs one request.
   const queue = useRef<Promise<void>>(Promise.resolve())
+  const [rail, setRail] = useState<RailView>()
   const load = useCallback(() => {
     queue.current = queue.current.then(async () => {
-      try { setData(await call('GET tasks')); setError(undefined) }
-      catch (failure) { setError(failure instanceof Error ? failure : new Error(String(failure))) }
+      try {
+        // Two reads, one answer: the rows and the rail. Only the rail carries `blocks` relations, so a board drawn
+        // from the view alone would have to invent — or disown — every edge.
+        const [view, railView] = await Promise.all([call('GET tasks'), call('GET tasks/rail')])
+        setData(view); setRail(railView); setError(undefined)
+      } catch (failure) { setError(failure instanceof Error ? failure : new Error(String(failure))) }
     })
     return queue.current
   }, [call])
@@ -74,22 +69,26 @@ export function TaskListPanel() {
   const announced = live.revisions['tasks'] ?? 0
   useEffect(() => { void load() }, [load, announced, live.generation])
   const reload = load
-  const projects = useMemo(() => (data?.projects ?? []).map(project => ({ ...project,
-    tasks: [...project.tasks].sort(byStatus) })).filter(project => !prefs.project || project.key === prefs.project),
-  [data, prefs.project])
+  const projects = useMemo(() => (data?.projects ?? []).filter(project => !prefs.project || project.key === prefs.project),
+    [data, prefs.project])
   const shown = (task: TaskRow): boolean => prefs.showDone || !FINISHED.includes(task.status)
-  const counts = useMemo(() => {
-    const all = projects.flatMap(project => project.tasks)
-    return COUNTED.map(({ status, key }) => ({ key, count: all.filter(task => task.status === status).length }))
-  }, [projects])
+  /* The board reads exactly what this aside shows: the project filter and the "show finished" switch narrow the
+   * rows first, and the rail is narrowed with them — otherwise the board would draw a row the list is hiding. */
+  const reading = useMemo(() => {
+    if (data === undefined) return undefined
+    const projects = data.projects.filter(project => !prefs.project || project.key === prefs.project)
+      .map(project => ({ ...project, tasks: project.tasks.filter(shown) }))
+    const visible = new Set(projects.flatMap(project => project.tasks.map(task => task.identifier)))
+    const railView = rail === undefined ? undefined
+      : { ...rail, tasks: rail.tasks.filter(row => visible.has(row.identifier)) }
+    return readBoard({ ...data, projects }, railView)
+  }, [data, rail, prefs.project, prefs.showDone])
+  const filtered = useMemo(() => projects.flatMap(project => project.tasks).filter(shown), [projects, prefs.showDone])
+  const total = filtered.length
   const copy = (identifier: string): void => {
     void navigator.clipboard?.writeText(identifier).then(() => notify(t('tasksCopied', { identifier })),
       () => notify(identifier))
   }
-  const total = projects.reduce((sum, project) => sum + project.tasks.filter(shown).length, 0)
-  // A project whose every task is filtered out shows no heading, so an empty list is one sentence and not a stack of
-  // empty groups.
-  const groups = projects.map(project => ({ ...project, rows: project.tasks.filter(shown) })).filter(project => project.rows.length > 0)
   // One failure surface only: the "no data at all" case is the alert below, and a failed read on top of existing rows
   // is the stale note underneath. Leaving the failure in `status` as well announced the same failure twice.
   const status = data ? (!data.available ? t('tasksUnavailable', { detail: data.detail }) : '') : (error ? '' : t('loading'))
@@ -114,38 +113,38 @@ export function TaskListPanel() {
     </div>
     {/* The disconnect is stated, never worked around: nothing polls while the stream is down. */}
     {live.offline && <p className="dt-tasks-offline" role="status">{t('tasksOffline')}</p>}
+    {/* The board draws its own scope picker from the same rows, so the project filter above is the one control this
+        aside keeps: it narrows what the board is handed rather than filtering inside a separate list. */}
     <select className="dt-select dt-tasks-project" aria-label={t('tasksProject')} value={prefs.project}
       onChange={event => edit({ project: event.target.value })}>
       <option value="">{t('tasksAllProjects')}</option>
       {(data?.projects ?? []).map(project => <option key={project.id} value={project.key}>{project.name}</option>)}
     </select>
-    <div className="dt-tasks-summary">{counts.map(({ key, count }) => <span key={key} className="dt-tasks-count">{t(key, { count })}</span>)}</div>
     {status && <p className="dt-hint dt-tasks-status" role="status">{status}</p>}
     {/* Nothing was ever read: this is the only interrupting failure, so it is the only `alert`. The raw failure
         rides on `title` so the sentence stays the promise the copy makes and the diagnosis is still reachable. */}
     {error && !data && <p className="dt-hint dt-tasks-status" role="alert" title={errorText(error)}>{t('tasksLoadFailed')}</p>}
     {/* Rows survived the failure: a stale note, not a second announcement of the same failure. */}
     {error && data && <p className="dt-hint dt-tasks-status" role="status">{t('tasksLoadFailed')}</p>}
-    <ul className="dt-tasks-groups">
-      {groups.map(project => <li key={project.id} className="dt-tasks-group">
-        <div className="dt-tasks-group-name"><span className="dt-ellipsis">{project.name}</span>
-          <span className="dt-count">{project.rows.length}</span></div>
-        <ul className="dt-tasks-list">
-          {project.rows.map(task => <li key={task.identifier}>
-            <button type="button" className="dt-tasks-row" title={t('tasksCopyHint', { identifier: task.identifier })}
-              onClick={() => copy(task.identifier)}>
-              <span className="dt-tasks-id">{task.identifier}</span>
-              <span className="dt-tasks-title">{task.title}</span>
-              <span className="dt-task-badge" data-status={task.status} title={t(priorityKey(task.priority))}>
-                {t(statusKey(task.status))}</span>
-            </button>
-          </li>)}
-        </ul>
-      </li>)}
-    </ul>
-    {/* Never alongside the failure alert: "no tasks" would then read as an empty filter rather than as "nothing could
-        be read at all". */}
-    {!status && !error && !groups.length && <p className="dt-hint" role="status">{t('tasksEmpty')}</p>}
+    {/* The rail *is* the board: the same rows the old grouped list drew, drawn as a dependency map and a state list.
+        A row's press copies its identifier — the one thing this aside has always done with a press, and the board's
+        own session link is offered only when the rail named a conversation. */}
+    {!status && !error && filtered.length === 0 && <p className="dt-hint" role="status">{t('tasksEmpty')}</p>}
+    {reading !== undefined && filtered.length > 0 && <LocaleProvider language={t('lang') === 'en' ? 'en' : 'zh'}><BoardPane
+      active
+      noNodes={filtered.length === 0}
+      project={reading.project}
+      mode={prefs.mode}
+      onMode={mode => edit({ mode })}
+      go={{ targetOf: node => node.id, open: id => copy(id) }}
+      stranded={{}}
+      onRefresh={() => void reload()}
+      openingNode={null}
+      onOpenNode={id => { const node = reading.project.nodes.find(one => one.id === id)
+        // A row the rail bound to a conversation offers that link; anything else keeps the aside's one old press:
+        // copy the identifier.
+        copy(node?.session === undefined ? id : `dsh://session/${node.session}`) }}
+    /></LocaleProvider>}
     <div className="dt-tasks-foot">
       <label className="dt-tasks-switch">
         <input type="checkbox" checked={prefs.showDone} onChange={event => edit({ showDone: event.target.checked })} />
