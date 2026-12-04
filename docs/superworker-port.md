@@ -612,7 +612,28 @@ except through `data.ts`'s type imports, which the plan discards.
 2. 全量失败集 = 基线 5 个 host 侧 spec，无一条来自本轮；
 3. `docs/007-architecture.md` 模块表、`docs/005-panel.md`、`CHANGELOG.md` 同步。
 验证：`pnpm exec vitest run`；`pnpm exec tsc --noEmit`；`pnpm build`
-状态：未开始。
+状态：**进行中（2026-12-04）**——视觉与文档已完成，全量门待干净树复跑。
+
+### R6.8 视觉验收记录（2026-12-04）
+
+一次性实例：`DSH_HOME=C:\Users\zuziyi\AppData\Local\Temp\dsh-router-visual-20261204-…`，`--profile visual-qa --port 45219 --no-open`，种子 6 行（in_progress / in_review / blocked / todo / done / canceled）。视口 **1440×900**（`Emulation.setDeviceMetricsOverride`，deviceScaleFactor 1），浅色与深色各一张（`Emulation.setEmulatedMedia` 的 `prefers-color-scheme`）。
+
+| 图 | 路径 | 视口 | DOM 计数（落图前断言） |
+|---|---|---|---|
+| after · 浅色 | `.artifacts/shots/r68/after-light.png` | 1440×900 | `.superworker-page`=1，`.superworker-row`=3，`.superworker-mnode`=4，分区 等待处理/进行中/未开始 |
+| after · 深色 | `.artifacts/shots/r68/after-dark.png` | 1440×900 | 同上 |
+| before · 浅色 | `.artifacts/shots/r68/before-light.png` | 1440×900 | `.dt-tasks`=1，`.dt-tasks-row`=4，`.superworker-page`=0（旧分组清单） |
+| before · 深色 | `.artifacts/shots/r68/before-dark.png` | 1440×900 | 同上 |
+
+before 由 `2d4b4d7` 的两个文件（`task-list.tsx` `4fe7db7…`、`client.css` `5168d6d…`）重建后拍摄；after 由 R6.6 版本（`777e527…` / `f764902…`）加本轮 ui-notes 修复构建。拍前脚本断言页面里确有 `.superworker-page` 与行/卡片，否则打印当前页证据并拒拍（脚本 `.artifacts/shoot-final.mjs` / `shoot-old.mjs`）。
+
+双主题计算样式（ui-notes 013）：同一元素浅色/深色各取一次，`rowTitleColor` `rgb(15,17,21)`→`rgb(249,250,251)`，`runMarkColor`、`pillColor`、`rowOutline` 同样不同；`body[data-ds-dark-theme]` 由宿主设置（`probe-colors.mjs`）。
+
+### R6.8 待定项（等产品文案）
+
+**008 空态缺「可点的下一步」**（ui-notes 008 / TASTE-BASELINE §1）：板在 `noNodes` 时只写「当前工作区的记录里还没有节点」，没有恢复动作。计划在文案确定后补一个一档空态（一句说明 + 一个可点动作，`role="status"`），并加一条渲染断言。动作取「清除筛选」还是「显示已完成」需产品决定，**未擅自加按钮**。
+
+
 
 ## R6 边界（不做）
 
