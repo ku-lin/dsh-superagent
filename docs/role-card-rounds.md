@@ -123,3 +123,28 @@ A tool registered through `Sessions.registerTool` must reach the model as plain 
 the tool service's lossless-JSON snapshot as-is, and an unprojectable `parameters` throws inside `schemas()` — which the
 agent loop reads while preparing a step, so the turn ended `blocked` with no step and no `request/header`. The
 registrar now round-trips the schema through JSON before registering; that is what let the measurement above happen.
+### This trade-off is settled, not pending
+
+The four cards' `pipeline_tools` are considered stable: `['write','edit','job_list','job_kill']` for every forensics
+card, empty for the four generic ones. Nothing here waits on a further decision. If schema-level purity is ever wanted
+(no `write`/`edit` in the model's tool list at all), the only route is a filesystem plugin that registers `read` and
+`read_image` without `write`/`edit` — that is a plugin to write, not a flag to flip, and it is deliberately not done.
+
+## Follow-ups this round does not cover
+
+Recorded so they are not mistaken for done:
+
+1. **Skill names live at the prompt level, not the tool layer.** `card.skills` feeds two things only — the card's
+   `skill` loader and the card JSON in the system prompt. Names such as `reverse-engineer-anything` (or `ctf-reverse`,
+   `ctf-forensics`) are therefore *declarations*, not tools: the measured 7-tool surface says nothing about them, and
+   the loader can only serve a name the host actually installed. `scripts/verify-role-card-skills.mjs` checks that
+   today's machine resolves every declared pattern (8/8 at the last run), but there is no CI gate tying a card's
+   declaration to an installed skill, and nothing checks that the skill's *content* suits the card's scope. A card
+   naming a skill nobody installed degrades to "outside this card's declared skills" at call time — visible, not fatal,
+   and unguarded.
+2. **Per-card tightening of `pipeline_tools`.** The four cards share one minimal set because `tool-fs` and `tool-jobs`
+   register their families whole. Narrowing per card (for example, a card that never needs `job_list`) is data-only work
+   but has not been done, and would not change the visible schema without a plugin change.
+3. **Card-scoped skill loading has no integration test against a live skills registry.** The shadow mechanism is pinned
+   at the registry level (`tests/role-card-skill-shadow.spec.ts`) and observed once on the bypass instance
+   (`catalog: ABSENT`, reply `ctf-forensics`); there is no automated test that drives a real skills service end to end.
