@@ -66,6 +66,44 @@ describe('Router-owned tasks', () => {
     expect(view.detail).toBe('')
     expect(view.projects.map(project => project.key)).toEqual(['ROUTER', 'ARK'])
     expect(view.projects[1]?.tasks[0]).toMatchObject({ identifier: 'ARK-1', source: 'taskboard' })
+    expect(view.projects[0]?.collapsed).toBe(false)
+    expect(view.projects[1]?.collapsed).toBe(true)
+  })
+
+  it('combines both sources into one project group without losing rows or native Router bindings', () => {
+    const own = tasks.upsertWorker({ workerId: 'req-ark', title: 'Router project task',
+      sessionId: 'session-ark', projectId: 'p1' })
+    const board = new TaskBoard(() => tasks, seededBoard())
+    const project = board.read().projects
+    expect(project).toHaveLength(1)
+    expect(project[0]).toMatchObject({ id: 'project:p1', key: 'ARK', name: 'ark', collapsed: true,
+      latestAt: own.updatedAt })
+    expect(project[0]?.tasks).toEqual([
+      expect.objectContaining({ id: own.id, source: 'router', sessionId: 'session-ark', workerId: 'req-ark' }),
+      expect.objectContaining({ identifier: 'ARK-1', source: 'taskboard' }),
+    ])
+    const repeat = board.read().projects
+    expect(repeat[0]?.tasks).toHaveLength(2)
+    expect(board.read('ARK').projects).toEqual(repeat)
+    expect(board.read('ark').projects).toEqual(repeat)
+    expect(tasks.read()).toHaveLength(1)
+  })
+
+  it('orders merged project groups using the newest activity from either source and preserves empty projects', () => {
+    const board = seededBoard()
+    tasks.upsertWorker({ workerId: 'req-ark', title: 'Older Router row', projectId: 'p1' })
+    const at = '1970-01-01T00:00:00.100Z'
+    store.db.prepare('UPDATE router_task SET updated_at=?').run(at)
+    const db = new DatabaseSync(join(dir, 'taskboard.sqlite'))
+    try {
+      db.exec("insert into projects values ('p2','IDLE','Idle project'); insert into projects values ('p3','EMPTY','Empty project'); insert into tasks values ('t2','p2','IDLE-1','idle row','todo','none',null,500);")
+    } finally { db.close() }
+    const view = new TaskBoard(() => tasks, board).read()
+    expect(view.projects.map(group => group.key)).toEqual(['ARK', 'IDLE', 'EMPTY'])
+    expect(view.projects[0]?.latestAt).toBe(new Date(900).toISOString())
+    expect(view.projects[0]?.tasks.map(row => row.source)).toEqual(['router', 'taskboard'])
+    expect(view.projects[2]?.tasks).toEqual([])
+    expect(view.projects.every(group => group.collapsed)).toBe(true)
   })
 
   it('keeps a project filter working over both sources', () => {

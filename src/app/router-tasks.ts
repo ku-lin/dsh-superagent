@@ -201,7 +201,7 @@ export class TaskBoard {
       }),
     }))
     const boardGroups: TaskProjectEntry[] = !board.available ? [] : board.projects
-      .map(item => ({ id: `project:${item.id}`, key: item.key, name: item.name, collapsed: false,
+      .map(item => ({ id: `project:${item.id}`, key: item.key, name: item.name, collapsed: startsCollapsed({ id: `project:${item.id}` }),
         latestAt: latestOf(item.tasks.map(task => ({ updatedAt: task.updatedAt }))),
         tasks: item.tasks.map(task => ({ ...task, source: 'taskboard' as const })) }))
     // One filter over both sources: a key names its project, and `router` names the Router's own group.
@@ -209,9 +209,19 @@ export class TaskBoard {
       || entry.key.toLowerCase() === filter.toLowerCase()
       || (entry.id === 'router' && filter.toLowerCase() === 'router')
       || entry.name.toLowerCase() === filter.toLowerCase()
-    const ordered = orderGroups([...ownGroups, ...boardGroups].filter(keep).map(entry => ({
+    // Both authorities can name the same project. Merge once by its stable id before filtering and ordering;
+    // looking up an id in the unmerged concatenation would repeat the Router half and hide the board's rows.
+    const groups = new Map<string, TaskProjectEntry>()
+    for (const entry of [...ownGroups, ...boardGroups]) {
+      const previous = groups.get(entry.id)
+      if (!previous) { groups.set(entry.id, entry); continue }
+      const tasks = [...previous.tasks, ...entry.tasks]
+      groups.set(entry.id, { ...previous, tasks, latestAt: latestOf(tasks),
+        collapsed: startsCollapsed({ id: entry.id }) })
+    }
+    const ordered = orderGroups([...groups.values()].filter(keep).map(entry => ({
       id: entry.id, key: entry.key, name: entry.name, latestAt: entry.latestAt ?? '', tasks: [],
-    }))).map(group => [...ownGroups, ...boardGroups].find(entry => entry.id === group.id)!)
+    }))).map(group => groups.get(group.id)!)
     return { available: true, detail: board.available ? '' : `Router tasks only${board.detail ? `; ${board.detail}` : ''}`,
       at, projects: ordered }
   }

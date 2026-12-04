@@ -116,11 +116,21 @@ it('publishes a worker, marks it active on message, and follows a ticket through
   } finally { db.close() }
   host.runtime.tasks.invalidate()
   const merged = (await host.api('GET', 'tasks')).body as {
-    available: boolean; projects: { key: string; tasks: { source?: string }[] }[] }
+    available: boolean; projects: { id: string; key: string; collapsed: boolean; tasks: { source?: string; identifier?: string }[] }[] }
   record('tasks.merged', merged)
   expect(merged.available).toBe(true)
   expect(merged.projects.map(project => project.key)).toEqual(expect.arrayContaining(['ROUTER', 'FIXTURE']))
   expect(merged.projects.find(project => project.key === 'FIXTURE')?.tasks[0]?.source).toBe('taskboard')
+  expect(merged.projects.find(project => project.key === 'FIXTURE')?.collapsed).toBe(true)
+  const manual = await host.api('POST', 'tasks', { title: 'Router row in the board project', projectId: 'p1' })
+  expect(manual.status).toBe(200)
+  const sameProject = (await host.api('GET', 'tasks')).body as typeof merged
+  record('tasks.same-project', sameProject)
+  const fixture = sameProject.projects.filter(project => project.id === 'project:p1')
+  expect(fixture).toHaveLength(1)
+  expect(fixture[0]?.collapsed).toBe(true)
+  expect(fixture[0]?.tasks.map(task => task.source)).toEqual(['router', 'taskboard'])
+  expect(fixture[0]?.tasks.map(task => task.identifier)).toContain('FIX-1')
 
   const rail = (await host.api('GET', 'tasks/rail')).body as {
     order: string; tasks: { id: string; source: string }[] }
