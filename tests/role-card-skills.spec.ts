@@ -16,6 +16,9 @@ import {
   parseRoleCard, requireDeclaredSkill, roleCardById,
 } from '../src/app/role-cards.ts'
 
+/** The four cards split by evidence surface; the project cards are a different axis and must not join those assertions. */
+const EVIDENCE_ROLES = ['forensics-reverse', 'forensics-mobile', 'forensics-server-static', 'forensics-server-dynamic']
+
 describe('role-card skills', () => {
   it('matches exact names and wildcards anywhere in a name', () => {
     expect(cardMatches('ctf-reverse', 'ctf-reverse')).toBe(true)
@@ -59,7 +62,7 @@ describe('role-card skills', () => {
   it('separates the four forensics roles by evidence surface, not by name', () => {
     const surfaces = ['mcp__rea__open_binary', 'mcp__rea__list_adb_devices', 'mcp__rea__inspect_pcap_capture', 'mcp__ssh__execute']
     const owned = Object.fromEntries(DEFAULT_ROLE_CARDS
-      .filter(card => card.id.startsWith('forensics-'))
+      .filter(card => EVIDENCE_ROLES.includes(card.id as never))
       .map(card => [card.id, filterAllowedTools(card, surfaces)]))
     expect(owned['forensics-reverse']).toEqual(['mcp__rea__open_binary'])
     expect(owned['forensics-mobile']).toEqual(['mcp__rea__list_adb_devices'])
@@ -70,7 +73,7 @@ describe('role-card skills', () => {
     expect(new Set(sets.flat()).size).toBe(sets.flat().length)
     for (const set of sets) expect(set.length).toBeGreaterThan(0)
     // Reads evidence, never rewrites it: writing is the report author's job, not an examiner's.
-    for (const card of DEFAULT_ROLE_CARDS.filter(card => card.id.startsWith('forensics-')))
+    for (const card of DEFAULT_ROLE_CARDS.filter(card => EVIDENCE_ROLES.includes(card.id as never)))
       expect(card.allowed_tools).not.toContain('write')
     expect(filterAllowedTools(roleCardById('forensics-server-dynamic'), ['write', 'edit'])).toEqual([])
   })
@@ -125,6 +128,13 @@ const FAMILIES: Record<string, string[]> = {
   'forensics-mobile': ['ctf-forensics*', 'ctf-mobile*'],
   'forensics-server-static': ['ctf-forensics*', 'ctf-malware*'],
   'forensics-server-dynamic': ['ctf-forensics*', 'ctf-web*'],
+  // Project cards: each names only the skills its own work needs.
+  'ctf-web-inject': ['ctf-web*', 'ctf-hackbar*'],
+  'ctf-binary-reverse': ['ctf-reverse*', 'ctf-malware*', 'reverse-*'],
+  'ctf-eval-report': ['ctf-writeup*', 'de-ai-writing*'],
+  'forensics-acquire': ['ctf-forensics*'],
+  'forensics-analyze': ['ctf-forensics*'],
+  'forensics-report': ['ctf-forensics*', 'ctf-writeup*', 'de-ai-writing*'],
 }
 const fitsCard = (card: string, skill: string): boolean =>
   (FAMILIES[card] ?? ['*']).some(pattern => cardMatches(pattern, skill))

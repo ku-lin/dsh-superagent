@@ -3,7 +3,7 @@ import { DEFAULT_ROLE_CARDS, filterAllowedTools, nextRound, parseRoleCard, roleC
 
 describe('role cards', () => {
   it('ships a bounded, parseable role catalog', () => {
-    expect(DEFAULT_ROLE_CARDS).toHaveLength(8)
+    expect(DEFAULT_ROLE_CARDS).toHaveLength(14)
     for (const card of DEFAULT_ROLE_CARDS) expect(parseRoleCard(card)).toEqual(card)
     expect(roleCardById('router').forbidden_tools).toContain('rea.*')
     // A card that declares skills must allow the loader those skills arrive through.
@@ -39,4 +39,18 @@ describe('role cards', () => {
     expect(nextRound(state)).toMatchObject({ round: 2, status: 'running' })
     expect(() => nextRound({ ...state, round: 2 })).toThrow('round budget exceeded')
   })
+})
+
+// Deny wins over allow, and the pair is real: this is the card that grants REA but must not hand over the phone or
+// capture families. A card whose lists only ever agree would never exercise the precedence at all.
+it('lets forbidden_tools win over a matching allow pattern', () => {
+  const binary = roleCardById('ctf-binary-reverse')
+  const available = ['mcp__rea__open_binary', 'mcp__rea__decompile_jeb_item', 'mcp__rea__list_adb_devices', 'mcp__rea__inspect_pcap_capture', 'read']
+  expect(filterAllowedTools(binary, available))
+    .toEqual(['mcp__rea__open_binary', 'mcp__rea__decompile_jeb_item', 'read'])
+  // The same precedence applies at call time: the guard asks filterAllowedTools too.
+  expect(filterAllowedTools(binary, ['mcp__rea__pull_adb_package'])).toEqual([])
+  // …and a web card forbids the whole REA family while allowing nothing from it.
+  const web = roleCardById('ctf-web-inject')
+  expect(filterAllowedTools(web, available)).toEqual(['read'])
 })
