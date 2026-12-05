@@ -145,7 +145,9 @@ export class Effects {
   private async attempt(kind: EffectKind, handler: Handler<never>, row: Row): Promise<void> {
     // A row that already produced its side effect is retired, not repeated: the delete that follows a success is what
     // can fail, and a row left behind would otherwise be delivered a second time — a notice the Router reads twice.
-    const receipt = key('done', kind, row.key, row.value)
+    // The receipt names the row (`seq`), not just its content: a ticket's delivery effect is queued again with the same
+    // payload whenever more input is waiting, and that is a new request, not a repeat of the one already delivered.
+    const receipt = `${kind}:${row.key}:${row.seq}:${key(row.value)}`
     if (this.delivered(receipt)) { this.forget(kind, row); if (!this.stopped) this.report(kind); return }
     let failure: { error: unknown } | undefined
     try { await handler.run(JSON.parse(row.value) as never, row.key) } catch (error) { failure = { error } }

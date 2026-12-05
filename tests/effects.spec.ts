@@ -206,13 +206,15 @@ it('retires a delivered effect instead of delivering the same payload twice', as
   const run = vi.fn(async (_payload: { text: string }, _key: string) => {})
   effects.handle('relay', run)
   effects.enqueue('relay', 'notice:run-1:idle:2', relay('worker is idle without a result'))
+  const seq = Number((store.db.prepare('SELECT seq FROM effect WHERE kind = ? AND key = ?')
+    .get('relay', 'notice:run-1:idle:2') as { seq?: number } | undefined)?.seq)
   await effects.idle()
   expect(run).toHaveBeenCalledTimes(1)
   expect(effects.pending('relay')).toBe(false)
 
   // Exactly what a delete that threw, or a process that died after the send, leaves behind: the same row is back.
   store.db.prepare('INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?)')
-    .run('relay', 'notice:run-1:idle:2', JSON.stringify(relay('worker is idle without a result')), 1, clock, new Date(clock).toISOString())
+    .run('relay', 'notice:run-1:idle:2', JSON.stringify(relay('worker is idle without a result')), seq, clock, new Date(clock).toISOString())
   effects.kick()
   await effects.idle()
   // Same notice id, same payload: the Router must not read it a second time.
@@ -233,6 +235,19 @@ it('does not re-run a delivered effect when the same payload is queued again whi
   await effects.idle()
   expect(run).toHaveBeenCalledTimes(1)
   expect(effects.pending('relay')).toBe(false)
+})
+
+it('runs a new request that carries the same payload as one already delivered', async () => {
+  // A ticket's delivery effect is a level trigger: the same key and payload arrive again whenever more input waits.
+  // The receipt names the row, so the second request is a new row and must run.
+  const run = vi.fn(async (_payload: { ticketId: string }, _key: string) => {})
+  effects.handle('delivery', run)
+  effects.enqueue('delivery', 'ticket-1', { ticketId: 'ticket-1' })
+  await effects.idle()
+  effects.enqueue('delivery', 'ticket-1', { ticketId: 'ticket-1' })
+  await effects.idle()
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(effects.pending('delivery')).toBe(false)
 })
 
 it('refuses a second handler for a kind', () => {

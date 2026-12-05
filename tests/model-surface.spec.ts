@@ -15,6 +15,7 @@ import { TICKET_STATES } from '../src/app/cards.ts'
 import { Runtime } from '../src/app/runtime.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
 import { Store } from '../src/app/store.ts'
+import { KV } from '../src/kv.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { inputMessage } from '../src/executor/dsh.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
@@ -439,4 +440,18 @@ it('lists in the main Session\'s Policy section exactly the enabled rules, as th
   expect(listed).toEqual(ruleLines())
   // The drive disabled the visual rule and changed the copy rule's instruction.
   expect(listed).toEqual([expect.stringMatching(/^- .* \(copy\): .*Keep the wording short\.$/)])
+})
+
+it('leaves the resumed status request delivered, with a receipt for the effect that delivered it', () => {
+  const store = host.runtime.store
+  // The status input reached the worker's Assignment, so the ticket holds nothing undelivered ...
+  expect(store.tickets.get(sessions.b)!.undelivered).toEqual([])
+  // ... and the delivery effect that carried it left the receipt that turns a retried row into a no-op rather than a
+  // second send. The two facts have to agree: a receipt without a delivery, or a delivery without a receipt, is one of
+  // the two defects this pins (a suppressed request, or a row queued twice).
+  const done = store.get(KV.runtime.effectDone) ?? {}
+  expect(Object.keys(done).some(name => name.startsWith(`delivery:${sessions.b}:`))).toBe(true)
+  // A receipt retires a row; it never keeps one. Nothing is left queued for that ticket.
+  expect(Number((store.db.prepare("SELECT COUNT(*) AS n FROM effect WHERE kind = 'delivery' AND key = ?")
+    .get(sessions.b) as { n?: number } | undefined)?.n ?? 0)).toBe(0)
 })
