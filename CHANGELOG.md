@@ -13,6 +13,8 @@ itself `0.1.0`, which is why this repository starts at `1.0.0` instead.
 
 ### Fixed
 
+- **A task's status is what its conversation is doing, not that it was created.** `router_task` rows were written `in_progress` when a worker was published and never revisited, so a dozen long-idle tasks still read 进行中 while only one conversation was running. Worker-bound rows are now reconciled against the host's live Sessions on every read: running → in_progress (never over blocked/done/cancelled), idle → todo, a conversation the host no longer has → done; when the host cannot answer, the row keeps its stored status, is marked `stateUnknown`, and the board prints 状态未知 instead of counting it as running. Ticket rows keep their own lifecycle. The first read after the upgrade is also the backfill — no migration script.
+
 - **The rail no longer calls a round order a status order.** The one line above the board had two answers — "by real edges" or "by status" — while the board itself could be drawing its columns from a run's rounds, so a live instance showed 「看板无依赖边，按状态排序」 over two round columns. It now answers three ways: `按 N 轮排序` when a run published a `sequence`, the edge count when a board published `blocks`, and status order only when neither authority spoke. Found by looking at the board in a real throwaway DSH instance, not by a test: each statement was true on its own.
 
 ### Added
