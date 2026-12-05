@@ -201,6 +201,40 @@ it('reports a failure of the queue itself under its kind, until a dispatch of th
   expect(health.relay).toMatchObject({ state: 'ready', detail: 'Nothing waiting' })
 })
 
+it('retires a delivered effect instead of delivering the same payload twice', async () => {
+  // One notice, one delivery. The row is the entire queue, so a row that outlives its own success must not be re-run.
+  const run = vi.fn(async (_payload: { text: string }, _key: string) => {})
+  effects.handle('relay', run)
+  effects.enqueue('relay', 'notice:run-1:idle:2', relay('worker is idle without a result'))
+  await effects.idle()
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(effects.pending('relay')).toBe(false)
+
+  // Exactly what a delete that threw, or a process that died after the send, leaves behind: the same row is back.
+  store.db.prepare('INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('relay', 'notice:run-1:idle:2', JSON.stringify(relay('worker is idle without a result')), 1, clock, new Date(clock).toISOString())
+  effects.kick()
+  await effects.idle()
+  // Same notice id, same payload: the Router must not read it a second time.
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(effects.pending('relay')).toBe(false)
+})
+
+it('does not re-run a delivered effect when the same payload is queued again while it runs', async () => {
+  const hold = deferred<void>()
+  const run = vi.fn(async (_payload: { text: string }, _key: string) => { if (run.mock.calls.length === 1) await hold.promise })
+  effects.handle('relay', run)
+  effects.enqueue('relay', 'notice:run-1:idle:2', relay('worker is idle without a result'))
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+  // Queueing the same id again before the first delivery finishes used to bump the generation past the delete, which
+  // left the row alive and sent the notice twice.
+  effects.enqueue('relay', 'notice:run-1:idle:2', relay('worker is idle without a result'))
+  hold.resolve()
+  await effects.idle()
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(effects.pending('relay')).toBe(false)
+})
+
 it('refuses a second handler for a kind', () => {
   effects.handle('relay', async () => {})
   expect(() => effects.handle('relay', async () => {})).toThrow('The relay effects already have a handler')

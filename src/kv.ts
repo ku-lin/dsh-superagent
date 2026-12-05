@@ -37,7 +37,7 @@ export const KV = {
    * patrol's baseline (the finding set the Router was last told about). */
   runtime: { masterId: record<string>('master-id'), greeted: record<string>('master-greeted'),
     router: record<RouterSwitch>('router-switch'), audit: record<AuditEntry[]>('audit'),
-    failures: record<FailureRecord[]>('failures'), failureQuiet: record<Record<string, FailureQuiet>>('failure-quiet'),
+    failures: record<FailureRecord[]>('failures'), effectDone: record<Record<string, number>>('effect-done'), failureQuiet: record<Record<string, FailureQuiet>>('failure-quiet'),
     patrol: record<PatrolState>('patrol'),
     loopGuardSpent: family<number, [session: string]>('router-loop-guard-spent:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */

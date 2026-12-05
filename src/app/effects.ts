@@ -6,7 +6,14 @@ export class Later extends Error {}
 /** Consecutive failures before an effect kind reports an error, matching the Sources poll failure threshold. */
 export const FAILURES_BEFORE_ERROR = 3
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
+import { key } from '../core/index.ts'
+import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
+
+/** How long a delivered effect is remembered, so a row that outlived its own success is retired, not repeated. */
+const DONE_TTL_MS = 24 * 60 * 60_000
+/** How many delivered effects are remembered; older receipts drop off. */
+const DONE_LIMIT = 500
 
 export interface CompletionRelay {
   routerId: string
@@ -136,11 +143,22 @@ export class Effects {
     this.tasks.add(task)
   }
   private async attempt(kind: EffectKind, handler: Handler<never>, row: Row): Promise<void> {
+    // A row that already produced its side effect is retired, not repeated: the delete that follows a success is what
+    // can fail, and a row left behind would otherwise be delivered a second time — a notice the Router reads twice.
+    const receipt = key('done', kind, row.key, row.value)
+    if (this.delivered(receipt)) { this.forget(kind, row); if (!this.stopped) this.report(kind); return }
     let failure: { error: unknown } | undefined
     try { await handler.run(JSON.parse(row.value) as never, row.key) } catch (error) { failure = { error } }
-    // Match seq and generation so a row replaced or re-queued while running is not overwritten.
-    const own = 'kind = ? AND key = ? AND seq = ? AND generation = ?', ownRow = [kind, row.key, row.seq, row.generation] as const
-    if (!failure) this.store.db.prepare(`DELETE FROM effect WHERE ${own}`).run(...ownRow)
+    // Match seq and generation so a row replaced or re-queued while running is not overwritten — except when the stored
+    // payload is still the one just handled: that is the same effect, and it must not survive to be run twice.
+    const own = 'kind = ? AND key = ? AND seq = ? AND (generation = ? OR value = ?)'
+    const ownRow = [kind, row.key, row.seq, row.generation, row.value] as const
+    if (!failure) {
+      // The receipt is committed before the delete. A delete that throws, or a process that dies in between, therefore
+      // leaves a row the next attempt recognises as already done instead of one it sends again.
+      this.remember(receipt)
+      this.store.db.prepare(`DELETE FROM effect WHERE ${own}`).run(...ownRow)
+    }
     // Leave running rows untouched on shutdown so they retry on the next start.
     else if (this.stopped) return
     else if (failure.error instanceof Later) {
@@ -151,6 +169,24 @@ export class Effects {
         .run(String(failure.error).slice(0, 1000), this.now() + delay, ...ownRow)
     }
     if (!this.stopped) this.report(kind)
+  }
+  /** Whether this exact effect — kind, key and payload — already produced its side effect. */
+  private delivered(receipt: string): boolean {
+    const done = this.store.get(KV.runtime.effectDone) ?? {}
+    const at = done[receipt]
+    return at !== undefined && this.now() - at < DONE_TTL_MS
+  }
+  /** Records the side effect before its row is deleted, so a failed delete cannot become a second delivery. */
+  private remember(receipt: string): void {
+    const now = this.now()
+    const kept = Object.entries(this.store.get(KV.runtime.effectDone) ?? {})
+      .filter(([, at]) => now - at < DONE_TTL_MS).sort((a, b) => b[1] - a[1]).slice(0, DONE_LIMIT - 1)
+    this.store.set(KV.runtime.effectDone, Object.fromEntries([...kept, [receipt, now]]))
+  }
+  /** Retires the row this receipt belongs to, leaving alone a row whose payload has changed since it ran. */
+  private forget(kind: EffectKind, row: Row): void {
+    this.store.db.prepare('DELETE FROM effect WHERE kind = ? AND key = ? AND seq = ? AND value = ?')
+      .run(kind, row.key, row.seq, row.value)
   }
   private failed(kind: EffectKind, error: unknown): void {
     this.broken.add(kind)
