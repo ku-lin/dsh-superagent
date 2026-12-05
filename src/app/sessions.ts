@@ -25,6 +25,7 @@ import { ROUTER_PRESET, WORKER_PRESET } from './router-sessions.ts'
 import type { RouterTasks } from './router-tasks.ts'
 import { cardMatches, filterAllowedTools, requireDeclaredSkill, roleCardById, type RoleCard } from './role-cards.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import type { RoleModel } from '../policy.ts'
 
 /**
  * A directory in the form a Workspace stores: absolute, resolved through symlinks when it exists, and spelled the way
@@ -383,8 +384,10 @@ export class Sessions {
    * @param title - the title to set once composed.
    * @param role - which preset composes it.
    * @param workspaceId - the Workspace it joins; omitted only for a host with no Workspace at all.
+   * @param model - an explicit route for this Session, which wins over the role's configured default. Only an explicit
+   * caller choice reaches this; nothing here decides that a task looks hard and switches models by itself.
    */
-  async ensure(id: string, title: string, role: 'orchestrator' | 'worker', workspaceId?: string): Promise<Agent> {
+  async ensure(id: string, title: string, role: 'orchestrator' | 'worker', workspaceId?: string, model?: RoleModel | null): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     let created = false
@@ -403,7 +406,7 @@ export class Sessions {
     // below (role model, prompt, skills, tools) can take as long as the host takes to load them.
     if (created) await this.name(result.agent, title)
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    await initializeRoleModel(ctx, result.agent, model ?? (role === 'orchestrator' ? settings.eval.model : settings.executor.model))
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     // Again last, and verified: DSH's title service pins an explicit title, but a host that lost the first attempt (or
@@ -493,12 +496,12 @@ export class Sessions {
    * ticket and no longer land in the deployment's own checkout. With the setting empty this is the legacy rule: the
    * Workspace that contains the ticket's directory.
    */
-  async ensureWorker(id: string, title: string, directory: string): Promise<Agent> {
+  async ensureWorker(id: string, title: string, directory: string, model?: RoleModel | null): Promise<Agent> {
     const configured = this.host.store.settings().executor.workspace
     const workspace = configured === ''
       ? await this.workspaceFor(directory)
       : await this.configuredWorkerWorkspace(configured)
-    return this.ensure(id, title, 'worker', workspace.id)
+    return this.ensure(id, title, 'worker', workspace.id, model)
   }
   /**
    * The Workspace the Router's own conversations belong to: the registered one whose path is the Router's directory.
@@ -565,6 +568,8 @@ export class Sessions {
     directory?: string | undefined
     text: string
     role_card_id?: string | undefined
+    /** An explicit route for this conversation; omitted means the Execution settings' worker model. */
+    model?: RoleModel | undefined
   }) {
     const roleCard = input.role_card_id === undefined ? undefined : roleCardById(input.role_card_id)
     // An explicit directory is the person's choice and wins; then the Executor's configured Workers' Workspace, so a
@@ -581,8 +586,12 @@ export class Sessions {
     }
     const request = key(router.id, input.request_id)
     const record = KV.sessions.directWorker(request)
-    // Bind the card identity into idempotency. A retry may not silently change the worker's authority.
-    const signature = key(directory, input.title, input.text, roleCard?.id ?? '', roleCard?.version ?? '')
+    // Bind the card identity into idempotency. A retry may not silently change the worker's authority. An explicit
+    // model is part of it for the same reason, and is appended only when given so every record written before this
+    // parameter existed keeps its original signature.
+    const requestedModel = input.model === undefined ? ''
+      : `+model:${input.model.provider}/${input.model.model}/${input.model.reasoningEffort ?? ''}`
+    const signature = key(directory, input.title, input.text, roleCard?.id ?? '', roleCard?.version ?? '') + requestedModel
     const roleCardGeneration = roleCard === undefined ? undefined : 1
     const pending = this.directLaunches.get(request)
     if (pending) {
@@ -642,6 +651,10 @@ export class Sessions {
       const from = state.from ?? (state.delivered ? 0 : agent.session.snapshotEvents().length)
       if (state.from === undefined) { state = { ...state, from }; this.host.store.set(record, state) }
       const replayed = state.delivered === true
+      // Seeded after the watch boundary so an explicit route never moves it, and before the assignment is sent so the
+      // first request already carries the choice. A resumed Session keeps its own selection: `initializeRoleModel`
+      // returns without touching one that already has a header or a `model/selection`.
+      await initializeRoleModel(this.ctx, agent, input.model ?? this.host.store.settings().executor.model)
       if (!replayed) {
         await this.name(agent, input.title)
         await this.prompt(agent.id, key('direct-worker-input', request), input.text, 'queue')

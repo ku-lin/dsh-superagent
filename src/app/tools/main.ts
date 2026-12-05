@@ -25,6 +25,7 @@ import type { Store } from '../store.ts'
 import type { RouterTasks } from '../router-tasks.ts'
 import { ensureWorkspace, type ProvisionHost } from '../workspace-provision.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import { RoleModelSchema } from '../../policy.ts'
 
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
@@ -297,6 +298,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         // longer exists (or refusing one that does).
         role_card_id: z.enum(ROLE_CARD_IDS as unknown as [string, ...string[]]).optional()
           .describe('Opt-in capability card; omit for legacy behaviour.'),
+        // Explicit only, never inferred from how hard the assignment reads: this is the person's "use the strong
+        // model for this one" channel, and a ticket's worker still takes the Execution settings' model.
+        model: RoleModelSchema.optional()
+          .describe('Explicit provider/model for this conversation, such as {"provider":"magpie-responses","model":"group/gpt-6-1-sol"} for a task worth the strong model. Omit to use the Execution settings\' worker model.'),
       }).strict(),
       execute: async (args, signal) => {
         try {
