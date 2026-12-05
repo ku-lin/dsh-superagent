@@ -126,3 +126,47 @@ it('refuses an own-layer tool that is neither granted nor in the pipeline list',
   expect(mixed.result.refused).not.toMatch(/job_list/)
 })
 
+/** The `model/selection` events a worker Session recorded, as the worker's first request would read them. */
+const selections = (session: string) => {
+  // FakeAgent carries only what the orchestrator reads; the Session object is attached to it at runtime.
+  const append = (h.agents.get(session) as unknown as { session: { append: ReturnType<typeof vi.fn> } }).session.append
+  return append.mock.calls.filter(([type]) => type === 'model/selection').map(([, value]) => value)
+}
+
+// The explicit route is the person's "use the strong model for this one" channel. It rides the same session event
+// DSH's own picker writes, so the first request already carries it and no later turn re-decides it.
+it('seeds an explicitly requested model on the direct worker', async () => {
+  const result = await h.runTool(h.runtime.masterId, 'orchestrator_worker_create', {
+    request_id: 'model-explicit', title: 'Hard task', directory: h.directory, text: 'Do the hard thing',
+    model: { provider: 'magpie-responses', model: 'group/gpt-6-1-sol' },
+  }) as { session?: string; refused?: string }
+  expect(result.refused).toBeUndefined()
+  expect(selections(result.session!)).toEqual([{ provider: 'magpie-responses', model: 'group/gpt-6-1-sol' }])
+})
+
+// Without the argument the Execution settings decide, which is what makes "worker default = DeepSeek" a settings
+// change rather than a per-call one — and what keeps the automatic path from ever picking the expensive model.
+it('falls back to the configured worker model when none is requested', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings,
+    executor: { ...settings.executor, model: { provider: 'magpie', model: 'group/deepseek-v4.1f-cheep' } } })
+  const result = await h.runTool(h.runtime.masterId, 'orchestrator_worker_create', {
+    request_id: 'model-default', title: 'Ordinary task', directory: h.directory, text: 'Do the ordinary thing',
+  }) as { session?: string; refused?: string }
+  expect(result.refused).toBeUndefined()
+  expect(selections(result.session!)).toEqual([{ provider: 'magpie', model: 'group/deepseek-v4.1f-cheep' }])
+})
+
+// An unavailable route is refused with what the provider layer said, rather than starting a worker that cannot
+// answer. This is the production mouthful the host printed on 2026-12-04: `no adapter registered for provider "magpie"`.
+it('refuses an explicit model the live providers cannot serve', async () => {
+  const llm = h.ctx.get('llm') as unknown as { resolveCallConfig: ReturnType<typeof vi.fn> }
+  llm.resolveCallConfig.mockRejectedValueOnce(new Error('no adapter registered for provider "magpie"'))
+  const result = await h.runTool(h.runtime.masterId, 'orchestrator_worker_create', {
+    request_id: 'model-unavailable', title: 'Unavailable', directory: h.directory, text: 'Try anyway',
+    model: { provider: 'magpie', model: 'group/deepseek-v4.1f-cheep' },
+  }) as { session?: string; refused?: string }
+  expect(result.refused).toMatch(/no adapter registered for provider "magpie"/)
+  expect(result.session).toBeUndefined()
+})
+

@@ -54,12 +54,15 @@ interface Skill { name: string; description: string; content: string }
  * further. This ceiling states a rule, not a standing allowance: any further new tool must first free at least as many
  * characters from the existing surface before it is added.
  *
- * Raised from 64 500 to 65 500 (2026-12-05): the role-card catalogue grew from four cards to fourteen, and
- * `role_card_id` advertises them as an enum because the model has to pick one by name — the ten new ids cost ~250
- * characters that no wording can remove. The growth was offset first: the field's description was cut from 150 to 57
- * characters (−188 measured), so the net rise is one third of the raw enum cost. Measured surface 64 717, headroom 783.
+ * Raised from 64 500 to 65 000 (2026-12-05), by arithmetic rather than by fit: `role_card_id` advertises one id per
+ * card in its enum, at ~22 characters each (quotes and comma included). Four cards cost ~88, fourteen cost ~308, so
+ * the catalogue adds ~220 characters that no wording can remove — the model has to pick a card by name. Offset first:
+ * that field's own description went from 150 to 57 characters (−188 measured), so net growth against the old ceiling
+ * is ~32. The 500-character step is rounding plus headroom, not the measurement: measured surface 64 717, headroom
+ * 283. A fifteenth card (~22) still fits; a whole new tool does not. Card *missions* are not in this count at all —
+ * they are injected per worker, never into the orchestrator surface.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 65_500, worker: 40_500 }
+const BUDGET: Record<Role, number> = { orchestrator: 65_000, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
