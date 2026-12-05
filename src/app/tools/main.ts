@@ -296,7 +296,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         // Derived from the catalog, so adding or renaming a card cannot leave this enum accepting a card that no
         // longer exists (or refusing one that does).
         role_card_id: z.enum(ROLE_CARD_IDS as unknown as [string, ...string[]]).optional()
-          .describe('Opt-in bounded worker capability card. Omit to preserve legacy behavior. Forensics roles are split by evidence surface: reverse (binaries), mobile (devices), server-static (captures/databases/images), server-dynamic (live hosts over SSH).'),
+          .describe('Opt-in capability card; omit for legacy behaviour.'),
       }).strict(),
       execute: async (args, signal) => {
         try {
