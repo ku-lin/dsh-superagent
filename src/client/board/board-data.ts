@@ -62,7 +62,8 @@ export function toNode(row: RailTaskView, edgesKnown: boolean): NodeReading {
     running: RUNNING.has(status),
     // A blocked row may still say it blocks others; what it *owes* is `blockedByIds`.
     ready: edgesKnown && status === 'todo' && dependencies.length === 0,
-    recordStatus: row.status,
+    // The row's own word, or `unknown` when the host could not read its conversation — never a guess in between.
+    recordStatus: row.stateUnknown === true ? 'unknown' : row.status,
     ...(row.sessionId === undefined ? {} : { session: row.sessionId }),
     dependencies,
     // A row that is not done still owes every prerequisite the host listed: that is what `blocked` means here.

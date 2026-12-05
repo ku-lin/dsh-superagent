@@ -273,6 +273,8 @@ function Row(props: {
       <StateMark node={node} at={at} dead={props.stranded[node.id] ?? null} />
       <span className="superworker-rowtitle" title={nodeHover(node)}>{nodeName(node)}</span>
       <span className="superworker-rowfigs">
+        {/* A row bound to a conversation this host could not read says so: its stored status is not a reading. */}
+        {props.node.recordStatus === 'unknown' ? <span className="superworker-rownote">{t('state.unknown')}</span> : null}
         {moment === null ? null : <span className="superworker-rowtime superworker-num">{timeOf(t, moment, at)}</span>}
         {/* Which lines the cell belongs to is printed only over the whole workspace: under one scope
             every row on the page would wear the same word. */}

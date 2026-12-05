@@ -358,7 +358,15 @@ export class Runtime extends Service implements SourceHost {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       // The Router's own task board shares the Store's transaction boundary and announces every committed change.
-      const routerTasks = this.routerTasks = new RouterTasks(store, () => { this.stream.publish('tasks') })
+      // Its rows are reconciled against the conversations they are bound to: a row's status is what the conversation is
+      // doing now, never "a worker was created for this once". A host that cannot answer says so rather than guessing.
+      const routerTasks = this.routerTasks = new RouterTasks(store, () => { this.stream.publish('tasks') }, sessionId => {
+        try {
+          const agent = ctx.agents.get(sessionId as SessionId)
+          if (agent === undefined) return 'missing'
+          return agent.status === 'running' ? 'running' : 'idle'
+        } catch { return 'unknown' }
+      })
       // Project knowledge and the managed-Router registry share the one Store transaction boundary: a receipt is minted
       // and consumed inside `store.atomic`, so an operation cannot commit against a snapshot that moved underneath it.
       const knowledge = this.knowledge = new ProjectKnowledge(store)

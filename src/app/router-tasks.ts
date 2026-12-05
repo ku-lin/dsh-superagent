@@ -31,6 +31,11 @@ export interface RouterTask {
   workerId?: string
   /** The project this row is filed under (`managed_router.project_id`); never a Workspace. */
   projectId?: string
+  /**
+   * The row is bound to a conversation this host cannot currently read (a resolve that failed, a host still starting).
+   * Such a row keeps the status it was stored with and says so, rather than being guessed into "in progress".
+   */
+  stateUnknown?: true
 }
 
 interface Row {
@@ -65,9 +70,18 @@ export function ticketTaskStatus(ticket: Ticket): TaskStatus {
   return 'backlog'
 }
 
+/** What the host knows about a row's conversation right now. `unknown` means the question could not be answered. */
+export type SessionLiveness = 'running' | 'idle' | 'missing' | 'unknown'
+
 /** The durable Router-owned task rows. */
 export class RouterTasks {
-  constructor(private readonly store: Pick<Store, 'db' | 'atomic'>, private readonly onChange: () => void = () => {}) {
+  /** Sessions whose last probe failed; kept apart from stored status, which is not overwritten by a guess. */
+  private readonly unreadable = new Set<string>()
+
+  constructor(private readonly store: Pick<Store, 'db' | 'atomic'>, private readonly onChange: () => void = () => {},
+    /** Where the truth about a bound conversation lives. Absent in tests and in a plain store; then rows keep their
+     *  stored status and no row is marked unreadable. */
+    private readonly liveness?: ((sessionId: string) => SessionLiveness) | undefined) {
     store.atomic(() => store.db.exec(`
       CREATE TABLE IF NOT EXISTS router_task (
         id TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
@@ -86,8 +100,58 @@ export class RouterTasks {
     store.atomic(() => store.db.exec('CREATE INDEX IF NOT EXISTS router_task_project ON router_task(project_id)'))
   }
 
-  /** Every row, newest change first. */
+  /**
+   * Bring every row bound to a conversation in line with what that conversation is doing now.
+   *
+   * A published worker row used to be written `in_progress` once and never revisited, so a task whose conversation had
+   * long gone idle still read 进行中 — the board's count was a count of "was created", not of work in flight. The
+   * stored status is now reconciled on every read: running → in_progress; idle → todo (only from in_progress, so a
+   * delivered or cancelled row is never resurrected); a conversation this host no longer has → done. When the host
+   * cannot answer at all, the row keeps its stored status and is marked unreadable rather than guessed.
+   *
+   * This is also the one-time backfill for rows written before the rule existed: the first read after the upgrade moves
+   * every long-idle row to todo and every vanished one to done, with no migration script.
+   */
+  reconcile(): void {
+    if (this.liveness === undefined) return
+    const rows = this.store.db.prepare("SELECT id, session_id, status FROM router_task WHERE session_id IS NOT NULL AND source = 'worker'")
+      .all() as unknown as { id: string; session_id: string; status: string }[]
+    const changes: { id: string; status: TaskStatus }[] = []
+    this.unreadable.clear()
+    for (const row of rows) {
+      const state = this.liveness(row.session_id)
+      const current = taskStatus(row.status)
+      if (state === 'unknown') {
+        // Not a reading either way: never call it running, say the status is unknown instead.
+        this.unreadable.add(row.session_id)
+        if (current === 'in_progress') changes.push({ id: row.id, status: 'todo' })
+        continue
+      }
+      if (state === 'running') {
+        // Only work that was waiting becomes active. `blocked`, `done` and `canceled` are decisions someone made; a
+        // live conversation does not undo them, and a blocked row whose worker happens to be moving is still blocked.
+        if (current === 'todo' || current === 'backlog') changes.push({ id: row.id, status: 'in_progress' })
+        continue
+      }
+      if (state === 'idle') {
+        if (current === 'in_progress') changes.push({ id: row.id, status: 'todo' })
+        continue
+      }
+      // Missing: the conversation is gone, so the work it stood for is over — unless it already ended (or failed).
+      if (current !== 'done' && current !== 'canceled' && current !== 'blocked') changes.push({ id: row.id, status: 'done' })
+    }
+    if (changes.length === 0) return
+    const now = iso()
+    this.store.atomic(() => {
+      const update = this.store.db.prepare('UPDATE router_task SET status=?, updated_at=? WHERE id=?')
+      for (const change of changes) update.run(change.status, now, change.id)
+    })
+    this.onChange()
+  }
+
+  /** Every row, newest change first. Statuses are reconciled against the conversations before the rows are returned. */
   read(): RouterTask[] {
+    this.reconcile()
     return (this.store.db.prepare('SELECT * FROM router_task ORDER BY updated_at DESC').all() as unknown as Row[]).map(row => this.of(row))
   }
 
@@ -161,6 +225,8 @@ export class RouterTasks {
       priority: taskPriority(row.priority), source,
       createdAt: row.created_at, updatedAt: row.updated_at,
       ...row.session_id === null ? {} : { sessionId: row.session_id },
+      // A row whose conversation could not be read says so instead of borrowing a status it does not have.
+      ...row.session_id !== null && this.unreadable.has(row.session_id) ? { stateUnknown: true as const } : {},
       ...row.ticket_id === null ? {} : { ticketId: row.ticket_id },
       ...row.worker_id === null ? {} : { workerId: row.worker_id },
       ...row.project_id === null ? {} : { projectId: row.project_id } }
@@ -260,6 +326,7 @@ export class TaskBoard {
       status: task.status, source: 'router', ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
       ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
       ...task.workerId === undefined ? {} : { workerId: task.workerId },
+      ...task.stateUnknown === true ? { stateUnknown: true as const } : {},
       // Only what the caller read. A round sequence gates whole rounds, so it still adds no card-to-card edge.
       blocksIds: relations?.get(task.identifier)?.blocks ?? [],
       blockedByIds: relations?.get(task.identifier)?.blockedBy ?? [],
@@ -274,6 +341,7 @@ export class TaskBoard {
       updatedAt: task.updatedAt, id: task.id, source: 'router',
       ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
       ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
-      ...task.workerId === undefined ? {} : { workerId: task.workerId } }
+      ...task.workerId === undefined ? {} : { workerId: task.workerId },
+      ...task.stateUnknown === true ? { stateUnknown: true as const } : {} }
   }
 }

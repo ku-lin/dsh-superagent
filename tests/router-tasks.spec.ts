@@ -231,3 +231,50 @@ it('records a typed task with no conversation, and gives it a stable handle', ()
   expect(created.sessionId).toBeUndefined()
   expect(tasks.get(created.id)?.title).toBe('typed')
 })
+
+describe('a row\'s status follows its conversation, not the fact that it was created', () => {
+  /** Five historical rows all written in_progress, with only one conversation actually running. */
+  const five = (live: Map<string, 'running' | 'idle' | 'missing' | 'unknown'>) => {
+    const board = new RouterTasks(store, () => {}, id => live.get(id) ?? 'missing')
+    for (const key of ['a', 'b', 'c', 'd', 'e']) {
+      board.upsertWorker({ workerId: key, title: key, sessionId: `s-${key}`, status: 'in_progress' })
+    }
+    live.set('s-a', 'running')
+    live.set('s-b', 'idle')
+    live.set('s-c', 'missing')
+    live.set('s-d', 'unknown')
+    live.set('s-e', 'idle')
+    return board
+  }
+
+  it('counts only the conversation that is really running', () => {
+    const live = new Map<string, 'running' | 'idle' | 'missing' | 'unknown'>()
+    const read = five(live).read()
+    expect(read.filter(row => row.status === 'in_progress').map(row => row.workerId)).toEqual(['a'])
+    expect(read.find(row => row.workerId === 'b')?.status).toBe('todo')
+    expect(read.find(row => row.workerId === 'e')?.status).toBe('todo')
+    expect(read.find(row => row.workerId === 'c')?.status).toBe('done')
+  })
+
+  it('says a status is unknown instead of guessing it', () => {
+    const live = new Map<string, 'running' | 'idle' | 'missing' | 'unknown'>()
+    const read = five(live).read()
+    const unknown = read.find(row => row.workerId === 'd')!
+    // The stored status is kept (nothing is invented), and the row is marked so the pane can say so.
+    expect(unknown.status).toBe('todo')
+    expect(unknown.stateUnknown).toBe(true)
+    expect(read.filter(row => row.stateUnknown === true)).toHaveLength(1)
+  })
+
+  it('never resurrects a delivered or cancelled row when its conversation idles or vanishes', () => {
+    const live = new Map<string, 'running' | 'idle' | 'missing' | 'unknown'>()
+    const board = new RouterTasks(store, () => {}, id => live.get(id) ?? 'missing')
+    const done = board.upsertWorker({ workerId: 'done', title: 'done', sessionId: 's-done', status: 'done' })
+    const canceled = board.upsertWorker({ workerId: 'canceled', title: 'canceled', sessionId: 's-canceled', status: 'canceled' })
+    live.set('s-done', 'idle')
+    live.set('s-canceled', 'missing')
+    const read = board.read()
+    expect(read.find(row => row.id === done.id)?.status).toBe('done')
+    expect(read.find(row => row.id === canceled.id)?.status).toBe('canceled')
+  })
+})
