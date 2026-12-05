@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Effects, Later } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
+import type { Ticket } from '../src/core/model.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { deferred } from './fixtures/async.ts'
 
@@ -206,15 +207,17 @@ it('retires a delivered effect instead of delivering the same payload twice', as
   const run = vi.fn(async (_payload: { text: string }, _key: string) => {})
   effects.handle('relay', run)
   effects.enqueue('relay', 'notice:run-1:idle:2', relay('worker is idle without a result'))
-  const seq = Number((store.db.prepare('SELECT seq FROM effect WHERE kind = ? AND key = ?')
-    .get('relay', 'notice:run-1:idle:2') as { seq?: number } | undefined)?.seq)
+  const own = store.db.prepare('SELECT seq, generation FROM effect WHERE kind = ? AND key = ?')
+    .get('relay', 'notice:run-1:idle:2') as { seq?: number; generation?: number } | undefined
   await effects.idle()
   expect(run).toHaveBeenCalledTimes(1)
   expect(effects.pending('relay')).toBe(false)
 
-  // Exactly what a delete that threw, or a process that died after the send, leaves behind: the same row is back.
-  store.db.prepare('INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?)')
-    .run('relay', 'notice:run-1:idle:2', JSON.stringify(relay('worker is idle without a result')), seq, clock, new Date(clock).toISOString())
+  // Exactly what a delete that threw, or a process that died after the send, leaves behind: the same row â€?same seq,
+  // same generation, same payload â€?is back.
+  store.db.prepare('INSERT INTO effect (kind, key, value, seq, generation, due, since) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run('relay', 'notice:run-1:idle:2', JSON.stringify(relay('worker is idle without a result')),
+      Number(own?.seq), Number(own?.generation ?? 0), clock, new Date(clock).toISOString())
   effects.kick()
   await effects.idle()
   // Same notice id, same payload: the Router must not read it a second time.
@@ -248,6 +251,33 @@ it('runs a new request that carries the same payload as one already delivered', 
   await effects.idle()
   expect(run).toHaveBeenCalledTimes(2)
   expect(effects.pending('delivery')).toBe(false)
+})
+
+it('delivers twice to one ticket, clearing its undelivered input each time', async () => {
+  // The real shape of a delivery effect: one key per ticket and a payload that never varies (`{ ticketId }`), so only
+  // the row can tell two requests apart. Two requests must be two runs, not one run and one silent retirement.
+  store.tickets.save({ id: 'ticket-1', title: 'Fix the parser', undelivered: ['status:first'],
+    inputs: [] } as unknown as Ticket)
+  const delivered: string[][] = []
+  effects.handle('delivery', async (_payload: { ticketId: string }, id: string) => {
+    const ticket = store.tickets.get(id)!
+    delivered.push([...ticket.undelivered])
+    // What the executor does with the inputs it just handed over.
+    store.tickets.save({ ...ticket, undelivered: [] })
+  })
+
+  effects.enqueue('delivery', 'ticket-1', { ticketId: 'ticket-1' })
+  await effects.idle()
+  expect(store.tickets.get('ticket-1')!.undelivered).toEqual([])
+
+  // More input waits for the same ticket: the same key and the same payload, and it must still be delivered.
+  store.tickets.save({ ...store.tickets.get('ticket-1')!, undelivered: ['status:second'] })
+  effects.enqueue('delivery', 'ticket-1', { ticketId: 'ticket-1' })
+  await effects.idle()
+
+  expect(delivered).toEqual([['status:first'], ['status:second']])
+  expect(store.tickets.get('ticket-1')!.undelivered).toEqual([])
+  expect(effects.pending('delivery', 'ticket-1')).toBe(false)
 })
 
 it('refuses a second handler for a kind', () => {
