@@ -87,3 +87,32 @@ it('words the board sections in the interface language', async () => {
   expect(sections()).toEqual([boardEn['state.running'], boardEn['state.todo']])
   expect(all('.superworker-pill').some(pill => pill.textContent?.includes(boardEn['state.running']))).toBe(true)
 })
+
+it('offers a solid "show finished" button when finished rows are the only thing hidden', async () => {
+  server.tasks = { available: true, detail: '', at: '2026-09-23T00:00:00Z', projects: [
+    { id: 'p-done', key: 'DONEONLY', name: '只有已完成', tasks: [
+      { identifier: 'FIXTURE-4', title: '早就做完的那件', status: 'done', priority: 'low', updatedAt: '2026-09-20T00:00:00Z' },
+    ] },
+  ] }
+  await mount()
+  expect(rows()).toHaveLength(0)
+  const button = document.querySelector('.dt-empty-primary') as HTMLButtonElement | null
+  expect(button).not.toBeNull()
+  expect(button!.textContent).toBe(boardZh['tasks.emptyShowDone'])
+  expect(rail()?.textContent).toContain(boardZh['tasks.emptyDoneHint'])
+  // The one primary action on this screen, and pressing it shows the hidden row at once.
+  await click(button!)
+  await settle()
+  expect(rows()).toHaveLength(1)
+  expect(document.querySelector('.dt-empty-primary')).toBeNull()
+})
+
+it('points at the project filter, with no button, when "finished" cannot explain the emptiness', async () => {
+  await mount()
+  const select = document.querySelector('.dt-tasks-project') as HTMLSelectElement
+  await setValue(select, 'OTHER')
+  expect(rows()).toHaveLength(0)
+  expect(document.querySelector('.dt-empty-primary')).toBeNull()
+  expect(rail()?.textContent).toContain(boardZh['tasks.emptyFiltered'])
+  expect(rail()?.textContent).not.toContain(boardZh['tasks.emptyDoneHint'])
+})

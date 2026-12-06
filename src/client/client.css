@@ -439,6 +439,11 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 /* The aside is already a scroller, so the board's list must not become a second one: two nested scrollers give the
    pane two scrollbars and a first frame measured against the wrong height (ui-notes 011, "one scroll container"). */
 .dt-tasks .superworker-page .superworker-scroll { overflow: visible; }
+/* The empty state's one primary action: solid, because it is the only thing left to do on that screen. */
+.dt-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 8px 0; }
+.dt-empty-primary { height: 28px; padding: 0 14px; border: 0; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-inverted); font-size: 12px; line-height: 18px; cursor: pointer; }
+.dt-empty-primary:hover { background: var(--dsw-alias-button-primary-hover); }
+.dt-empty-primary:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
 .dt-tasks-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* The rail's own heading: the weight of a section title, but not that class — the rail is not one of the page's sections. */
 .dt-tasks-heading { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-secondary); }

@@ -9,6 +9,7 @@ import { TABLES, defaultTranslate } from '../src/client/board/locale.tsx'
 
 const EXPECTED = [
   'state.done', 'state.running', 'state.todo', 'state.shelved', 'state.ready', 'state.next', 'state.unknown',
+  'tasks.emptyDoneHint', 'tasks.emptyShowDone', 'tasks.emptyFiltered',
   'gate.manual', 'gate.checkpoint',
   'board.scope.aria', 'board.mode.aria', 'board.mode.map', 'board.mode.detail', 'board.row.go',
   'map.region.aria', 'map.overview.aria', 'map.refresh.aria', 'map.card.aria', 'map.card.go',
@@ -24,7 +25,7 @@ describe('keys — 37 words, not the whole panel', () => {
   it('carries exactly the key set the port needs, in both languages', () => {
     expect(Object.keys(zh).sort()).toEqual([...EXPECTED].sort())
     expect(Object.keys(en).sort()).toEqual([...EXPECTED].sort())
-    expect(EXPECTED).toHaveLength(38)
+    expect(EXPECTED).toHaveLength(41)
   })
 
   it('says every word in Chinese, and keeps English typed to the same keys', () => {

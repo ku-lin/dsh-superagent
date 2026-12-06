@@ -19,6 +19,7 @@ import { errorText, when } from './text.ts'
 import { BoardPane } from './board/board.tsx'
 import { readBoard } from './board/board-data.ts'
 import { LocaleProvider } from './board/locale.tsx'
+import { en as boardEn, zh as boardZh } from './board/keys.ts'
 import type { RailView } from '../app/tasks.ts'
 
 type Tasks = ApiResponse<'GET tasks'>
@@ -72,6 +73,12 @@ export function TaskListPanel() {
   const projects = useMemo(() => (data?.projects ?? []).filter(project => !prefs.project || project.key === prefs.project),
     [data, prefs.project])
   const shown = (task: TaskRow): boolean => prefs.showDone || !FINISHED.includes(task.status)
+  /* Why the pane is empty matters more than that it is empty: finished work being hidden is a button's job ("show me
+   * what was done"), while a filter that matched nothing is a sentence about the picker above. */
+  const hiddenFinished = useMemo(
+    () => !prefs.showDone && projects.some(project => project.tasks.some(task => FINISHED.includes(task.status))),
+    [projects, prefs.showDone])
+  const words = t('lang') === 'en' ? boardEn : boardZh
   /* The board reads exactly what this aside shows: the project filter and the "show finished" switch narrow the
    * rows first, and the rail is narrowed with them — otherwise the board would draw a row the list is hiding. */
   const reading = useMemo(() => {
@@ -129,7 +136,13 @@ export function TaskListPanel() {
     {/* The rail *is* the board: the same rows the old grouped list drew, drawn as a dependency map and a state list.
         A row's press copies its identifier — the one thing this aside has always done with a press, and the board's
         own session link is offered only when the rail named a conversation. */}
-    {!status && !error && filtered.length === 0 && <p className="dt-hint" role="status">{t('tasksEmpty')}</p>}
+    {!status && !error && filtered.length === 0 && (hiddenFinished
+      ? <div className="dt-empty" role="status">
+        <p className="dt-hint">{words['tasks.emptyDoneHint']}</p>
+        {/* The one primary action on this screen, and the only solid button in the pane. */}
+        <button type="button" className="dt-empty-primary" onClick={() => edit({ showDone: true })}>{words['tasks.emptyShowDone']}</button>
+      </div>
+      : <p className="dt-hint" role="status">{words['tasks.emptyFiltered']}</p>)}
     {reading !== undefined && filtered.length > 0 && <LocaleProvider language={t('lang') === 'en' ? 'en' : 'zh'}><BoardPane
       active
       noNodes={filtered.length === 0}
