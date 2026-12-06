@@ -68,6 +68,24 @@ it('says 状态未知 for a row the host could not verify', async () => {
   expect(document.querySelector('.tv-status.is-unknown')?.textContent).toBe(boardZh['state.unknown'])
 })
 
+it('offers stop only where a ticket or a conversation exists, and asks the task route', async () => {
+  server.tasks = { available: true, detail: '', at: '2026-09-23T00:00:00Z', projects: [
+    { id: 'p', key: 'RUN', name: '在跑的项目', tasks: [
+      { identifier: 'R-1', title: '有会话的一行', status: 'in_progress', priority: 'high', updatedAt: '2026-09-21T00:00:00Z', sessionId: 's-live' },
+    ] },
+  ] }
+  await openTasks()
+  await click(all('.tv-row')[0]!)
+  await settle()
+  const stop = all('.tv-actions button').find(button => (button.textContent ?? '').includes(zh.tasksStop))
+  expect(stop).toBeDefined()
+  const before = server.requests.length
+  await click(stop!)
+  await settle()
+  const sent = server.requests.slice(before).map(request => `${request.method} ${request.path}`)
+  expect(sent).toContain('POST tasks/R-1/stop')
+})
+
 it('words the page in English when the panel is English', async () => {
   await openTasks(en)
   expect(all('.tv-thead [role="columnheader"]')[0]?.textContent?.trim()).toBe(en.tasksColStatus)

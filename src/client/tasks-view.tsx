@@ -162,9 +162,9 @@ function Drawer(props: {
       props.onChanged() } catch (error) { props.notify(errorText(error)) } finally { setBusy(false) }
   }
   const stop = async (): Promise<void> => {
-    if (row.ticketId === undefined) return
+    if (row.ticketId === undefined && row.sessionId === undefined) return
     setBusy(true)
-    try { await props.call('POST tickets/:id/stop', { id: row.ticketId }); props.notify(t('tasksStop')); props.onChanged() }
+    try { await props.call('POST tasks/:id/stop', { id: row.id }); props.notify(t('tasksStop')); props.onChanged() }
     catch (error) { props.notify(errorText(error)) } finally { setBusy(false) }
   }
 
@@ -199,8 +199,8 @@ function Drawer(props: {
       <div className="tv-actions">
         {sessionId === undefined ? null : <button type="button" className="tv-primary"
           onClick={() => void props.openSession(sessionId as string)}>{t('tasksOpenSession')}</button>}
-        {/* A worker row has no stop endpoint; showing one would be a button that does nothing. */}
-        {row.ticketId === undefined ? null : <button type="button" className="tv-secondary" disabled={busy}
+        {/* Stop exists where a ticket's execution or a running conversation exists; a row with neither shows none. */}
+        {row.ticketId === undefined && sessionId === undefined ? null : <button type="button" className="tv-secondary" disabled={busy}
           onClick={() => void stop()}>{t('tasksStop')}</button>}
       </div>
       <label className="tv-message">

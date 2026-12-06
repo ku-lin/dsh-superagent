@@ -390,6 +390,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'POST tasks/:id/message': { body: true, answer: ({ params }) => ({
     id: params.id, sessionId: 'session-fixture', delivery: 'queued' as const }) },
+  'POST tasks/:id/stop': { answer: () => ({ stopped: true, via: 'ticket' as const }) },
   'GET worker/failures': { query: ['ticket', 'kind', 'limit'], answer: ({ query }) => {
     const shown = server.failures.filter(record => (query.ticket === undefined || record.ticketId === query.ticket)
       && (query.kind === undefined || record.kind === query.kind))

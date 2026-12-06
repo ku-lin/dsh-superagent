@@ -99,6 +99,7 @@ export interface Api {
   'POST tasks': { body: TaskCreateBody; response: TaskCreatedView }
   /** One task, with the deep link that opens its conversation (absent when it has none). */
   'GET tasks/:id': { response: TaskDetailView }
+  'POST tasks/:id/stop': { response: { stopped: boolean; via?: 'ticket' | 'session' } }
   /** Add a message to a task's conversation; a task with no conversation is refused as a conflict. */
   'POST tasks/:id/message': { body: TaskMessageBody; response: TaskMessageView }
   /**

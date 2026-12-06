@@ -855,12 +855,31 @@ export class Runtime extends Service implements SourceHost {
       this.ctx.logger.warn('dsh-superagent could not replay Router trace: %s', String(error))
     }
   }
-  private httpHost(): HttpHost {
-    const runtime = this
+  /**
+   * Stops the work a task row stands for, as far as this host can stop it: a ticket's execution through the Engine, or a
+   * row's own running conversation through its agent. Nothing else is touched — deleting a conversation is a different
+   * action with its own route, and a row with neither a ticket nor a conversation reports that it could not stop.
+   */
+  private taskStop(id: string): { stopped: boolean; via?: 'ticket' | 'session' } {
+    const task = this.routerTasks?.get(id)
+    const ticketId = task?.ticketId ?? (id.startsWith('ticket:') ? id.slice('ticket:'.length) : undefined)
+    if (ticketId !== undefined && this.store.tickets.get(ticketId) !== undefined) {
+      this.engine.stopTicket(ticketId)
+      return { stopped: true, via: 'ticket' }
+    }
+    const sessionId = task?.sessionId
+    const agent = sessionId === undefined ? undefined : this.ctx.agents.get(sessionId as SessionId)
+    if (agent === undefined) return { stopped: false }
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
+    return { stopped: true, via: 'session' }
+  }
+
+  private httpHost(): HttpHost {    const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this
     // `masterId` is read through a getter: a committed refresh moves the main Router to a new generation, and every
     // route that names the Router must follow it rather than the identity this process captured at startup.
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
+    stopTask: id => this.taskStop(id),
       get masterId() { return runtime.masterId },
       control: this.control,
       // The task board plus its two write/lookup capabilities: a typed task is recorded here, and one row can be read
