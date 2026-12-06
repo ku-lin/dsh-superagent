@@ -73,6 +73,8 @@ export interface TaskDetailView {
   readonly status: string
   /** Where the row came from. */
   readonly origin: IterationTask['origin']
+  /** When the row was first recorded, when the board knows it. */
+  readonly createdAt?: string
   /** Last change, ISO 8601. */
   readonly updatedAt: string
   /** The project it is filed under, when it names one. */
@@ -149,6 +151,7 @@ export function taskDetailOf(task: IterationTask): TaskDetailView {
   return {
     id: task.id, identifier: task.identifier, title: task.title, status: task.status, origin: task.origin,
     updatedAt: task.updatedAt,
+    ...task.createdAt === undefined ? {} : { createdAt: task.createdAt },
     ...task.projectId === undefined ? {} : { projectId: task.projectId },
     ...target.ok ? { sessionId: target.sessionId, link: taskSessionLink(target.sessionId) } : {},
   }

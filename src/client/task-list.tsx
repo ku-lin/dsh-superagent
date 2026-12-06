@@ -40,7 +40,7 @@ function stored(): Prefs {
 }
 
 export function TaskListPanel() {
-  const { t, call, notify } = usePanel()
+  const { t, call, notify, navigate } = usePanel()
   const [prefs, setPrefs] = useState(stored)
   const edit = useCallback((patch: Partial<Prefs>) => setPrefs(current => {
     const next = { ...current, ...patch }
@@ -92,6 +92,8 @@ export function TaskListPanel() {
   }, [data, rail, prefs.project, prefs.showDone])
   const filtered = useMemo(() => projects.flatMap(project => project.tasks).filter(shown), [projects, prefs.showDone])
   const total = filtered.length
+  const running = filtered.filter(task => task.status === 'in_progress').length
+  const waiting = filtered.filter(task => task.status === 'todo' || task.status === 'backlog').length
   const copy = (identifier: string): void => {
     void navigator.clipboard?.writeText(identifier).then(() => notify(t('tasksCopied', { identifier })),
       () => notify(identifier))
@@ -120,6 +122,10 @@ export function TaskListPanel() {
     </div>
     {/* The disconnect is stated, never worked around: nothing polls while the stream is down. */}
     {live.offline && <p className="dt-tasks-offline" role="status">{t('tasksOffline')}</p>}
+    {/* One line, and the way into the page where the work is actually read. */}
+    <button type="button" className="dt-tasks-open" onClick={() => navigate({ page: 'tasks' })}>
+      {t('tasksViewSummary', { running, waiting })} · {t('tasksViewOpen')}
+    </button>
     {/* The board draws its own scope picker from the same rows, so the project filter above is the one control this
         aside keeps: it narrows what the board is handed rather than filtering inside a separate list. */}
     <select className="dt-select dt-tasks-project" aria-label={t('tasksProject')} value={prefs.project}

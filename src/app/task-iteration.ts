@@ -26,6 +26,8 @@ export interface IterationTask {
   readonly status: string
   /** Where the row came from. */
   readonly origin: TaskOrigin
+  /** When the row was first recorded, ISO 8601. Absent on a Taskboard row, whose snapshot carries no creation time. */
+  readonly createdAt?: string
   /** Last change, ISO 8601; the ordering below reads it. */
   readonly updatedAt: string
   /** The conversation the task was published to, when it has one. */

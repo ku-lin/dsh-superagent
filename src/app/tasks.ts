@@ -19,6 +19,8 @@ export interface TaskEntry {
   priority: TaskPriority
   /** ISO timestamp of the task's last change. */
   updatedAt: string
+  /** When the row was first recorded; absent on a Taskboard row, which has no creation time. */
+  createdAt?: string
   /** Stable id of the Router's own row; absent on a Taskboard row, whose `identifier` is its stable key. */
   id?: string
   /** Which board produced the row: the Router's own store, or an optional mounted Taskboard. */

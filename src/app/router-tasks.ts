@@ -250,7 +250,7 @@ export class TaskBoard {
     const rows: IterationTask[] = own.map(task => {
       const label = task.projectId === undefined ? undefined : labels.get(task.projectId)
       return { id: task.id, identifier: task.identifier, title: task.title, status: task.status,
-        origin: task.source, updatedAt: task.updatedAt,
+        origin: task.source, updatedAt: task.updatedAt, createdAt: task.createdAt,
         ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
         ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
         ...task.workerId === undefined ? {} : { workerId: task.workerId },
@@ -338,7 +338,7 @@ export class TaskBoard {
 
   private entry(task: RouterTask): TaskEntry {
     return { identifier: task.identifier, title: task.title, status: task.status, priority: task.priority,
-      updatedAt: task.updatedAt, id: task.id, source: 'router',
+      updatedAt: task.updatedAt, createdAt: task.createdAt, id: task.id, source: 'router',
       ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
       ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
       ...task.workerId === undefined ? {} : { workerId: task.workerId },
