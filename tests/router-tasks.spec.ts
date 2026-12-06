@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { RouterTasks, TaskBoard, ticketTaskStatus } from '../src/app/router-tasks.ts'
 import { TaskboardReader } from '../src/app/tasks.ts'
@@ -212,15 +212,32 @@ describe('Router-owned tasks', () => {
   })
 })
 it('files a worker under its project, keeps the Router group first, and folds the project', () => {
-  tasks.upsertWorker({ workerId: 'w-ark', title: 'ark work', status: 'todo', projectId: 'p-ark' })
-  tasks.upsertWorker({ workerId: 'w-live', title: 'live work', status: 'in_progress', projectId: 'p-live' })
-  tasks.create({ title: 'typed here' })
-  const board = new TaskBoard(() => tasks, missingBoard())
-  const view = board.read()
-  expect(view.projects.map(project => project.id)).toEqual(['router', 'project:p-live', 'project:p-ark'])
-  expect(view.projects[0]?.collapsed).toBe(false)
-  expect(view.projects[1]?.collapsed).toBe(true)
-  expect(view.projects[2]?.tasks.map(task => task.title)).toEqual(['ark work'])
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-01T00:00:00.000Z'))
+  try {
+    tasks.upsertWorker({ workerId: 'w-ark', title: 'ark work', status: 'todo', projectId: 'p-ark' })
+    // Recency is the contract: writing twice need not advance the runner's wall clock.
+    clock.mockReturnValue(Date.parse('2026-12-01T00:00:01.000Z'))
+    tasks.upsertWorker({ workerId: 'w-live', title: 'live work', status: 'in_progress', projectId: 'p-live' })
+    tasks.create({ title: 'typed here' })
+    const board = new TaskBoard(() => tasks, missingBoard())
+    const view = board.read()
+    expect(view.projects.map(project => project.id)).toEqual(['router', 'project:p-live', 'project:p-ark'])
+    expect(view.projects[0]?.collapsed).toBe(false)
+    expect(view.projects[1]?.collapsed).toBe(true)
+    expect(view.projects[2]?.tasks.map(task => task.title)).toEqual(['ark work'])
+  } finally { clock.mockRestore() }
+})
+
+it('orders equally recent project groups by key even when the later write is active', () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-01T00:00:00.000Z'))
+  try {
+    const older = tasks.upsertWorker({ workerId: 'w-ark', title: 'ark work', status: 'todo', projectId: 'p-ark' })
+    const later = tasks.upsertWorker({ workerId: 'w-live', title: 'live work', status: 'in_progress', projectId: 'p-live' })
+    expect(later.updatedAt).toBe(older.updatedAt)
+    tasks.create({ title: 'typed here' })
+    const view = new TaskBoard(() => tasks, missingBoard()).read()
+    expect(view.projects.map(project => project.id)).toEqual(['router', 'project:p-ark', 'project:p-live'])
+  } finally { clock.mockRestore() }
 })
 
 it('records a typed task with no conversation, and gives it a stable handle', () => {
