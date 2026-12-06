@@ -629,9 +629,15 @@ before 由 `2d4b4d7` 的两个文件（`task-list.tsx` `4fe7db7…`、`client.cs
 
 双主题计算样式（ui-notes 013）：同一元素浅色/深色各取一次，`rowTitleColor` `rgb(15,17,21)`→`rgb(249,250,251)`，`runMarkColor`、`pillColor`、`rowOutline` 同样不同；`body[data-ds-dark-theme]` 由宿主设置（`probe-colors.mjs`）。
 
-### R6.8 待定项（等产品文案）
+### R6.8 空态（008，已收口）
 
-**008 空态缺「可点的下一步」**（ui-notes 008 / TASTE-BASELINE §1）：板在 `noNodes` 时只写「当前工作区的记录里还没有节点」，没有恢复动作。计划在文案确定后补一个一档空态（一句说明 + 一个可点动作，`role="status"`），并加一条渲染断言。动作取「清除筛选」还是「显示已完成」需产品决定，**未擅自加按钮**。
+产品选定 **A：给「显示已完成」按钮**。实现（`313b8a7`）：
+
+- 因「显示已完成」关掉而空 → 一句说明（`tasks.emptyDoneHint`）+ **一个实心主按钮** `tasks.emptyShowDone`（`--dsw-alias-button-primary-fill` + 反色文字，`dt-empty-primary`），点击即打开开关并立即重渲染；这是该屏唯一的主操作。
+- `showDone` 已开仍空 → 说明按项目筛选导致，文案指向顶部的项目筛选（`tasks.emptyFiltered`），**不给按钮**；两种情况不共用一句话。
+- 三个文案键进 `board/keys.ts`（中英各三），无写死中文。
+- 测试：只有已完成任务的项目 → 出现按钮且点击后行出现；空项目 → 无按钮、文案不同（`panel-tasks` 8/8、`board-keys` 7/7）。
+- 截图：`.artifacts/shots/r68/empty-with-button.png`、`empty-filter.png`（360×300 @2x，样式取自真实 `client.css` + board 两表，宿主 token 以同值代入）。
 
 
 
