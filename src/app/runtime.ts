@@ -41,6 +41,7 @@ import { RouterRegistry } from './router-registry.ts'
 import { RouterSessionHost, refreshRouterSession, type RouterSessionIo } from './router-session-host.ts'
 import { TaskboardReader, taskboardDatabase } from './tasks.ts'
 import { RouterTasks, TaskBoard } from './router-tasks.ts'
+import { gateWorkspace, type ModuleLayerService } from './module-gate.ts'
 import { roundIteratorKey } from './round-iterator.ts'
 import { Control, routerStopped, sessionRoot } from './control.ts'
 import { acquireStateLock, describeLock, lockPath, type LockAttempt, type LockPolicy, type LockRefusal } from './state-lock.ts'
@@ -430,6 +431,10 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
+      // The module gate reads the service at call time: module-layer may mount after this Runtime, and an absent service
+      // must pass (fail-open) rather than block every launch.
+      const moduleGate = async (workspaceId?: string) => gateWorkspace(
+        (ctx as unknown as { get(name: string): unknown }).get('moduleLayer') as ModuleLayerService | undefined, workspaceId)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
@@ -449,6 +454,7 @@ export class Runtime extends Service implements SourceHost {
         managedRouterAllowed: sessionId => routers.list().some(identity => identity.sessionId === sessionId),
         environment,
         routerTasks,
+        moduleGate,
         // Configured, or beside the state directory and outside the project's checkout: the Router talks about the
         // deployment, so its conversation is not one of the deployment's own source-tree conversations.
         routerDirectory: () => machine.routerDir,
@@ -485,6 +491,7 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+        moduleGate,
         repliedTo: trigger => repliedTo({ store, sources }, trigger), failures: this.failures,
         stream: topic => { stream.publish(topic) } })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,

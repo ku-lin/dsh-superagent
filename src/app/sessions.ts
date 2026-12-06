@@ -117,6 +117,8 @@ export interface SessionsHost {
   routerDirectory(): string
   /** The Router's own task board, so a published worker and later messages become task rows. */
   readonly routerTasks?: Pick<RouterTasks, 'upsertWorker' | 'touchSession'>
+  /** The module gate: refuses a worker whose Workspace belongs to a module that is not loaded. Absent = fail-open. */
+  readonly moduleGate?: (workspaceId: string | undefined) => Promise<{ refused: false } | { refused: true; reason: string }>
 }
 
 /**
@@ -620,6 +622,14 @@ export class Sessions {
         this.host.store.set(record, state)
       }
       if (!state.sessionId) {
+        // The module gate: no conversation is created for a Workspace whose module is not loaded. The refusal is recorded on
+        // the row before the throw, so the board shows why the task is blocked; an absent service passes (fail-open).
+        const gate = await this.host.moduleGate?.(state.workspaceId as string)
+        if (gate?.refused === true) {
+          this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, status: 'blocked',
+            projectId: this.host.managedRouter?.(router.id)?.projectId })
+          throw new Error(gate.reason)
+        }
         // If the process stopped after native creation but before recording the response, recover the original ID
         // instead of asking create() to reuse a now non-blank conversation (which would mint another ID).
         const workspace = this.ctx.workspaceRegistry.get(state.workspaceId as never)

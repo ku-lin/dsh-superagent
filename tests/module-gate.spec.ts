@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { RouterTasks } from '../src/app/router-tasks.ts'
 import { downBlockedReason, hasBlockedReason, upBlockedReason } from '../src/app/migration-blocked-reason.ts'
-import { gateModule, judgeModule, moduleGateRefusal, moduleRefusal, type ModuleReading } from '../src/app/module-gate.ts'
+import { gateModule, gateWorkspace, judgeModule, moduleGateRefusal, moduleRefusal, type ModuleLayerService, type ModuleReading } from '../src/app/module-gate.ts'
 
 describe('judgeModule — the one judgement', () => {
   it('loads a scope module only at running, keeping each other state as its own word', () => {
@@ -83,5 +83,32 @@ describe('schema 12 — blocked_reason, written but not run', () => {
     expect((store.db.prepare('SELECT title, status FROM router_task WHERE id=?').get(created.id) as { title: string; status: string }))
       .toEqual({ title: 'a task', status: 'in_progress' })
     expect(downBlockedReason(store.db)).toBe('absent')
+  })
+})
+describe('gateWorkspace — over the module layer service, fail-open', () => {
+  const service = (answer: Awaited<ReturnType<ModuleLayerService['stateOfWorkspace']>>): ModuleLayerService => ({
+    states: async () => ({ 'm-1': { isolation: 'scope', state: 'not-loaded' } }),
+    stateOfWorkspace: async () => answer,
+  })
+
+  it('passes a loaded workspace', async () => {
+    expect(await gateWorkspace(service({ workspaceId: 'w', moduleIds: ['m-1'], loaded: true }), 'w')).toEqual({ refused: false })
+  })
+
+  it('refuses a not-loaded module with the one sentence', async () => {
+    const result = await gateWorkspace(service({ workspaceId: 'w', moduleIds: ['m-1'], loaded: false,
+      reason: 'module-not-loaded:m-1' }), 'w')
+    expect(result.refused).toBe(true)
+    if (result.refused) {
+      expect(result.reason).toBe('模块 m-1 未加载（not-loaded）')
+      expect(result).toMatchObject({ moduleId: 'm-1', state: 'not-loaded' })
+    }
+  })
+
+  it('passes when the service is absent, unreadable, or names no workspace', async () => {
+    expect(await gateWorkspace(undefined, 'w')).toEqual({ refused: false })
+    expect(await gateWorkspace(service({ workspaceId: 'w', moduleIds: [], loaded: true }), undefined)).toEqual({ refused: false })
+    const broken: ModuleLayerService = { states: async () => ({}), stateOfWorkspace: async () => { throw new Error('service down') } }
+    expect(await gateWorkspace(broken, 'w')).toEqual({ refused: false })
   })
 })

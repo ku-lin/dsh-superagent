@@ -98,3 +98,31 @@ export interface ModuleGateRefusalContract {
 export function moduleGateRefusal(result: ModuleRefusal): ModuleGateRefusalContract {
   return { touchSession: 'blocked', blockedReason: result.reason, resume: 'automatic' }
 }
+/** The DSH service module-layer registers (ctx.get('moduleLayer')), exactly as its line published it. */
+export interface ModuleLayerService {
+  states(): Promise<Record<string, { isolation?: string; state?: string; listening?: boolean; updatedAt?: string }>>
+  stateOfWorkspace(workspaceId: string): Promise<{ workspaceId: string; moduleIds: readonly string[]; loaded: boolean; reason?: string }>
+}
+
+/**
+ * The gate over the service: absent service or absent workspace id → pass (fail-open); a rejected read → pass (fail-open);
+ * a loaded answer → pass; a not-loaded answer → the refusal, whose sentence names the module(s) and state.
+ */
+export async function gateWorkspace(service: ModuleLayerService | undefined, workspaceId: string | undefined): Promise<ModuleGateResult> {
+  if (service === undefined || workspaceId === undefined || workspaceId === '') return { refused: false }
+  let answer: Awaited<ReturnType<ModuleLayerService['stateOfWorkspace']>>
+  try { answer = await service.stateOfWorkspace(workspaceId) } catch { return { refused: false } }
+  if (answer.loaded) return { refused: false }
+  const ids = answer.moduleIds.length > 0 ? [...answer.moduleIds] : ['unknown']
+  let states: Awaited<ReturnType<ModuleLayerService['states']>> = {}
+  try { states = await service.states() } catch { /* the reason still explains; the state word falls back to unknown */ }
+  const first = states[ids[0] ?? 'unknown']
+  const reading: ModuleReading = { id: ids[0] ?? 'unknown', name: ids.join(', '), isolation: 'scope',
+    ...first?.state === undefined ? {} : { state: first.state },
+    ...first?.listening === undefined ? {} : { listening: first.listening } }
+  const judged = judgeModule(reading)
+  const reason = answer.reason !== undefined && !answer.reason.startsWith('module-not-loaded')
+    ? `模块 ${ids.join(', ')} 未就绪（${answer.reason}）`
+    : moduleRefusal(reading, judged)
+  return { refused: true, moduleId: ids.join(','), state: judged.state, reason }
+}

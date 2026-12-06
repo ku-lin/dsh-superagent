@@ -82,6 +82,8 @@ const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ?
  * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
  */
 class PrepareFailed extends Error {}
+/** The module gate refused the launch: the module that owns this Workspace is not loaded. Not retried automatically. */
+class ModuleBlocked extends Error {}
 /** Classify launch/legacy errors by structured failure facts before considering transport symptoms. */
 export const transient = transientTurnError
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
@@ -99,6 +101,8 @@ export interface ExecutorHost {
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir' | 'workspaceRepository'>
+  /** The module gate: refuses a launch whose Workspace belongs to a module that is not loaded. Absent = fail-open. */
+  readonly moduleGate?: (workspaceId: string | undefined) => Promise<{ refused: false } | { refused: true; reason: string }>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'ensureWorker' | 'workspaceFor' | 'borrow' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
@@ -521,10 +525,20 @@ export class DshExecutor implements Executor {
       // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
       // ticket is marked failed and waits until new human input or an explicit retry arrives.
       if (this.host.closing() || error instanceof Later) throw error
-      if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
+      if (!(error instanceof PrepareFailed || error instanceof ModuleBlocked) && this.retries(`launch:${assignmentId}`, error)) throw error
       this.launchFailed(ticketId, assignmentId, error)
     } finally { this.launching.delete(ticketId); this.slots.free(ticketId) }
   }
+  /** The workspace id for a directory, as the registry names it; undefined when the registry cannot say. */
+  private async workspaceIdOf(path: string): Promise<string | undefined> {
+    if (path === '') return undefined
+    try {
+      const items = await this.host.context.workspaceRegistry.list()
+      const key = (value: string): string => value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      return items.find(item => key(item.path) === key(path))?.id
+    } catch { return undefined }
+  }
+
   /** The Workspace lease key of a ticket's worker, or `''` when its execution metadata names no directory. */
   private workspaceKey(ticketId: string): string {
     return workspaceKeyOf(this.host.store.tickets.get(ticketId)?.execution?.directory)
@@ -781,6 +795,10 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
+    // The module gate, before anything is cloned or created: a Workspace whose module is not loaded must not start work.
+    // No service or an unreadable answer passes (fail-open), so a host without module-layer behaves exactly as before.
+    const gate = await this.host.moduleGate?.(await this.workspaceIdOf(workspace))
+    if (gate?.refused === true) throw new ModuleBlocked(gate.reason)
     // The shared Workspace is cloned from the deployment's GitHub account once, before the first ticket needs
     // a worktree in it. A no-op when `execution.workspace` is empty, already verified, or has no GitHub account.
     // A provisioning failure is terminal, like a failed prepare command: retrying a clone into a directory a failed

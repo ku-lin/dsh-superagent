@@ -34,13 +34,13 @@ The shape is codified as `ModuleGateRefusalContract` (touchSession `blocked`, `b
 until the gate is wired. The up/down are idempotent and are proven by `tests/module-gate.spec.ts` on a real SQLite file
 (column added, row survives, column and values removed on the way down).
 
-## 4. Waiting on the module layer
+## 4. Wired (2026-12-06)
 
 The host has no channel to `dsh-module-layer` yet (it exposes HTTP routes only, and the host cannot self-address the web
 server). The module-layer line is adding a DSH service (`ctx.provide`) with a name and signature. Once it lands:
 
-1. wire the service read into a `ModuleStateSource`;
+1. ~~wire the service read into a `ModuleStateSource`~~ — done: `gateWorkspace` in `src/app/module-gate.ts`;
 2. call `gateModule` at `src/executor/dsh.ts` `launch()` (after the workspace is known, before any Session work) and at
    `src/app/sessions.ts` `createDirectWorker()` (after `workspaceId` is known, before `sessionController.create`);
-3. run schema 12's `upBlockedReason`;
-4. subscribe the resume path to the service's change signal (or poll it as the panel does).
+3. done: schema 12's `upBlockedReason` ran on the live store (backup taken); rollback rehearsed on a copy (28 rows before/after);
+4. resume remains automatic: the Engine's retry path re-launches once the module reports loaded; a refused launch is not retried by backoff (`ModuleBlocked` is treated like a prepare failure).
