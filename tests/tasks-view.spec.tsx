@@ -5,7 +5,7 @@
  * focus goes back to the row that opened it.
  */
 import { act } from 'react'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { en as boardEn, zh as boardZh } from '../src/client/board/keys.ts'
 import { all, click, mount, settle, text, usePanel } from './fixtures/panel.tsx'
@@ -84,6 +84,36 @@ it('offers stop only where a ticket or a conversation exists, and asks the task 
   await settle()
   const sent = server.requests.slice(before).map(request => `${request.method} ${request.path}`)
   expect(sent).toContain('POST tasks/R-1/stop')
+})
+
+it('fails open when the module layer does not answer: a banner, and every row stays', async () => {
+  await openTasks()
+  expect(document.querySelector('.tv-note')?.textContent).toContain(zh.tasksModuleUnknown)
+  expect(all('.tv-row')).toHaveLength(2)
+})
+
+it('hides the rows of a module that is known not to be loaded, and counts them', async () => {
+  server.tasks = { available: true, detail: '', at: '2026-09-23T00:00:00Z', projects: [
+    { id: 'p', key: 'M', name: '模块项目', tasks: [
+      { identifier: 'H-1', title: '被隐藏的一行', status: 'todo', priority: 'none', updatedAt: '2026-09-21T00:00:00Z', sessionId: 's-1' },
+    ] },
+  ] }
+  server.workerSessions = [{ sessionId: 's-1', workspaceId: 'w-1', title: 'conversation', status: 'idle' }] as never
+  const original = globalThis.fetch
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.startsWith('/module-layer/state')) return new Response(JSON.stringify({ modules: [
+      { id: 'm-1', name: '模块一', isolation: 'scope', state: 'not-loaded' }] }), { status: 200 })
+    if (url.startsWith('/module-layer/workspaces')) return new Response(JSON.stringify({ forCurrent: [
+      { workspaceId: 'w-1', modules: ['m-1'] }] }), { status: 200 })
+    return (original as typeof fetch)(url, init)
+  }))
+  await openTasks()
+  expect(all('.tv-row')).toHaveLength(0)
+  expect(document.querySelector('.tv-note-toggle')?.textContent).toContain('1')
+  await click(document.querySelector('.tv-note-toggle') as HTMLElement)
+  await settle()
+  expect(document.querySelector('.tv-hidden-list')?.textContent).toContain('H-1')
+  expect(document.querySelector('.tv-hidden-list')?.textContent).toContain('not-loaded')
 })
 
 it('words the page in English when the panel is English', async () => {

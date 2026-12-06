@@ -19,9 +19,11 @@ import { useLive } from './live.ts'
 import { usePanel } from './provider.tsx'
 import type { DshSuperagentKey } from './locales.ts'
 import { errorText } from './text.ts'
+import { moduleOfWorkspace, readModules, readSessionWorkspaces, type ModuleSnapshot, type ModuleState } from './module-state.ts'
 
 type Tasks = ApiResponse<'GET tasks'>
-type Row = TaskEntry & { readonly id: string; readonly projectName: string; readonly projectKey: string }
+type Row = TaskEntry & { readonly id: string; readonly projectName: string; readonly projectKey: string
+  readonly moduleId?: string; readonly moduleName?: string; readonly moduleState?: ModuleState; readonly moduleLoaded?: boolean }
 type Detail = ApiResponse<'GET tasks/:id'>
 type TicketPage = ApiResponse<'GET tickets/:id'>
 
@@ -51,6 +53,10 @@ export function TasksViewPage(): React.ReactElement {
   const [failure, setFailure] = useState<Error>()
   const [showDone, setShowDone] = useState(false)
   const [open, setOpen] = useState<Row>()
+  const [modules, setModules] = useState<ModuleSnapshot>()
+  const [moduleUnknown, setModuleUnknown] = useState(false)
+  const [sessions, setSessions] = useState<Map<string, string>>(new Map())
+  const [showHidden, setShowHidden] = useState(false)
   const closeRef = useRef<HTMLButtonElement>(null)
   const opener = useRef<HTMLElement | null>(null)
 
@@ -61,18 +67,58 @@ export function TasksViewPage(): React.ReactElement {
   }, [call])
   useEffect(() => { void load() }, [load, live.revisions['tasks'], live.generation])
 
+  // Which conversation sits in which workspace: the host's own list, re-read when the board announces a change.
+  useEffect(() => {
+    let alive = true
+    void readSessionWorkspaces(() => call('GET dsh-sessions')).then(map => { if (alive) setSessions(map) })
+    return () => { alive = false }
+  }, [call, live.revisions['tasks']])
+
+  // Module state every 15s (60s after repeated failures). Unreachable is `unknown`, never "not loaded".
+  useEffect(() => {
+    let alive = true
+    let failures = 0
+    let timer: ReturnType<typeof setInterval> | undefined
+    const read = async (): Promise<void> => {
+      try {
+        const snapshot = await readModules()
+        failures = 0
+        if (alive) { setModules(snapshot); setModuleUnknown(false) }
+      } catch {
+        failures += 1
+        // Fail open: the banner says the state is unknown; rows stay visible and runnable.
+        if (alive) setModuleUnknown(true)
+      }
+      if (alive && timer !== undefined) { clearInterval(timer); timer = setInterval(() => { void read() }, failures >= 3 ? 60_000 : 15_000) }
+    }
+    void read()
+    timer = setInterval(() => { void read() }, 15_000)
+    return () => { alive = false; if (timer !== undefined) clearInterval(timer) }
+  }, [])
+
   const rows = useMemo(() => {
     if (view === undefined) return []
-    return view.projects.flatMap(project => project.tasks.map(task => ({ ...task, id: task.id ?? task.identifier,
-      projectName: project.name, projectKey: project.key })))
+    return view.projects.flatMap(project => project.tasks.map(task => {
+      const workspaceId = task.sessionId === undefined ? undefined : sessions.get(task.sessionId)
+      const moduleId = workspaceId === undefined ? undefined : moduleOfWorkspace(modules?.workspaces.get(workspaceId))
+      const module = moduleId === undefined ? undefined : modules?.modules.get(moduleId)
+      return { ...task, id: task.id ?? task.identifier, projectName: project.name, projectKey: project.key,
+        ...moduleId === undefined ? {} : { moduleId },
+        ...module === undefined ? {} : { moduleName: module.name, moduleState: module.state, moduleLoaded: module.loaded } }
+    }))
       .filter(row => showDone || (row.status !== 'done' && row.status !== 'canceled'))
       .sort((left, right) => WEIGHT.indexOf(left.status) - WEIGHT.indexOf(right.status)
         || right.updatedAt.localeCompare(left.updatedAt))
-  }, [view, showDone])
+  }, [view, showDone, sessions, modules])
+  /* A row is hidden only when its module is known and not loaded. Unknown (module layer unreachable, workspace unnamed)
+   * stays visible: fail-open. */
+  const byModule = (row: Row): boolean => row.moduleLoaded !== false
+  const visible = rows.filter(row => byModule(row))
+  const hiddenByModule = rows.filter(row => !byModule(row))
   const hiddenFinished = !showDone && rows.length === 0 && (view?.projects.flatMap(project => project.tasks)
     .some(task => task.status === 'done' || task.status === 'canceled') ?? false)
-  const running = rows.filter(row => row.status === 'in_progress').length
-  const waiting = rows.filter(row => row.status === 'todo' || row.status === 'backlog').length
+  const running = visible.filter(row => row.status === 'in_progress').length
+  const waiting = visible.filter(row => row.status === 'todo' || row.status === 'backlog').length
 
   const close = useCallback(() => {
     setOpen(undefined)
@@ -97,8 +143,17 @@ export function TasksViewPage(): React.ReactElement {
       </label>
       <button type="button" className="tv-secondary" onClick={() => void load()}>{t('tasksRefresh')}</button>
     </header>
+    {moduleUnknown ? <p className="tv-note" role="status">{t('tasksModuleUnknown')}</p> : null}
+    {hiddenByModule.length === 0 ? null : <div className="tv-note">
+      <button type="button" className="tv-note-toggle" aria-expanded={showHidden} onClick={() => setShowHidden(value => !value)}>
+        {t('tasksModuleHidden', { count: hiddenByModule.length })}
+      </button>
+      {showHidden ? <ul className="tv-hidden-list">
+        {hiddenByModule.map(row => <li key={row.id}>{row.identifier} · {row.title} · {row.moduleName ?? row.moduleId} · {row.moduleState}</li>)}
+      </ul> : null}
+    </div>}
     {failure === undefined ? null : <p className="dt-error" role="alert">{errorText(failure)}</p>}
-    {rows.length === 0 ? (hiddenFinished
+    {visible.length === 0 ? (hiddenFinished
       ? <div className="tv-empty" role="status">
         <p>{words['tasks.emptyDoneHint']}</p>
         <button type="button" className="tv-primary" onClick={() => setShowDone(true)}>{words['tasks.emptyShowDone']}</button>
@@ -109,7 +164,7 @@ export function TasksViewPage(): React.ReactElement {
           {COLUMNS.map(key => <span key={key} role="columnheader">{t(key)}</span>)}
         </div>
         <ul className="tv-rows" role="rowgroup">
-          {rows.map(row => <li key={row.id} role="row">
+          {visible.map(row => <li key={row.id} role="row">
             <button type="button" className="tv-row" role="row" aria-label={`${row.identifier} ${row.title}`}
               onClick={event => { opener.current = event.currentTarget; setOpen(row) }}>
               <span className={`tv-status is-${row.stateUnknown === true ? 'unknown' : row.status}`}>
@@ -182,6 +237,7 @@ function Drawer(props: {
       <h4 className="tv-block-title">{t('tasksColStatus')}</h4>
       <p>{row.stateUnknown === true ? boardZh['state.unknown'] : t(`taskStatus.${row.status}` as never)}</p>
     </section>
+    {row.moduleLoaded === false ? <p className="tv-module-badge">{t('tasksModuleBadge')} · {row.moduleName ?? row.moduleId} · {row.moduleState}</p> : null}
     <section className="tv-block">
       <h4 className="tv-block-title">{t('tasksAssignment')}</h4>
       <p className="tv-pre">{assignment ?? t('tasksNotRecorded')}</p>
