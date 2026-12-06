@@ -58,12 +58,13 @@ it('registers Superagent in Settings, keeps the main console and puts the Router
   // the Router conversation's own refresh button in the header, and the unfinished-work rail in the right pane.
   expect(entries.map(entry => entry.options.name))
     .toEqual(['main', 'settings.section', 'plugins.row.config', 'sidebar.footer.action',
-      'conversation.session.header.actions', 'sidebar.right.pane.tab'])
+      'sidebar.workspaces.session.row.action', 'conversation.session.header.actions', 'sidebar.right.pane.tab'])
   expect(entries[2]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
   expect(entries[3]!.options).toMatchObject({ id: 'dsh-superagent', locale: 'dshSuperagent' })
-  // Both new seats are keyed to this plugin, so a host that also registers its own occupant cannot collide with them.
-  expect(entries[4]!.options).toMatchObject({ id: 'dsh-superagent-refresh', order: 90, locale: 'dshSuperagent', priority: 1 })
-  expect(entries[5]!.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
+  // This plugin's own seats are keyed to it, so a host that also registers an occupant cannot collide with them.
+  expect(entries[4]!.options).toMatchObject({ id: 'dsh-superagent-tasks', order: 300, locale: 'dshSuperagent' })
+  expect(entries[5]!.options).toMatchObject({ id: 'dsh-superagent-refresh', order: 90, locale: 'dshSuperagent', priority: 1 })
+  expect(entries[6]!.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(settings.options).toMatchObject({ id: 'dsh-superagent', order: 36, locale: 'dshSuperagent' })

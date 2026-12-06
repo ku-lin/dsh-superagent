@@ -463,8 +463,15 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .tv-thead, .tv-row { display: grid; grid-template-columns: 88px minmax(0, 1fr) 88px 150px 120px 88px 88px; gap: 8px; align-items: center; padding: 0 8px; }
 .tv-thead { height: 24px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .tv-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; overflow: auto; }
-.tv-row { width: 100%; height: 34px; border: 0; border-radius: var(--dsw-radius-xs); background: transparent; color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 20px; text-align: left; cursor: pointer; }
+.sa-workspace-action { height: 24px; padding: 0 6px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 16px; cursor: pointer; }
+.sa-workspace-action:hover { color: var(--dsw-alias-label-primary); }
+.sa-workspace-action:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
+.tv-item { position: relative; }
+.tv-row { width: 100%; padding-right: 64px; height: 34px; border: 0; border-radius: var(--dsw-radius-xs); background: transparent; color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 20px; text-align: left; cursor: pointer; }
 .tv-row:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.tv-jump { position: absolute; right: 8px; top: 0; height: 34px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12px; line-height: 18px; cursor: pointer; }
+.tv-jump:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.tv-jump:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
 .tv-cell-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tv-cell-session, .tv-cell-worker { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--dsw-alias-label-secondary); }
 .tv-cell-project, .tv-cell-time { font-size: 12px; color: var(--dsw-alias-label-secondary); }

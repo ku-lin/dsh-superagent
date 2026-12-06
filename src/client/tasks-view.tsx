@@ -132,6 +132,16 @@ export function TasksViewPage(): React.ReactElement {
     return () => window.removeEventListener('keydown', onKey)
   }, [open, close])
 
+  /** Open the row's conversation; when the host will not open it, copy the link and say so — the aside's fallback. */
+  const jump = useCallback(async (sessionId: string, identifier: string): Promise<void> => {
+    try {
+      await openSession(sessionId)
+    } catch {
+      try { await navigator.clipboard?.writeText(`dsh://session/${sessionId}`) } catch { /* nothing to copy to */ }
+      notify(t('tasksCopied', { identifier }))
+    }
+  }, [openSession, notify, t])
+
   const words = t('lang') === 'en' ? boardEn : boardZh
   return <div className="tv-page">
     <header className="tv-head">
@@ -164,7 +174,7 @@ export function TasksViewPage(): React.ReactElement {
           {COLUMNS.map(key => <span key={key} role="columnheader">{t(key)}</span>)}
         </div>
         <ul className="tv-rows" role="rowgroup">
-          {visible.map(row => <li key={row.id} role="row">
+          {visible.map(row => <li key={row.id} role="row" className="tv-item">
             <button type="button" className="tv-row" role="row" aria-label={`${row.identifier} ${row.title}`}
               onClick={event => { opener.current = event.currentTarget; setOpen(row) }}>
               <span className={`tv-status is-${row.stateUnknown === true ? 'unknown' : row.status}`}>
@@ -176,6 +186,9 @@ export function TasksViewPage(): React.ReactElement {
               <span className="tv-cell-time">{row.createdAt === undefined ? t('tasksCreatedNever') : ago(row.createdAt)}</span>
               <span className="tv-cell-time">{ago(row.updatedAt)}</span>
             </button>
+            {row.sessionId === undefined ? null : <button type="button" className="tv-jump"
+              aria-label={t('tasksOpenWorker', { identifier: row.identifier })}
+              onClick={() => void jump(row.sessionId as string, row.identifier)}>{t('tasksOpenWorkerShort')}</button>}
           </li>)}
         </ul>
       </div>}

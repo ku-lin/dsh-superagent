@@ -25,6 +25,7 @@ import { TaskRail } from './task-rail.tsx'
 import { defaultTreeStyle } from './trajectory-default.ts'
 import { loadSessionTitles, mountSessionLinks } from './session-links.ts'
 import { mountStyles } from './styles.ts'
+import { WorkspaceAction } from './workspace-action.tsx'
 import { mountBoardStyles } from './board/styles.ts'
 import type { T } from './text.ts'
 
@@ -100,6 +101,11 @@ export function apply(ctx: ClientContext): void {
   ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({ name: 'sidebar.footer.action', id: ENTRY, locale: NS },
     (props: { t: T; wide?: boolean }) => <RouterFooterAction t={props.t} wide={props.wide}
       openSession={openSession} openPanel={() => { ctx.layout.selectPanel(PANEL_ID) }} />))
+  // One hover entry on a sidebar Session row: open the page where this session's task is read and acted on. The seat
+  // carries a session id and no workspace id, so a "new task in this workspace" would have nothing to bind to.
+  ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register({
+    name: 'sidebar.workspaces.session.row.action', id: `${ENTRY}-tasks`, order: 300, locale: NS },
+  (props: { t: T }) => <WorkspaceAction t={props.t} openPanel={() => { ctx.layout.selectPanel(PANEL_ID) }} />))
   // Open the committed successor through workspace navigation; cancellation keeps a later header change in control.
   const openRefreshedSession = async (id: string, signal?: AbortSignal): Promise<void> => {
     const request = signal ?? new AbortController().signal

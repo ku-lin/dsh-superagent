@@ -5,6 +5,8 @@
  * focus goes back to the row that opened it.
  */
 import { act } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { WorkspaceAction } from '../src/client/workspace-action.tsx'
 import { expect, it, vi } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { en as boardEn, zh as boardZh } from '../src/client/board/keys.ts'
@@ -116,8 +118,30 @@ it('hides the rows of a module that is known not to be loaded, and counts them',
   expect(document.querySelector('.tv-hidden-list')?.textContent).toContain('not-loaded')
 })
 
+it('puts a row-level way into the worker conversation only on rows that have one', async () => {
+  server.tasks = { available: true, detail: '', at: '2026-09-23T00:00:00Z', projects: [
+    { id: 'p', key: 'J', name: '带会话的项目', tasks: [
+      { identifier: 'J-1', title: '能跳的一行', status: 'in_progress', priority: 'high', updatedAt: '2026-09-21T00:00:00Z', sessionId: 's-jump' },
+      { identifier: 'J-2', title: '没有会话的一行', status: 'todo', priority: 'none', updatedAt: '2026-09-20T00:00:00Z' },
+    ] },
+  ] }
+  await openTasks()
+  const jumps = all('.tv-jump')
+  expect(jumps).toHaveLength(1)
+  await click(jumps[0]!)
+  await settle()
+  expect(server.opened).toContain('s-jump')
+})
+
 it('words the page in English when the panel is English', async () => {
   await openTasks(en)
   expect(all('.tv-thead [role="columnheader"]')[0]?.textContent?.trim()).toBe(en.tasksColStatus)
   expect(boardEn['tasks.emptyShowDone']).toBe('Show finished')
+})
+it('puts one labelled entry on a sidebar Session row', () => {
+  const t = ((key: string) => (zh as unknown as Record<string, string>)[key]) as never
+  const html = renderToStaticMarkup(<WorkspaceAction t={t} openPanel={() => {}} />)
+  expect(html).toContain('sa-workspace-action')
+  expect(html).toContain(zh['tasksViewOpen'])
+  expect(html).toContain('aria-label')
 })
