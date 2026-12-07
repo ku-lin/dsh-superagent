@@ -194,3 +194,13 @@ Future fixes belong upstream if they are general, and here if they are about pac
 ## License
 
 [MIT](LICENSE) © DeepSeek Harness Team.
+## Task view and module state
+
+The task view hides rows whose workspace belongs to a module that is known not to be loaded, and
+prints 「模块状态未知」 (with nothing hidden) when the module layer does not answer — fail-open, so one
+broken plugin cannot empty the workbench. That state is read **in the browser** from
+/module-layer/state and /module-layer/workspaces, plus the host's session list: GET tasks carries no
+server-side module fields, because the route is synchronous and stateOfWorkspace answers per workspace.
+The execution gate (src/app/module-gate.ts) is separate: it reads the moduleLayer DSH service at
+launch time and refuses a launch whose module is not loaded, recording the reason on the task row
+(outer_task.blocked_reason) so it survives a restart.

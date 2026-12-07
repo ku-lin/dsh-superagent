@@ -432,9 +432,21 @@ export class Runtime extends Service implements SourceHost {
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       // The module gate reads the service at call time: module-layer may mount after this Runtime, and an absent service
-      // must pass (fail-open) rather than block every launch.
-      const moduleGate = async (workspaceId?: string) => gateWorkspace(
-        (ctx as unknown as { get(name: string): unknown }).get('moduleLayer') as ModuleLayerService | undefined, workspaceId)
+      // must pass (fail-open) rather than block every launch. Absence is logged once: a silent fail-open is
+      // indistinguishable from a gate that works.
+      let gateExplain: 'pending' | 'absent' | 'present' = 'pending'
+      const moduleGate = async (workspaceId?: string) => {
+        const service = (ctx as unknown as { get(name: string): unknown }).get('moduleLayer') as ModuleLayerService | undefined
+        const state = service === undefined ? 'absent' : 'present'
+        if (gateExplain !== state) {
+          gateExplain = state
+          if (state === 'absent') ctx.logger.info('dsh-superagent module gate: moduleLayer service is not registered on this host; launches pass unchecked (fail-open)')
+          else ctx.logger.info('dsh-superagent module gate: moduleLayer service found; workspace gates are enforced')
+        }
+        const verdict = await gateWorkspace(service, workspaceId)
+        if (verdict.refused) ctx.logger.info('dsh-superagent module gate refused %s: %s', workspaceId ?? '(no workspace)', verdict.reason)
+        return verdict
+      }
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }

@@ -627,7 +627,7 @@ export class Sessions {
         const gate = await this.host.moduleGate?.(state.workspaceId as string)
         if (gate?.refused === true) {
           this.host.routerTasks?.upsertWorker({ workerId: request, title: input.title, status: 'blocked',
-            projectId: this.host.managedRouter?.(router.id)?.projectId })
+            blockedReason: gate.reason, projectId: this.host.managedRouter?.(router.id)?.projectId })
           throw new Error(gate.reason)
         }
         // If the process stopped after native creation but before recording the response, recover the original ID

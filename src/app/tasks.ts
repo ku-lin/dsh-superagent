@@ -33,6 +33,8 @@ export interface TaskEntry {
   workerId?: string
   /** Bound to a conversation this host could not read: the status below is stored, not observed. */
   stateUnknown?: true
+  /** Why this row is blocked, when a gate or a failure recorded a reason; survives a restart. */
+  blockedReason?: string
 }
 export interface TaskProjectEntry { id: string; key: string; name: string; tasks: TaskEntry[]
   /** Newest activity the group can show, so a reader (and the group order) can tell a live project from an idle one. */
@@ -77,6 +79,8 @@ export interface RailTaskView {
   readonly workerId?: string
   /** Bound to a conversation this host could not read: the row's status is stored, not observed. */
   readonly stateUnknown?: true
+  /** Why this row is blocked, when a gate recorded a reason. */
+  readonly blockedReason?: string
   readonly blocksIds: readonly string[]
   readonly blockedByIds: readonly string[]
   /** Where the authority's own sequence put this row, when the authority named it: 0 is the first round. */

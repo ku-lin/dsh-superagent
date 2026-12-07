@@ -44,3 +44,11 @@ server). The module-layer line is adding a DSH service (`ctx.provide`) with a na
    `src/app/sessions.ts` `createDirectWorker()` (after `workspaceId` is known, before `sessionController.create`);
 3. done: schema 12's `upBlockedReason` ran on the live store (backup taken); rollback rehearsed on a copy (28 rows before/after);
 4. resume remains automatic: the Engine's retry path re-launches once the module reports loaded; a refused launch is not retried by backoff (`ModuleBlocked` is treated like a prepare failure).
+## 5. Why `GET tasks` still has no server-side module fields (2026-12-07)
+
+The task view computes `moduleId`/`moduleState` in the browser from `/module-layer/state` + `/workspaces` plus the
+host's session list. The server side is synchronous: `TaskBoard.read()` runs inside the route and inside every pass,
+while `stateOfWorkspace` is async and answers per workspace. Enriching the route would make every `GET tasks` await N
+workspace lookups (one per distinct session) inside a polling route, and it would need the same fail-open rule duplicated
+in a second place. The client read is one call for all rows, already cached by the module layer (1.2 s), and one judgement
+(`module-state.ts`). Server-side fields stay unimplemented on purpose until the route is willing to be async end to end.

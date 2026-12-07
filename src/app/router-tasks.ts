@@ -27,6 +27,8 @@ export interface RouterTask {
   createdAt: string
   updatedAt: string
   sessionId?: string
+  /** Why this row is blocked, when the module gate (or a failure path) recorded a reason; survives a restart. */
+  blockedReason?: string
   ticketId?: string
   workerId?: string
   /** The project this row is filed under (`managed_router.project_id`); never a Workspace. */
@@ -41,7 +43,7 @@ export interface RouterTask {
 interface Row {
   id: string; identifier: string; title: string; status: string; priority: string; source: string
   created_at: string; updated_at: string; session_id: string | null; ticket_id: string | null; worker_id: string | null
-  project_id: string | null
+  project_id: string | null; blocked_reason: string | null
 }
 
 export interface WorkerTaskInput {
@@ -49,6 +51,8 @@ export interface WorkerTaskInput {
   title: string
   sessionId?: string | undefined
   status?: TaskStatus | undefined
+  /** Recorded when a gate or a failure refuses the work, so the reason outlives the process. */
+  blockedReason?: string | undefined
   /** The project the publishing Router is bound to, so the row is filed under a project rather than a Workspace. */
   projectId?: string | undefined
 }
@@ -98,6 +102,12 @@ export class RouterTasks {
       store.atomic(() => store.db.exec('ALTER TABLE router_task ADD COLUMN project_id TEXT'))
     }
     store.atomic(() => store.db.exec('CREATE INDEX IF NOT EXISTS router_task_project ON router_task(project_id)'))
+    // Schema 12's column, ensured here as well as by the migration: a gate refusal must record why, and a store opened
+    // without the migration (a test, a fresh directory) still has to be able to say it.
+    if (!columns.some(column => column.name === 'blocked_reason')) {
+      store.atomic(() => store.db.exec('ALTER TABLE router_task ADD COLUMN blocked_reason TEXT'))
+    }
+    store.atomic(() => store.db.exec('CREATE INDEX IF NOT EXISTS router_task_blocked ON router_task(blocked_reason) WHERE blocked_reason IS NOT NULL'))
   }
 
   /**
@@ -163,20 +173,21 @@ export class RouterTasks {
   /** Insert or update one row; the identifier and createdAt of an existing row are kept. Idempotent by `id`. */
   upsert(input: { id: string; title: string; status: TaskStatus; source: RouterTaskSource
     sessionId?: string | undefined; ticketId?: string | undefined; workerId?: string | undefined
-    priority?: TaskPriority | undefined; projectId?: string | undefined }): RouterTask {
+    priority?: TaskPriority | undefined; projectId?: string | undefined; blockedReason?: string | undefined }): RouterTask {
     const now = iso()
     const existing = this.get(input.id)
     const identifier = existing?.identifier ?? identifierOf(input.id)
     const createdAt = existing?.createdAt ?? now
     this.store.atomic(() => this.store.db.prepare(`
-      INSERT INTO router_task (id, identifier, title, status, priority, source, created_at, updated_at, session_id, ticket_id, worker_id, project_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO router_task (id, identifier, title, status, priority, source, created_at, updated_at, session_id, ticket_id, worker_id, project_id, blocked_reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET title=excluded.title, status=excluded.status, priority=excluded.priority,
         updated_at=excluded.updated_at, session_id=COALESCE(excluded.session_id, router_task.session_id),
         ticket_id=COALESCE(excluded.ticket_id, router_task.ticket_id), worker_id=COALESCE(excluded.worker_id, router_task.worker_id),
-        project_id=COALESCE(excluded.project_id, router_task.project_id)`)
+        project_id=COALESCE(excluded.project_id, router_task.project_id), blocked_reason=excluded.blocked_reason`)
       .run(input.id, identifier, input.title, input.status, input.priority ?? 'none', input.source, createdAt, now,
-        input.sessionId ?? null, input.ticketId ?? null, input.workerId ?? null, input.projectId ?? null))
+        input.sessionId ?? null, input.ticketId ?? null, input.workerId ?? null, input.projectId ?? null,
+        input.blockedReason ?? null))
     this.onChange()
     return this.get(input.id)!
   }
@@ -196,7 +207,8 @@ export class RouterTasks {
   /** A worker the Router published, keyed by the request key that makes retries idempotent. */
   upsertWorker(input: WorkerTaskInput): RouterTask {
     return this.upsert({ id: `worker:${input.workerId}`, title: input.title, status: input.status ?? 'in_progress',
-      source: 'worker', sessionId: input.sessionId, workerId: input.workerId, projectId: input.projectId })
+      source: 'worker', sessionId: input.sessionId, workerId: input.workerId, projectId: input.projectId,
+      blockedReason: input.blockedReason })
   }
 
   /** A ticket, keyed by its id; its title, status and worker binding follow the ticket's own lifecycle. */
@@ -212,8 +224,8 @@ export class RouterTasks {
     if (rows.length === 0) return false
     const now = iso()
     this.store.atomic(() => {
-      const update = this.store.db.prepare('UPDATE router_task SET status=?, updated_at=? WHERE session_id=?')
-      for (const row of rows) update.run(status, now, sessionId)
+      const update = this.store.db.prepare("UPDATE router_task SET status=?, blocked_reason=CASE WHEN ?='blocked' THEN blocked_reason ELSE NULL END, updated_at=? WHERE session_id=?")
+      for (const row of rows) update.run(status, status, now, sessionId)
     })
     this.onChange()
     return true
@@ -229,6 +241,7 @@ export class RouterTasks {
       ...row.session_id !== null && this.unreadable.has(row.session_id) ? { stateUnknown: true as const } : {},
       ...row.ticket_id === null ? {} : { ticketId: row.ticket_id },
       ...row.worker_id === null ? {} : { workerId: row.worker_id },
+      ...row.blocked_reason === null ? {} : { blockedReason: row.blocked_reason },
       ...row.project_id === null ? {} : { projectId: row.project_id } }
   }
 }
@@ -327,6 +340,7 @@ export class TaskBoard {
       ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
       ...task.workerId === undefined ? {} : { workerId: task.workerId },
       ...task.stateUnknown === true ? { stateUnknown: true as const } : {},
+      ...task.blockedReason === undefined ? {} : { blockedReason: task.blockedReason },
       // Only what the caller read. A round sequence gates whole rounds, so it still adds no card-to-card edge.
       blocksIds: relations?.get(task.identifier)?.blocks ?? [],
       blockedByIds: relations?.get(task.identifier)?.blockedBy ?? [],
@@ -342,6 +356,7 @@ export class TaskBoard {
       ...task.sessionId === undefined ? {} : { sessionId: task.sessionId },
       ...task.ticketId === undefined ? {} : { ticketId: task.ticketId },
       ...task.workerId === undefined ? {} : { workerId: task.workerId },
-      ...task.stateUnknown === true ? { stateUnknown: true as const } : {} }
+      ...task.stateUnknown === true ? { stateUnknown: true as const } : {},
+      ...task.blockedReason === undefined ? {} : { blockedReason: task.blockedReason } }
   }
 }

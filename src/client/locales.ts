@@ -206,6 +206,7 @@ const TEXT = {
   tasksModuleUnknown: ['模块状态未知（module-layer 未响应）：任务照常显示与执行。', 'Module state unknown (module-layer did not answer): tasks stay visible and runnable.'],
   tasksModuleHidden: ['{count} 条任务因模块未加载而隐藏', '{count} tasks hidden because their module is not loaded'],
   tasksModuleBadge: ['模块未加载', 'Module not loaded'],
+  tasksBlockedReason: ['暂停原因', 'Blocked because'],
   tasksOpenWorker: ['打开 {identifier} 的 worker 会话', 'Open the worker conversation for {identifier}'],
   tasksOpenWorkerShort: ['打开', 'Open'],
   tasksCreatedNever: ['—', '—'],

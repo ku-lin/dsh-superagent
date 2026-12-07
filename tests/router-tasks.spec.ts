@@ -295,3 +295,31 @@ describe('a row\'s status follows its conversation, not the fact that it was cre
     expect(read.find(row => row.id === canceled.id)?.status).toBe('canceled')
   })
 })
+describe('blocked_reason — the reason outlives the process', () => {
+  const reason = '模块 m-1 未加载（loading）'
+
+  it('writes a gate refusal and reads it back after reopening the database', () => {
+    const file = join(dir, 'blocked.sqlite')
+    const first = new Store(file)
+    const board = new RouterTasks(first)
+    const row = board.upsertWorker({ workerId: 'w-block', title: 'blocked task', status: 'blocked', blockedReason: reason })
+    expect(row.blockedReason).toBe(reason)
+    first.close()
+
+    const second = new Store(file)
+    try {
+      const recovered = new RouterTasks(second).get(row.id)
+      expect(recovered).toMatchObject({ status: 'blocked', blockedReason: reason })
+    } finally { second.close() }
+  })
+
+  it('clears the reason when the row leaves blocked, and keeps it while it stays', () => {
+    const board = new RouterTasks(store)
+    const row = board.upsertWorker({ workerId: 'w-1', title: 'a', sessionId: 's-1', status: 'blocked', blockedReason: reason })
+    expect(board.get(row.id)?.blockedReason).toBe(reason)
+    board.touchSession('s-1', 'blocked')
+    expect(board.get(row.id)?.blockedReason).toBe(reason)
+    board.touchSession('s-1', 'todo')
+    expect(board.get(row.id)?.blockedReason).toBeUndefined()
+  })
+})

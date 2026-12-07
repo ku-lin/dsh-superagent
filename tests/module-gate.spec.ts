@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { RouterTasks } from '../src/app/router-tasks.ts'
 import { downBlockedReason, hasBlockedReason, upBlockedReason } from '../src/app/migration-blocked-reason.ts'
 import { gateModule, gateWorkspace, judgeModule, moduleGateRefusal, moduleRefusal, type ModuleLayerService, type ModuleReading } from '../src/app/module-gate.ts'
 
@@ -67,8 +66,11 @@ describe('schema 12 — blocked_reason, written but not run', () => {
 
   it('adds the column, keeps rows, and removes only the column on the way back down', () => {
     const store = open()
-    const tasks = new RouterTasks(store)
-    const created = tasks.upsertWorker({ workerId: 'w-1', title: 'a task', sessionId: 's-1' })
+    // The pre-schema-12 table, written here rather than by RouterTasks: the constructor already ensures the column, and
+    // this case is about the migration steps on a database that predates it.
+    store.db.exec("CREATE TABLE router_task (id TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'none', source TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, session_id TEXT, ticket_id TEXT, worker_id TEXT, project_id TEXT)")
+    store.db.prepare("INSERT INTO router_task (id, identifier, title, status, priority, source, created_at, updated_at, session_id) VALUES ('w-1', 'T-1', 'a task', 'in_progress', 'none', 'worker', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 's-1')").run()
+    const created = { id: 'w-1' }
     expect(hasBlockedReason(store.db)).toBe(false)
 
     expect(upBlockedReason(store.db)).toBe('added')

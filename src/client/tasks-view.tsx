@@ -251,6 +251,7 @@ function Drawer(props: {
       <p>{row.stateUnknown === true ? boardZh['state.unknown'] : t(`taskStatus.${row.status}` as never)}</p>
     </section>
     {row.moduleLoaded === false ? <p className="tv-module-badge">{t('tasksModuleBadge')} · {row.moduleName ?? row.moduleId} · {row.moduleState}</p> : null}
+    {row.blockedReason === undefined ? null : <p className="tv-blocked"><b>{t('tasksBlockedReason')}</b>：{row.blockedReason}</p>}
     <section className="tv-block">
       <h4 className="tv-block-title">{t('tasksAssignment')}</h4>
       <p className="tv-pre">{assignment ?? t('tasksNotRecorded')}</p>
