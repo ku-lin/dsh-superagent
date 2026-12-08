@@ -14,6 +14,9 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
+import { readFile, readdir, realpath, stat, statfs } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { connect } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { Engine, key, reasonText, type DomainEvent, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
@@ -42,6 +45,7 @@ import { RouterSessionHost, refreshRouterSession, type RouterSessionIo } from '.
 import { TaskboardReader, taskboardDatabase } from './tasks.ts'
 import { RouterTasks, TaskBoard } from './router-tasks.ts'
 import { gateWorkspace, type ModuleLayerService } from './module-gate.ts'
+import { probeEnvironment, type EnvironmentView } from './environment.ts'
 import { roundIteratorKey } from './round-iterator.ts'
 import { Control, routerStopped, sessionRoot } from './control.ts'
 import { acquireStateLock, describeLock, lockPath, type LockAttempt, type LockPolicy, type LockRefusal } from './state-lock.ts'
@@ -893,11 +897,57 @@ export class Runtime extends Service implements SourceHost {
     return { stopped: true, via: 'session' }
   }
 
+  /**
+   * The read-only environment report. Every probe is bounded at 3 s and isolated: one hanging tool marks its own row,
+   * never the page. Nothing here installs, starts or writes anything.
+   */
+  private async environmentReport(): Promise<EnvironmentView> {
+    const service = (this.ctx as unknown as { get(name: string): unknown }).get('moduleLayer') as { states(): Promise<Record<string, { state?: string; isolation?: string }>> } | undefined
+    const dshHome = process.env.DSH_HOME
+    return probeEnvironment({
+      now: () => new Date(), env: process.env, version: process.version,
+      readText: async path => { try { return await readFile(path, 'utf8') } catch { return undefined } },
+      isFile: async path => { try { return (await stat(path)).isFile() } catch { return false } },
+      tcp: (host, port, ms) => new Promise(resolve => {
+        const socket = connect({ host, port })
+        const settle = (value: boolean): void => { socket.destroy(); resolve(value) }
+        socket.setTimeout(ms, () => settle(false))
+        socket.once('connect', () => settle(true))
+        socket.once('error', () => settle(false))
+      }),
+      run: (program, args, ms) => new Promise(resolve => {
+        execFile(program, [...args], { timeout: ms, maxBuffer: 1_000_000 }, (error, stdout, stderr) =>
+          resolve({ ok: error === null, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''),
+            timedOut: error !== null && (error as { killed?: boolean }).killed === true }))
+      }),
+      disk: async path => {
+        try {
+          const space = await statfs(path)
+          return { free: Number(space.bavail) * Number(space.bsize), total: Number(space.blocks) * Number(space.bsize) }
+        } catch { return undefined }
+      },
+      moduleService: service,
+      dshHome,
+      localAppData: process.env.LOCALAPPDATA,
+      junction: async () => {
+        if (dshHome === undefined) return undefined
+        const profiles = `${dshHome}\\profiles`
+        try {
+          for (const name of await readdir(profiles)) {
+            try { return await realpath(`${profiles}\\${name}\\node_modules\\dsh-superagent\\..\\dsh-module-layer`) } catch { /* next profile */ }
+          }
+        } catch { /* no profiles */ }
+        return undefined
+      },
+    })
+  }
+
   private httpHost(): HttpHost {    const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this
     // `masterId` is read through a getter: a committed refresh moves the main Router to a new generation, and every
     // route that names the Router must follow it rather than the identity this process captured at startup.
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
+    environment: () => this.environmentReport(),
     stopTask: id => this.taskStop(id),
       get masterId() { return runtime.masterId },
       control: this.control,

@@ -43,6 +43,8 @@ import { RouterRefreshRefused } from './router-session-host.ts'
 
 export interface HttpHost {
   readonly store: Store
+  /** The read-only environment report: what this machine can run, and what it cannot, with why. */
+  environment(): Promise<import('./environment.ts').EnvironmentView>
   /** Stops the work a task row stands for: its ticket's execution, or its own running conversation. */
   readonly stopTask: (id: string) => { stopped: boolean; via?: 'ticket' | 'session' }
   /** Read-only DSH catalog; resolving a selected agent does not initialize a worker preset. */
@@ -618,6 +620,7 @@ function routes(runtime: HttpHost): Routes {
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST tasks/:id/stop': ({ params }) => runtime.stopTask(params.id),
+    'GET environment': () => runtime.environment(),
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
     'PUT settings/:block': async ({ params, body }) => {
       const block = SettingsBlockSchema.parse(params.block)

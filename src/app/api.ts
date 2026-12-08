@@ -5,6 +5,7 @@ import type { FailureKind, FailureRecord } from './failures.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { RouterSessionRow } from './router-sessions.ts'
 import type { PromptsView, StateView, TicketPageView, ManagedRouterKnowledgeView } from './http.ts'
+import type { EnvironmentView } from './environment.ts'
 import type { RailView, TasksView } from './tasks.ts'
 import type { TaskCreateBody, TaskCreatedView, TaskDetailView, TaskMessageBody, TaskMessageView } from './task-routes.ts'
 import type { RouterIdentity } from './router-registry.ts'
@@ -99,6 +100,7 @@ export interface Api {
   'POST tasks': { body: TaskCreateBody; response: TaskCreatedView }
   /** One task, with the deep link that opens its conversation (absent when it has none). */
   'GET tasks/:id': { response: TaskDetailView }
+  'GET environment': { response: EnvironmentView }
   'POST tasks/:id/stop': { response: { stopped: boolean; via?: 'ticket' | 'session' } }
   /** Add a message to a task's conversation; a task with no conversation is refused as a conflict. */
   'POST tasks/:id/message': { body: TaskMessageBody; response: TaskMessageView }

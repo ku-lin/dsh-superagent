@@ -463,6 +463,30 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .tv-thead, .tv-row { display: grid; grid-template-columns: 88px minmax(0, 1fr) 88px 150px 120px 88px 88px; gap: 8px; align-items: center; padding: 0 8px; }
 .tv-thead { height: 24px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .tv-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; overflow: auto; }
+/* The environment page: a read-only list of what this machine can run, on the same grid as the task view. */
+.ev-page { display: flex; flex-direction: column; gap: 16px; }
+.ev-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ev-title { margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; }
+.ev-refresh { height: 28px; padding: 0 14px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font-size: 12px; cursor: pointer; }
+.ev-refresh:disabled { opacity: 0.5; cursor: default; }
+.ev-refresh:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
+.ev-at { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.ev-hint, .ev-note { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+.ev-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ev-item { display: grid; grid-template-columns: 12px 160px 88px minmax(0, 1fr); gap: 8px; align-items: start; padding: 8px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); }
+.ev-dot { width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); }
+.ev-dot.is-ready { background: var(--dsw-alias-state-success-primary); }
+.ev-dot.is-partial, .ev-dot.is-unknown { background: var(--dsw-alias-state-warning-primary, var(--dsw-static-amber-400)); }
+.ev-dot.is-undeployed { background: var(--dsw-alias-label-tertiary); }
+.ev-dot.is-unconfigured { background: transparent; border: 1.5px solid var(--dsw-alias-label-tertiary); }
+.ev-dot.is-failed { background: var(--dsw-alias-state-error-primary); }
+.ev-name { font-size: 14px; line-height: 20px; font-weight: 500; }
+.ev-status { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+.ev-status.is-ready { color: var(--dsw-alias-state-success-primary); }
+.ev-status.is-failed { color: var(--dsw-alias-state-error-primary); }
+.ev-reason, .ev-fix, .ev-facts { grid-column: 4; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+.ev-fix { color: var(--dsw-alias-label-primary); }
+.ev-facts { font-family: var(--ds-font-family-code); color: var(--dsw-alias-label-tertiary); }
 .sa-workspace-action { height: 24px; padding: 0 6px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 16px; cursor: pointer; }
 .sa-workspace-action:hover { color: var(--dsw-alias-label-primary); }
 .sa-workspace-action:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }

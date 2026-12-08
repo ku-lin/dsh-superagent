@@ -48,7 +48,7 @@ it('returns to the exact page after a remount of the main panel', async () => {
 it('shows domain terms in the interface language only and lists both languages in the (?) glossary', async () => {
   await mount(en)
   // The Router tab is its own page (the panel opens there), so it sits between Overview and Source.
-  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['Overview', 'Router', 'Tasks', 'Source', 'Trigger', 'Eval', 'Execution', 'Settings'])
+  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['Overview', 'Router', 'Tasks', 'Environment', 'Source', 'Trigger', 'Eval', 'Execution', 'Settings'])
   await click('Glossary')
   const dialog = document.querySelector('[role="dialog"]')!
   const row = [...dialog.querySelectorAll('tr')].find(item => item.textContent?.startsWith('Ticket'))!

@@ -93,6 +93,7 @@ export interface PanelServer {
   settings: Settings; revisions: Record<string, number>
   prompts: PromptsView
   workerSessions: ApiResponse<'GET dsh-sessions'>['items']
+  environment: ApiResponse<'GET environment'>['items']
   pluginIndexes: ApiResponse<'GET plugin-indexes'>
   pluginResults: ApiResponse<'GET plugin-search'>
   routerChat: ApiResponse<'GET router-chat'>
@@ -276,7 +277,7 @@ function initial(): PanelServer {
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
-    workerSessions: [], pluginIndexes: { available: false, items: [] },
+    workerSessions: [], environment: [], pluginIndexes: { available: false, items: [] },
     pluginResults: { entries: [], total: 0, nextOffset: null },
     routerChat: { sessionId: 'master', items: [] as { role: 'user' | 'assistant'; text: string; dispatched: string[] }[] },
     routerSessions: { masterId: 'master', items: [] },
@@ -391,6 +392,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST tasks/:id/message': { body: true, answer: ({ params }) => ({
     id: params.id, sessionId: 'session-fixture', delivery: 'queued' as const }) },
   'POST tasks/:id/stop': { answer: () => ({ stopped: true, via: 'ticket' as const }) },
+  'GET environment': { answer: () => ({ at: '2026-09-23T00:00:00Z', timeoutMs: 3000, items: server.environment }) },
   'GET worker/failures': { query: ['ticket', 'kind', 'limit'], answer: ({ query }) => {
     const shown = server.failures.filter(record => (query.ticket === undefined || record.ticketId === query.ticket)
       && (query.kind === undefined || record.kind === query.kind))
