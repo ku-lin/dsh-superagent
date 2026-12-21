@@ -1,5 +1,6 @@
 /** Stable Router identities with atomic archive-before-refresh and stale-generation rejection. */
 import { randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import type { Store } from './store.ts'
 import { ProjectKnowledge, KnowledgeConflict, type ContextArchive, type KnowledgeReceipt } from './project-knowledge.ts'
 export interface RouterIdentity { routerId: string; projectId: string; sessionId: string; generation: number }
@@ -43,6 +44,18 @@ export class RouterRegistry {
   list(): RouterIdentity[] {
     return this.store.db.prepare('SELECT router_id FROM managed_router ORDER BY router_id').all().map(x => this.get(String(x.router_id))!)
   }
+  projectFor(sessionId: string): string | undefined {
+    const row = this.store.db.prepare('SELECT project_id FROM managed_router WHERE session_id=?').get(sessionId)
+    return row && String(row.project_id)
+  }
+  retiredSessions(): string[] {
+    return this.store.db.prepare(`SELECT h.session_id FROM router_session_history h JOIN managed_router m USING(router_id)
+      WHERE h.generation < m.generation`).all().map(row => String(row.session_id))
+  }
+  isRetired(sessionId: string): boolean {
+    return !!this.store.db.prepare(`SELECT 1 FROM router_session_history h JOIN managed_router m USING(router_id)
+      WHERE h.session_id=? AND h.generation < m.generation`).get(sessionId)
+  }
   /** Resolve the main Router's original Session through its durable generation history. */
   successorOf(sessionId: string): RouterIdentity | undefined {
     const history = this.store.db.prepare('SELECT router_id FROM router_session_history WHERE session_id=?').get(sessionId)
@@ -68,6 +81,23 @@ export class RouterRegistry {
       if (this.pending(routerId)) throw new KnowledgeConflict('Router refresh is preparing; project operations are held')
       const { receipt, snapshot } = this.knowledge.read(routerId)
       return { identity, receipt, summary: snapshot.summary }
+    })
+  }
+  /** A worker adds searchable evidence, never a replacement for the Router's handoff. */
+  archiveWorker(identity: RouterIdentity, archive: ContextArchive): void {
+    this.store.atomic(() => {
+      this.assertIdentity(identity, identity.sessionId)
+      if (identity.projectId !== archive.projectId || this.pending(identity.routerId)) throw new KnowledgeConflict('Project changed or refreshing')
+      const readBack = () => this.store.db.prepare(`SELECT sha256,raw FROM project_context_archive
+        WHERE project_id=? AND session_id=? AND source_id=?`).get(archive.projectId, archive.sessionId, archive.sourceId)
+      let row = readBack()
+      if (!row) {
+        const { receipt, summary } = this.read(identity.routerId, identity.sessionId)
+        this.knowledge.checkpoint(receipt, [archive], summary || 'Worker history available via orchestrator_knowledge_search.')
+        row = readBack()
+      }
+      if (!row || row.sha256 !== createHash('sha256').update(archive.raw).digest('hex') || JSON.parse(String(row.raw)) !== archive.raw)
+        throw new KnowledgeConflict('Worker archive verification failed')
     })
   }
   /** Called with server-derived Session identity, never with a model's claimed actor. */

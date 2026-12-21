@@ -150,6 +150,12 @@ export class RouterTasks {
       // Missing: the conversation is gone, so the work it stood for is over — unless it already ended (or failed).
       if (current !== 'done' && current !== 'canceled' && current !== 'blocked') changes.push({ id: row.id, status: 'done' })
     }
+    // A worker row with no conversation can never be running: nothing was ever bound to it, so "in progress" was written
+    // once and left there (the live case: a 17-day-old row still counted as 进行中). It is done, not unknown — there is no
+    // conversation whose state could be unknown.
+    const orphans = this.store.db.prepare("SELECT id FROM router_task WHERE session_id IS NULL AND source = 'worker' AND status = 'in_progress'")
+      .all() as unknown as { id: string }[]
+    for (const row of orphans) changes.push({ id: row.id, status: 'done' })
     if (changes.length === 0) return
     const now = iso()
     this.store.atomic(() => {
@@ -168,6 +174,18 @@ export class RouterTasks {
   get(id: string): RouterTask | undefined {
     const row = this.store.db.prepare('SELECT * FROM router_task WHERE id=?').get(id) as Row | undefined
     return row === undefined ? undefined : this.of(row)
+  }
+
+  /** Read only this project's durable board, without waking workers or rewriting their status. */
+  handoff(projectId: string): string {
+    const rows = this.store.db.prepare(`SELECT identifier,title,status,session_id,blocked_reason,COUNT(*) OVER() AS total
+      FROM router_task WHERE project_id=? AND status NOT IN ('done','canceled')
+      ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'in_review' THEN 1 WHEN 'todo' THEN 2 WHEN 'blocked' THEN 4 ELSE 3 END,
+        CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, updated_at DESC,id LIMIT 16`).all(projectId)
+    const text = (value: unknown) => String(value ?? '').replace(/\s+/g, ' ').slice(0, 96)
+    const lines = rows.map(row => `${row.identifier} [${row.status}] ${text(row.title)} ${row.session_id ?? ''}${row.blocked_reason ? ` — ${text(row.blocked_reason)}` : ''}`)
+    while (lines.join('\n').length > 2400) lines.pop()
+    return `Pending tasks (${lines.length}/${Number(rows[0]?.total ?? 0)}; consult the project board for the rest, recheck progress before acting):\n${lines.join('\n')}`
   }
 
   /** Insert or update one row; the identifier and createdAt of an existing row are kept. Idempotent by `id`. */
@@ -206,9 +224,41 @@ export class RouterTasks {
 
   /** A worker the Router published, keyed by the request key that makes retries idempotent. */
   upsertWorker(input: WorkerTaskInput): RouterTask {
+    const original = this.get(`worker:${input.workerId}`)
+    if (original && original.workerId !== input.workerId) throw new Error('This worker has been replaced')
     return this.upsert({ id: `worker:${input.workerId}`, title: input.title, status: input.status ?? 'in_progress',
       source: 'worker', sessionId: input.sessionId, workerId: input.workerId, projectId: input.projectId,
       blockedReason: input.blockedReason })
+  }
+
+  workerPage(projectId: string, after = '', session?: string, status?: string): RouterTask[] {
+    const rows = this.store.db.prepare(`SELECT * FROM router_task WHERE project_id=? AND source='worker'
+      AND session_id IS NOT NULL AND worker_id IS NOT NULL AND (? IS NULL OR session_id=?) AND id>?
+      AND (? IS NULL OR status=?) ORDER BY id LIMIT 21`)
+      .all(projectId, session ?? null, session ?? null, after, status ?? null, status ?? null) as unknown as Row[]
+    return rows.map(row => this.of(row))
+  }
+  workerFor(session: string): RouterTask | undefined {
+    const row = this.store.db.prepare("SELECT * FROM router_task WHERE source='worker' AND session_id=?").get(session)
+    return row ? this.of(row as unknown as Row) : undefined
+  }
+  renameWorker(task: RouterTask, title: string): void {
+    const result = this.store.db.prepare("UPDATE router_task SET title=?,updated_at=? WHERE id=? AND session_id=? AND source='worker'")
+      .run(title, iso(), task.id, task.sessionId!)
+    if (!result.changes) throw new Error('Worker changed during rename')
+    this.onChange()
+  }
+  ownsSession(projectId: string | undefined, session: string): boolean {
+    return !!this.store.db.prepare("SELECT 1 FROM router_task WHERE source='worker' AND project_id IS ? AND session_id=?")
+      .get(projectId ?? null, session)
+  }
+
+  replace(task: RouterTask, worker: string, session: string): void {
+    const result = this.store.atomic(() => this.store.db.prepare(`UPDATE router_task SET worker_id=?,session_id=?,status='in_progress',
+      updated_at=?,blocked_reason=NULL WHERE id=? AND session_id=? AND worker_id=? AND project_id=? AND status='blocked' AND source='worker'`)
+      .run(worker, session, iso(), task.id, task.sessionId!, task.workerId!, task.projectId!))
+    if (!result.changes) throw new Error('Task changed during worker handoff')
+    this.onChange()
   }
 
   /** A ticket, keyed by its id; its title, status and worker binding follow the ticket's own lifecycle. */
@@ -216,6 +266,15 @@ export class RouterTasks {
     const sessionId = ticket.assignments.at(-1)?.sessionId
     return this.upsert({ id: `ticket:${ticket.id}`, title: ticket.title, status: ticketTaskStatus(ticket),
       source: 'ticket', ticketId: ticket.id, sessionId })
+  }
+
+  /** Keep the task record, not a dead link to a deleted worker. Tickets own their own lifecycle. */
+  detachWorker(sessionId: string): void {
+    const result = this.store.atomic(() => this.store.db.prepare(`UPDATE router_task SET session_id=NULL,
+      status=CASE WHEN status='done' THEN status ELSE 'canceled' END, blocked_reason=NULL, updated_at=?
+      WHERE source='worker' AND session_id=?`).run(iso(), sessionId))
+    this.unreadable.delete(sessionId)
+    if (result.changes) this.onChange()
   }
 
   /** A message went to a conversation the Router published; mark that task active. Returns false when no row matched. */

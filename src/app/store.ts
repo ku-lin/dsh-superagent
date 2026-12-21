@@ -9,6 +9,7 @@ import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave }
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
+import type { WatchRun } from './worker-watchdog.ts'
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
@@ -84,6 +85,8 @@ export class Store implements Repositories {
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
             CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
+            CREATE INDEX IF NOT EXISTS kv_watch_session ON kv(json_extract(value, '$.run.sessionId'), key)
+              WHERE key GLOB 'worker-watch:*';
           `)
           this.addColumns()
           if (migrating) migrateTo11(this)
@@ -164,6 +167,11 @@ export class Store implements Repositories {
   get<V>(name: Key<V>): V | undefined {
     const row = this.db.prepare('SELECT value FROM kv WHERE key=?').get(name)
     return row === undefined ? undefined : JSON.parse(String(row.value)) as V
+  }
+  /** Read the current owner candidates (including completed hand-offs) without loading other sessions' histories. */
+  watchRunsForSession(sessionId: string): WatchRun[] {
+    return this.values<WatchRun>(`SELECT json_extract(value, '$.run') AS value FROM kv
+      WHERE key GLOB 'worker-watch:*' AND json_extract(value, '$.run.sessionId') = ? ORDER BY key`, sessionId)
   }
   /** Writes a typed KV record under `name`. */
   set<V>(name: Key<V>, value: V): void {

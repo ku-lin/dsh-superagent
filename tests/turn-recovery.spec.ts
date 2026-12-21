@@ -334,7 +334,7 @@ describe('production Runtime event wiring', () => {
     const agent = h.agents.get(sessionId)!
     const failure = new Error('Unrelated manual turn failed')
     h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: failure } as never)
-    h.ctx.emit('session/event', { id: sessionId } as never, { type: 'turn/end', data: {
+    h.ctx.emit('session/event', { id: sessionId } as never, { type: 'turn/end', seq: 0, time: Date.now(), data: {
       turn: 1, reason: { kind: 'error', error: { message: failure.message } } } } as never)
     await h.runtime.idle()
     expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toBeUndefined()
@@ -347,7 +347,7 @@ describe('production Runtime event wiring', () => {
     const agent = h.agents.get(one.sessionId)!
     vi.useFakeTimers()
     h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: new TypeError('fetch failed') } as never)
-    h.ctx.emit('session/event', { id: one.sessionId } as never, { type: 'turn/end', data: { turn: 1,
+    h.ctx.emit('session/event', { id: one.sessionId } as never, { type: 'turn/end', seq: 0, time: Date.now(), data: { turn: 1,
       reason: { kind: 'error', error: { message: 'fetch failed' } } } } as never)
     await vi.advanceTimersByTimeAsync(1)
     expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).not.toBe('failed')
@@ -366,7 +366,9 @@ describe('production Runtime event wiring', () => {
     const agent = h.agents.get(sessionId)!
     const original = (agent as unknown as Agent).followup.bind(agent)
     const events: unknown[] = []
-    Object.assign(agent, { session: { ...(agent as unknown as Agent).session, snapshotEvents: () => events },
+    // Keep the same Session identity that the fixture emits user/message on.
+    Object.assign((agent as unknown as Agent).session, { snapshotEvents: () => events })
+    Object.assign(agent, {
       followup: (message: Parameters<Agent['followup']>[0]) => {
         original(message)
         events.push({ type: 'turn/start', seq: 0, data: { turn: 1 } },
@@ -390,7 +392,7 @@ describe('production Runtime event wiring', () => {
     Object.assign(agent, { session: { ...(agent as unknown as Agent).session, snapshotEvents: () => events } })
     const failure = Object.assign(new Error(malformed.message), { code: 'TRANSPORT', failure: { code: 'TRANSPORT', message: malformed.message } })
     h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: failure } as never)
-    h.ctx.emit('session/event', { id: one.sessionId } as never, { type: 'turn/end', data: {
+    h.ctx.emit('session/event', { id: one.sessionId } as never, { type: 'turn/end', seq: 1, time: Date.now(), data: {
       turn: 1, reason: { kind: 'error', error: { code: 'TRANSPORT', message: malformed.message } } } } as never)
     await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('failed'))
     expect(h.runtime.failures.list().filter(item => item.sessionId === one.sessionId)).toHaveLength(1)

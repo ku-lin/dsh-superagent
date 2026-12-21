@@ -25,6 +25,7 @@
  * @module dsh-superagent/src/app/router-session-host
  */
 import { createHash } from 'node:crypto'
+import { messageText } from './project-knowledge.ts'
 import { RouterRefresh, type RouterExport, type RefreshHost } from './router-refresh.ts'
 import type { RouterIdentity, RouterRegistry } from './router-registry.ts'
 import { ROUTER_PRESET } from './router-sessions.ts'
@@ -66,7 +67,10 @@ export interface RouterSessionIo {
 
 /** Host wiring the boundary needs; every member is a published DSH call or a Runtime helper. */
 export interface RouterSessionHostOptions {
+  readonly handoff?: (projectId: string) => string
   readonly sessions: RouterSessionIo
+  /** Only after the replacement and its searchable archive have committed. Never force-stop activity. */
+  retire?(sessionId: string): Promise<void>
   /** Durability barrier for one live Session (`ctx.sessions.flush`); `false` means no listener could confirm it. */
   flush?(session: unknown): Promise<boolean>
   /** Process-wide barrier and stored headers (`ctx.sessionPersistence`). */
@@ -151,21 +155,6 @@ function unattributedLines(events: readonly ParsedEvent[]): string[] {
   return lines.slice(-5)
 }
 
-/** The text of a message event's content blocks, as the loop writes them. */
-function messageText(data: unknown): string {
-  const record = data as { content?: readonly unknown[]; message?: { content?: readonly unknown[] } } | undefined
-  const blocks = record?.content ?? record?.message?.content
-  if (!Array.isArray(blocks)) return ''
-  return blocks
-    .map(block => {
-      const { type, text } = (block ?? {}) as { type?: unknown; text?: unknown }
-      return type === 'text' && typeof text === 'string' ? text : ''
-    })
-    .filter(text => text !== '')
-    .join('\n')
-    .trim()
-}
-
 /** One line's worth of text: whitespace folded so a quoted message cannot break the summary's structure. */
 function oneLine(text: string): string {
   const folded = text.replace(/\s+/g, ' ').trim()
@@ -235,8 +224,10 @@ export function archiveFacts(events: readonly ParsedEvent[]) {
   const unanswered = new Set<string>()
   for (const event of events) {
     if (event.type !== 'tool/call' && event.type !== 'tool/result') continue
-    const record = event.data as { name?: unknown; callId?: unknown } | undefined
-    const callId = typeof record?.callId === 'string' ? record.callId : ''
+    const record = event.data as { name?: unknown; callId?: unknown; message?: { toolCallId?: unknown } } | undefined
+    // DSH v4 nests the result's id in the tool message; older exports used the top-level callId.
+    const id = record?.callId ?? record?.message?.toolCallId
+    const callId = typeof id === 'string' ? id : ''
     if (event.type === 'tool/call') {
       const name = typeof record?.name === 'string' && record.name !== '' ? record.name : 'unnamed'
       calls.set(name, (calls.get(name) ?? 0) + 1)
@@ -287,7 +278,12 @@ export function summaryOf(projectId: string, source: RouterExport): string {
   }
   const tools = facts.toolCalls.map(([name, count]) => `${name} ×${count}`)
   // The goal is the first instruction of the archived span: what the person asked for before any work started.
-  const firstInstruction = events.find(event => event.type === 'user/message')
+  const instructions = events.filter(event => {
+    if (event.type !== 'user/message') return false
+    const kind = (event.data as { source?: { kind?: string } } | undefined)?.source?.kind
+    return !kind || kind === 'user' || kind === 'human'
+  })
+  const firstInstruction = instructions[0]
   // Verification evidence is read from tool names a run uses to prove something, never asserted.
   const verified = facts.toolCalls.filter(([name]) => VERIFYING_TOOLS.test(name)).map(([name, count]) => `${name} ×${count}`)
   // A failed or blocked outcome is recorded in the log; it becomes a risk, not a silent omission.
@@ -301,6 +297,7 @@ export function summaryOf(projectId: string, source: RouterExport): string {
     `Events: ${facts.events} (seq ${facts.firstSeq}–${facts.lastSeq}), source ${source.sourceId}`,
     '',
     `Goal: ${quoted(firstInstruction)}`,
+    `Next step: ${quoted(instructions.at(-1))}`,
     `Decisions: ${decisionLines(events).length === 0 ? 'none recorded in this span' : ''}`,
     ...decisionLines(events).map(line => `  - ${line}`),
     'Done / undone:',
@@ -310,7 +307,6 @@ export function summaryOf(projectId: string, source: RouterExport): string {
     `Verification: ${verified.length ? verified.join(', ') : 'no verification command appears in this span'}`,
     `Risks: ${failed.length ? `${failed.length} failed or errored step(s)` : 'none recorded in this span'}`,
     ...failed.slice(-3).map(event => `  - (seq ${event.seq}) ${oneLine((event.data as { error?: { message?: string } }).error?.message ?? 'a step ended in an error')}`),
-    `Next step: ${quoted(facts.lastInstruction)}`,
     `Unattributed (kept for a person to place, never filed into ${projectId}): ${unattributedLines(events).length === 0 ? 'none' : ''}`,
     ...unattributedLines(events).map(line => `  - ${line}`),
   ].filter(line => line !== '').join('\n')
@@ -339,7 +335,7 @@ export class RouterSessionHost implements RefreshHost {
    * @param sessionId - the Router generation being replaced.
    * @returns a release that settles the claim; idempotent, and safe to call after a failed refresh.
    */
-  async hold(sessionId: string): Promise<() => void> {
+  async hold(sessionId: string): Promise<() => Promise<void>> {
     if (this.held.has(sessionId)) throw new RouterRefreshRefused('sessionHeld', `Session ${sessionId} already holds a refresh admission hold`)
     const resolved = await this.options.sessions.resolveAgent(sessionId)
     const agent = resolved?.agent
@@ -370,10 +366,32 @@ export class RouterSessionHost implements RefreshHost {
       settle()
       this.options.logger?.warn('the refresh hold on Session %s ended unexpectedly: %s', sessionId, String(error))
     })
-    return () => {
+    return async () => {
       if (released) return
       released = true
       finish()
+      await task.catch(() => {}) // settle above already logs any unexpected exit
+    }
+  }
+
+  assertDrained(sessionId: string): void {
+    const agent = this.options.sessions.liveAgent?.(sessionId)
+    if (!this.held.has(sessionId) || !agent || agent.inbox.nextTurn.length || agent.inbox.nextStep.length)
+      throw new RouterRefreshRefused('sessionBusy', 'The maintenance hold ended or new input arrived during refresh')
+  }
+
+  async retire(sessionId: string): Promise<boolean> {
+    if (!this.options.retire) return false
+    try {
+      const agent = this.options.sessions.liveAgent?.(sessionId)
+      if (agent && (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length))
+        throw new Error('Session is no longer idle and drained')
+      await this.options.retire(sessionId)
+      return true
+    } catch (error) {
+      // The switch is already durable; returning a refresh failure could encourage a second switch.
+      this.options.logger?.warn('Router switched but could not archive old Session %s in DSH: %s', sessionId, describe(error))
+      return false
     }
   }
 
@@ -456,7 +474,8 @@ export class RouterSessionHost implements RefreshHost {
    * that wants a model-written state can wrap this host and feed it the same archived text.
    */
   async summarize(projectId: string, source: RouterExport): Promise<string> {
-    return summaryOf(projectId, source)
+    const summary = summaryOf(projectId, source)
+    return this.options.handoff ? `${this.options.handoff(projectId)}\n\n${summary.slice(0, 2400)}` : summary
   }
 
   /**
@@ -545,7 +564,7 @@ export interface RouterRefreshOutcome {
   /** The export the registry archived, whose `sourceId` the caller reports. */
   readonly source: RouterExport
   /** How much conversation text moved into the archive, counted from the bytes that were stored. */
-  readonly archived: { readonly sessionId: string; readonly events: number; readonly bytes: number }
+  readonly archived: { readonly sessionId: string; readonly events: number; readonly bytes: number; readonly released?: boolean }
 }
 
 /** Input for {@link refreshRouterSession}: the engine, the boundary, and one Router generation to replace. */
@@ -574,6 +593,7 @@ export async function refreshRouterSession(input: RouterRefreshInput): Promise<R
   // through unchanged, so the contract the engine relies on is exactly the real boundary's.
   const observable: RefreshHost = {
     hold: sessionId => input.host.hold(sessionId),
+    assertDrained: sessionId => input.host.assertDrained(sessionId),
     export: async sessionId => {
       const source = await input.host.export(sessionId)
       captured = source
@@ -600,6 +620,6 @@ export async function refreshRouterSession(input: RouterRefreshInput): Promise<R
     identity,
     source,
     archived: { sessionId: input.sessionId, events: source.raw === '' ? 0 : source.raw.split('\n').length,
-      bytes: Buffer.byteLength(source.raw, 'utf8') },
+      bytes: Buffer.byteLength(source.raw, 'utf8'), released: await input.host.retire(input.sessionId) },
   }
 }

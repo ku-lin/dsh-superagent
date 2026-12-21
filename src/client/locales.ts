@@ -738,6 +738,7 @@ const TEXT = {
   saveMerged: ['设置已在别处修改，你的修改已合并到最新版本；请检查后保存。', 'Settings changed elsewhere; your changes are merged onto the latest version. Check them, then save.'],
   saveRebasing: ['已在别处修改，正在读取最新版本…', 'Changed elsewhere; reading the latest version…'],
   invalidSettings: ['这些字段无效：{fields}', 'Invalid fields: {fields}'],
+  'settingsGroup.router': ['智能路由', 'Intelligent router'],
   'settingsGroup.source': ['来源', 'Sources'],
   'settingsGroup.eval': ['评估', 'Eval'],
   'settingsGroup.execution': ['执行', 'Execution'],

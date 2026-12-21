@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
 import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
+import { DEFAULT_SCENES } from '../src/model-router.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
@@ -277,6 +278,8 @@ describe('settings migration', () => {
       executor: { model: null, maxWorkers: 5, notifyRouterOnWorkerDone: true, directory: '', workspace: '', prepare: '', blockedCommands: [] },
       // The watchdog's patience is its own block, so a migrated document carries it like every other default.
       watch: { idleGraceMinutes: 5, quietMinutes: 20 },
+      // Migrating a legacy document adds the disabled router defaults, without enabling routing.
+      router: { enabled: false, balance: 50, catalogUrl: '', profiles: [], providers: ['magpie', 'magpie-responses', 'magpie-anthropic'], routeAliases: {}, scenes: DEFAULT_SCENES, stages: {}, subtasks: {} },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })

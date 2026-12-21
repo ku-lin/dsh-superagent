@@ -1645,6 +1645,33 @@ it('tells the conversation that the PR merged when work a restart recovered ends
   expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
 })
 
+it('automatically resumes only disposed direct turns once across two restarts of the same state directory', async () => {
+  runtime.routers!.register('restart-router', 'restart-project', runtime.masterId)
+  const ids = new Map<string, string>()
+  const create = controller.create.getMockImplementation()! as (args: object) => Promise<void>
+  for (const cause of ['disposed', 'user']) {
+    controller.create.mockImplementationOnce(async args => { await create(args); return args })
+    const result = await runTool(runtime.masterId, 'orchestrator_worker_create', { request_id: cause, title: cause, text: 'continue tests', directory })
+    expect(result).toHaveProperty('session')
+    const id = String(result.session), agent = agents.get(id)!
+    ids.set(cause, id)
+    agent.status = 'idle'; agent.inbox.nextTurn.length = 0
+    Object.assign((agent as unknown as { session: object }).session, { snapshotEvents: () => [
+      { type: 'turn/start', seq: 0, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: cause } } } },
+    ] })
+  }
+  deliveries.mockClear()
+  for (const pass of [1, 2]) {
+    const next = await restart()
+    await next.ready
+    await vi.waitFor(() => expect(auditTrail(next.store).filter(e => e.action === 'restart.scan')).toHaveLength(pass))
+    expect(deliveries.mock.calls.filter(([m]) => m.text.startsWith('Client restart')).map(([m]) => m.sessionId)).toEqual([ids.get('disposed')])
+    const agent = agents.get(ids.get('disposed')!)!
+    agent.status = 'idle'; agent.inbox.nextTurn.length = 0
+  }
+})
+
 it('restarts a worker that was mid-work when the host stopped with the recovery note, and records no end of its turn', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'halfway' })
@@ -1713,7 +1740,8 @@ it('records a failed shell job as a crash, and its exit code when the producer s
   const ctx = (runtime as unknown as { ctx: Context }).ctx
   // The handler reads only `session.id` to find the ticket that owns the conversation, so that is all this passes.
   const session = { id: sessionId } as never
-  const settled = (data: Record<string, unknown>) => ctx.emit('session/event', session, { type: 'job/settled', data } as never)
+  let seq = 0
+  const settled = (data: Record<string, unknown>) => ctx.emit('session/event', session, { seq: seq++, time: Date.now(), type: 'job/settled', data } as never)
 
   // A job that finished on its own, and one this plugin killed, are not failures: nothing is recorded for either.
   settled({ jobId: 'job-ok', owner: sessionId, kind: 'pwsh', label: 'npm run build', startedAt: 1, finishedAt: 2, status: 'completed', cause: 'producer', producerReported: true })
@@ -1740,7 +1768,7 @@ it('ignores a job that settled in a conversation no ticket owns', async () => {
   const { ticket } = await acceptedTicket()
   const ctx = (runtime as unknown as { ctx: Context }).ctx
   const stranger = [...agents.keys()].find(id => id !== `worker-${ticket.id}`)!
-  ctx.emit('session/event', { id: stranger } as never, { type: 'job/settled', data: { jobId: 'job-other', owner: stranger, kind: 'pwsh', label: 'ls', startedAt: 1, finishedAt: 2, status: 'failed', cause: 'producer', producerReported: false } } as never)
+  ctx.emit('session/event', { id: stranger } as never, { seq: 0, time: Date.now(), type: 'job/settled', data: { jobId: 'job-other', owner: stranger, kind: 'pwsh', label: 'ls', startedAt: 1, finishedAt: 2, status: 'failed', cause: 'producer', producerReported: false } } as never)
   await runtime.idle()
   expect(runtime.store.get(KV.runtime.failures) ?? []).toHaveLength(0)
 })
@@ -1808,6 +1836,65 @@ it('renders only the current project knowledge in each project Router prompt', a
   save('r-isolation-a', 'A updated state')
   expect(render('session-isolation-a')).toContain('A updated state')
   expect(render('session-isolation-a')).not.toContain('A durable')
+})
+
+it.each(['ok', 'new-input', 'archive-refused'])('refreshes a staged Router, preserving knowledge and respecting idle admission: %s', async scenario => {
+  const ctx = (runtime as unknown as { ctx: Context }).ctx
+  const old = runtime.masterId, preset = 'dsh-superagent-router'
+  const agent = agents.get(old)!
+  const events = [{ type: 'user/message', seq: 0, time: 100, data: { content: [{ type: 'text', text: '决定使用本地存储' }] } }]
+  agent.status = 'idle'; agent.inbox.nextTurn.length = 0
+  Object.assign(agent, { runMaintenance: (job: (signal: AbortSignal) => Promise<void>) => job(new AbortController().signal) })
+  Object.assign((agent as unknown as { session: object }).session, { snapshotEvents: () => events })
+  controller.inspect.mockResolvedValue({ events })
+  ctx.reflect.provide('sessions', { flush: async () => true })
+  Object.assign(services.sessionPersistence!, { stat: async () => ({ header: { agentPreset: preset } }) })
+  const archive = vi.fn(async () => {
+    expect(runtime.masterId).not.toBe(old)
+    expect(runtime.knowledge!.search('p', '存储', 1)).toHaveLength(1)
+    if (scenario === 'archive-refused') throw new Error('background activity')
+  })
+  Object.assign(services.workspaceRegistry!, { archiveSession: archive, archivedSessionIds: ['manual-archive'] })
+  const create = controller.create.getMockImplementation()! as (args: object) => Promise<void>
+  controller.create.mockImplementationOnce(async args => {
+    await create(args)
+    await ctx.parallel('agent/created', { agent: agents.get(args.sessionId) } as never)
+    if (scenario === 'new-input') agent.inbox.nextTurn.push({} as UserMessage)
+    return args
+  })
+  runtime.routers!.register('r', 'p', old)
+  runtime.routerTasks!.create({ projectId: 'p', title: '待办：复核版本' })
+  const iteration = await runTool(old, 'orchestrator_round', { op: 'open', params: JSON.stringify({ request_id: 'check', goal: '验证本地存储',
+    rounds: [{ id: 'R1', title: '验证', acceptance: [{ id: 'proof', statement: '有证据' }] }] }) })
+  const response = await api('POST', 'managed-routers/r/refresh', { sessionId: old, generation: 1 })
+  expect(agent.cancel).not.toHaveBeenCalled()
+  if (scenario === 'new-input') {
+    expect(response.status).toBe(409)
+    expect(runtime.masterId).toBe(old)
+    expect(runtime.knowledge!.search('p', '存储', 1)).toEqual([])
+    expect(archive).not.toHaveBeenCalled()
+    return
+  }
+  expect(response).toMatchObject({ status: 200, body: { identity: { generation: 2 }, archived: { released: scenario === 'ok' } } })
+  expect(archive).toHaveBeenCalledExactlyOnceWith(old)
+  const next = runtime.masterId
+  expect(sections.get(next)!.text({})).toContain('决定使用本地存储')
+  expect(sections.get(next)!.text({})).toContain('待办：复核版本')
+  expect(sections.get(next)!.text({})).toContain('验证本地存储')
+  expect(await runTool(next, 'orchestrator_round', { op: 'status' })).toMatchObject({ runs: [{ run: iteration.run, round: 'R1' }] })
+  expect(await runTool(next, 'orchestrator_knowledge_search', { query: '存储' })).toMatchObject({ items: [{ session_id: old, seq: 0 }] })
+  controller.list.mockResolvedValue({ items: [old, next, 'manual-archive', 'visible'].map(sessionId => ({ sessionId, running: false, agentAvailable: true })) })
+  expect(await runTool(next, 'orchestrator_worker_list', {})).toMatchObject({ total: 1, items: [{ session: 'visible' }] })
+  expect(await runTool(next, 'orchestrator_worker_message', { session: old, text: 'test' })).toHaveProperty('refused')
+  runtime.sessions.routerMessage('late-notice', 'late Router notice', old)
+  const late = { routerId: old, workerId: 'worker', turn: 3, title: 'test', report: 'late worker answer' }
+  expect(runtime.sessions.workerCompleted(late)).toBe('queued')
+  await runtime.idle()
+  expect(runtime.sessions.workerCompleted(late)).toBe('duplicate')
+  const recipients = deliveries.mock.calls.map(([message]) => message).filter(message => /late Router notice|late worker answer/.test(message.text))
+  expect(recipients.map(message => message.sessionId)).toEqual([next, next])
+  if (scenario === 'ok') expect(tools.get(old)?.size).toBe(0)
+  else expect(await runTool(old, 'orchestrator_knowledge_search', { query: '存储' })).toHaveProperty('refused')
 })
 
 it('creates and dispatches a direct ordinary worker once, using the native returned ID', async () => {

@@ -151,14 +151,20 @@ export class WorkerWatchdog {
     })
   }
 
-  /** Retire a hand-off whose completed answer was already returned inline by its dispatch tool. */
-  complete(id: string): void {
+  /** Recheck at delivery time: an operator may have retired this run during an async lookup. */
+  active(id: string): boolean {
+    const record = this.host.store.get(records(id))
+    return !!record && !terminal(record.state)
+  }
+
+  /** Retire a hand-off after an inline answer or an explicit operator action. */
+  complete(id: string, reason = 'Completed answer returned inline to the dispatching Router'): void {
     this.host.store.atomic(() => {
       const record = this.host.store.get(records(id))
       if (!record || terminal(record.state)) return
       delete record.pending
       delete record.awaitingAnswer
-      this.transition(record, 'completed', 'Completed answer returned inline to the dispatching Router')
+      this.transition(record, 'completed', reason)
       this.host.store.set(records(id), record)
     })
   }

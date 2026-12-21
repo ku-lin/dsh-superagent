@@ -60,3 +60,12 @@ export { ensureWorkspace, ensureWorktree } from './app/workspace-provision.ts'
 export type { ProvisionCommands, ProvisionedWorkspace, ProvisionHost, ProvisionRegistry, WorktreeRequest } from './app/workspace-provision.ts'
 export { absoluteIn, comparePriority, cycleIn, division, logicalPath, mayWait, relativeInside, waitedOn, youngestOn } from './core/regions.ts'
 export type { Priority, Withheld } from './core/regions.ts'
+// The intelligent model router's offline surface: the pure scorer and schema can be driven without a running panel.
+export { ModelRouter, CATALOG_TIMEOUT_MS, CATALOG_URL_ENV, CATALOG_TTL_MS, catalogFromHost, catalogFromLive, featuresOf,
+  liveIncomplete, liveRows, routerConfigOf, taskTextOf } from './app/model-router.ts'
+export type { CatalogAuthority, RouterCatalogSnapshot, RouterCatalogView, RouterDecisionRecord, RouterFeedbackEntry,
+  RouterModelView, RouterOverrideRecord, RouterOwnership, RouterPanelView } from './app/model-router.ts'
+export { extractTaskFeatures, featureBucket, sceneNames, selectModel } from './core/model-router.ts'
+export { ModelRouterConfigSchema, ModelProfileSchema, RouterOverrideSchema, TaskInputSchema } from './model-router.ts'
+export type { ModelCatalog, ModelDecision, RouterFeedbackRecord } from './core/model-router.ts'
+export type { ModelProfile, ModelRouterConfig, RouterOverride, TaskInput } from './model-router.ts'

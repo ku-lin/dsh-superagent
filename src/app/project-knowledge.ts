@@ -20,6 +20,14 @@ export interface ContextArchive {
 /** A rejected knowledge operation: stale or consumed receipt, changed project state, or a mismatched binding. */
 export class KnowledgeConflict extends Error {}
 
+/** Only visible text belongs in retrieval, never reasoning blocks, tool output or request payloads. */
+export function messageText(data: unknown): string {
+  const record = data as { content?: unknown; message?: { content?: unknown } } | undefined
+  const blocks = record?.content ?? record?.message?.content
+  if (!Array.isArray(blocks)) return ''
+  return blocks.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('\n').trim()
+}
+
 /** Uses the existing Store transaction boundary so archives and latest-state writes commit together. */
 export class ProjectKnowledge {
   constructor(private readonly store: Store) {
@@ -38,6 +46,9 @@ export class ProjectKnowledge {
       CREATE TABLE IF NOT EXISTS project_knowledge_version (
         project_id TEXT NOT NULL, revision INTEGER NOT NULL, summary TEXT NOT NULL, source_id TEXT NOT NULL,
         router_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(project_id, revision));
+      CREATE TABLE IF NOT EXISTS project_knowledge_message (
+        project_id TEXT NOT NULL, revision INTEGER NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        role TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project_id, revision, session_id, seq));
     `)
   }
   /** Binding is explicit and immutable: changing projects requires a new Router identity. */
@@ -95,6 +106,7 @@ export class ProjectKnowledge {
         if (old && old.sha256 !== digest) throw new KnowledgeConflict('Source identity already contains different context')
         this.store.db.prepare('INSERT OR IGNORE INTO project_context_archive VALUES (?,?,?,?,?,?)')
           .run(archive.projectId, archive.sessionId, archive.sourceId, digest, JSON.stringify(archive.raw), new Date().toISOString())
+        if (!old) this.indexMessages(archive, receipt.revision + 1)
       }
       const next = { projectId: receipt.projectId, revision: receipt.revision + 1, summary, updatedAt: new Date().toISOString() }
       this.store.db.prepare(`INSERT INTO project_knowledge VALUES (?,?,?,?) ON CONFLICT(project_id)
@@ -106,6 +118,33 @@ export class ProjectKnowledge {
         .run(next.projectId, next.revision, summary, archives[0]?.sourceId ?? '', receipt.routerId, next.updatedAt)
       return next
     })
+  }
+  private indexMessages(archive: ContextArchive, revision: number): void {
+    const insert = this.store.db.prepare('INSERT INTO project_knowledge_message VALUES (?,?,?,?,?,?)')
+    for (const line of archive.raw.split('\n')) {
+      // Most bytes are large tool results. Earlier non-JSON text imports are searchable by summary.
+      if (!line.includes('user/message') && !line.includes('assistant/message')) continue
+      let event: { type?: string; seq?: number; data?: unknown }
+      try { event = JSON.parse(line) } catch { continue }
+      if (event?.type !== 'user/message' && event?.type !== 'assistant/message') continue
+      const body = messageText(event.data)
+      if (body && Number.isSafeInteger(event.seq)) insert.run(archive.projectId, revision, archive.sessionId,
+        event.seq!, event.type === 'user/message' ? 'user' : 'assistant', body)
+    }
+  }
+  /** Literal substring matching works for short Chinese terms too. Never read the multi-MB raw column on lookup. */
+  search(projectId: string, query: string, limit: number) {
+    this.requireId(projectId); this.requireId(query)
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10) throw new RangeError('Invalid knowledge result limit')
+    return this.store.db.prepare(`WITH entries AS (
+      SELECT revision,session_id,seq,role,body FROM project_knowledge_message WHERE project_id=?
+      UNION ALL
+      SELECT revision,NULL,NULL,'summary',summary FROM project_knowledge_version v WHERE project_id=?
+        AND NOT EXISTS (SELECT 1 FROM project_knowledge_message m WHERE m.project_id=v.project_id AND m.revision=v.revision)
+    ), matches AS (SELECT *,instr(lower(body),lower(?)) AS pos FROM entries)
+    SELECT revision,session_id,seq,role,substr(body,max(1,pos-120),480) AS excerpt FROM matches WHERE pos>0
+    ORDER BY revision DESC,seq DESC,session_id LIMIT ?`).all(projectId, projectId, query.trim(), limit)
+      .map(row => ({ ...row }))
   }
   archives(projectId: string): ContextArchive[] {
     return this.store.db.prepare('SELECT * FROM project_context_archive WHERE project_id=? ORDER BY session_id,source_id').all(projectId)

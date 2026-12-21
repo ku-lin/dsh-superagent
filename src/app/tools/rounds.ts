@@ -17,19 +17,20 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { key, type RoundSpec, type RoundVerdict, summary } from '../../core/index.ts'
 import type { Store } from '../store.ts'
-import { RoundIteratorRun } from '../round-iterator.ts'
+import { openRounds, roundOwner, RoundIteratorRun } from '../round-iterator.ts'
 import { tool, type Tool } from './tool.ts'
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error)
 /** action-specific arguments, carried as JSON so the tool's own schema stays small under the orchestrator budget. */
-type Params = { run?: unknown; round?: unknown; judge?: unknown; results?: unknown; session?: unknown; request_id?: unknown; goal?: unknown; rounds?: unknown; verdict_action?: unknown; reason?: unknown }
+type Params = { run?: unknown; round?: unknown; judge?: unknown; results?: unknown; session?: unknown; next_session?: unknown; request_id?: unknown; goal?: unknown; rounds?: unknown; verdict_action?: unknown; reason?: unknown }
 const text = (value: unknown): string | undefined => typeof value === 'string' && value.trim() !== '' ? value : undefined
 
 /** Build the Router's round tool. `agent` scopes a run id to the Router conversation that opened it. */
-export function roundTools(store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>, agent: Agent): Tool[] {
+export function roundTools(store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>, agent: Agent,
+  host?: { project(): string | undefined; owns(session: string): boolean; changed(): void }): Tool[] {
   return [tool({
     name: 'orchestrator_round',
-    description: 'Drive a multi-round run: action open|start|judge|session_ended|finish|status with a params JSON. Advances only on a passing verdict, never because a session ended.',
+    description: 'params JSON: open {request_id,goal,session?,rounds:[{id,title,acceptance:[{id,statement}]}]}; start {run,session}; judge {run,round,judge:router|verifier,results:[{condition,status:pass|fail,evidence}],next_session?}; finish {run,verdict_action:resume|block,reason}; status {run} or omit for unfinished.',
     schema: z.object({ op: z.enum(['open', 'start', 'judge', 'session_ended', 'finish', 'status']), params: z.string().optional() }).strict(),
     execute: async ({ op, params }) => {
       let p: Params = {}
@@ -38,18 +39,34 @@ export function roundTools(store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>
         catch { return { refused: 'params must be valid JSON' } }
       }
       const run = text(p.run)
+      const owner = host?.project() ?? `session:${agent.id}`
       try {
+        if (op === 'status' && !run) return { runs: openRounds(store, owner) }
+        if (op !== 'open' && run && store.get(roundOwner(run)) !== owner) return { refused: 'unknown run for this project' }
         switch (op) {
           case 'open': {
             const requestId = text(p.request_id), goal = text(p.goal)
             if (!requestId || !goal || !Array.isArray(p.rounds)) return { refused: 'open needs request_id, goal and rounds in params' }
-            const id = key('round-run', agent.id, requestId)
-            const opened = new RoundIteratorRun(store, id).open(goal, p.rounds as RoundSpec[], key('round-gen', agent.id, requestId))
+            const id = key('round-run', owner, requestId)
+            const session = text(p.session)
+            if (session && host && !host.owns(session)) return { refused: 'Bind only this project’s worker' }
+            const opened = store.atomic(() => {
+              const runner = new RoundIteratorRun(store, id)
+              const result = runner.open(goal, p.rounds as RoundSpec[], key('round-gen', owner, requestId))
+              if (!result.replayed && session) result.state = runner.start(session).state
+              if (session && result.state.rounds[0]?.session !== session) throw new Error('Opening session changed; check status')
+              store.set(roundOwner(id), owner)
+              return result
+            })
+            host?.changed()
             return { run: id, replayed: opened.replayed, status: summary(opened.state) }
           }
           case 'start': {
             if (!run) return { refused: 'start needs params.run' }
+            const session = text(p.session)
+            if (host && session && !host.owns(session)) return { refused: 'Bind only this project’s worker' }
             const started = new RoundIteratorRun(store, run).start(text(p.session))
+            host?.changed()
             return { round: started.round, status: summary(started.state) }
           }
           case 'judge': {
@@ -59,19 +76,31 @@ export function roundTools(store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>
             if (state === undefined) return { refused: `unknown run: ${run}` }
             const verdict: RoundVerdict = { round: text(p.round)!, generation: state.generation, revision: state.revision,
               judge: p.judge, results: Array.isArray(p.results) ? p.results as RoundVerdict['results'] : [], at: new Date().toISOString() }
-            const judged = runner.judge(verdict)
+            const next = text(p.next_session)
+            if (next && host && !host.owns(next)) return { refused: 'Bind only this project’s worker' }
+            const judged = store.atomic(() => {
+              const result = runner.judge(verdict)
+              if (next && result.accepted && result.state.rounds.some(r => r.phase === 'pending')) result.state = runner.start(next).state
+              return result
+            })
+            host?.changed()
             return { accepted: judged.accepted, unmet: judged.unmet,
               ...(judged.notice === undefined ? {} : { directive: judged.notice.text }), status: summary(judged.state) }
           }
           case 'session_ended': {
             if (!run || !text(p.round)) return { refused: 'session_ended needs run and round in params' }
-            const ended = new RoundIteratorRun(store, run).sessionEnded(text(p.round)!, text(p.session))
+            const runner = new RoundIteratorRun(store, run)
+            const bound = runner.snapshot()?.rounds.find(r => r.id === text(p.round))?.session
+            if (text(p.session) && text(p.session) !== bound) return { refused: 'Stale session binding' }
+            const ended = runner.sessionEnded(text(p.round)!, bound)
+            host?.changed()
             return { outcome: ended.outcome, ...(ended.notice === undefined ? {} : { directive: ended.notice.text }), status: summary(ended.state) }
           }
           case 'finish': {
             if (!run || (p.verdict_action !== 'resume' && p.verdict_action !== 'block')) return { refused: 'finish needs run and verdict_action in params' }
             const runner = new RoundIteratorRun(store, run)
             const out = p.verdict_action === 'resume' ? runner.resume() : runner.block(text(p.reason) ?? '')
+            host?.changed()
             return { round: out.round, status: summary(out.state) }
           }
           default: {

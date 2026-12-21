@@ -1,0 +1,390 @@
+{
+  "enabled": false,
+  "providers": [
+    "muze"
+  ],
+  "profiles": [
+    {
+      "id": "muze/gpt-6.1-sol",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-6.1-sol",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "p50Ms": 4011,
+      "priceMultiplier": 2,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.00001",
+        "input_cache_read": "0.0000001",
+        "input_cache_write": "0.0000025",
+        "prompt": "0.000002"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-5.6-sol",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-5.6-sol",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "p50Ms": 3079,
+      "priceMultiplier": 5,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.00003",
+        "input_cache_read": "0.0000005",
+        "input_cache_write": "0.00000625",
+        "prompt": "0.000005"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-5.6-luna",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-5.6-luna",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "p50Ms": 2404,
+      "priceMultiplier": 0.2,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.0000012",
+        "input_cache_read": "0.00000002",
+        "input_cache_write": "0.00000025",
+        "prompt": "0.0000002"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-6.1-terra",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-6.1-terra",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "p50Ms": 5771,
+      "priceMultiplier": 1,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.000005",
+        "input_cache_read": "0.00000005",
+        "input_cache_write": "0.00000125",
+        "prompt": "0.000001"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-6-luna",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-6-luna",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "p50Ms": 6383,
+      "priceMultiplier": 0.1,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.0000005",
+        "input_cache_read": "0.00000001",
+        "input_cache_write": "0.000000125",
+        "prompt": "0.0000001"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/codex-auto-review",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/codex-auto-review",
+      "modalities": {
+        "input": null,
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": null,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [],
+      "p50Ms": 7307,
+      "priceMultiplier": 0.2,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.0000012",
+        "input_cache_read": "0.00000002",
+        "input_cache_write": "0.00000025",
+        "prompt": "0.0000002"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-6-astra",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-6-astra",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "p50Ms": 7211,
+      "priceMultiplier": 10,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.00005",
+        "input_cache_read": "0.000001",
+        "input_cache_write": "0.0000125",
+        "prompt": "0.00001"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-6.2-sol",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-6.2-sol",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "p50Ms": 6780,
+      "priceMultiplier": 2,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.00001",
+        "input_cache_read": "0.0000001",
+        "input_cache_write": "0.0000025",
+        "prompt": "0.000002"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-6.2-astra",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-6.2-astra",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "p50Ms": 5747,
+      "priceMultiplier": 8,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.00004",
+        "input_cache_read": "0.0000004",
+        "input_cache_write": "0.00001",
+        "prompt": "0.000008"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    },
+    {
+      "id": "muze/gpt-6.3-astra",
+      "provider": "muze",
+      "route": "magpie-responses",
+      "transport": "responses",
+      "model": "muze/gpt-6.3-astra",
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "audio",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "contextWindow": 922000,
+      "reasoningDepth": null,
+      "multistep": null,
+      "structured": null,
+      "reasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "p50Ms": 3181,
+      "priceMultiplier": 8,
+      "successRate": null,
+      "rawPricing": {
+        "completion": "0.00004",
+        "input_cache_read": "0.0000004",
+        "input_cache_write": "0.00001",
+        "prompt": "0.000008"
+      },
+      "evidence": "Exact-ID sanitized catalog 2026-12-14; user-supplied small-request p50; 20/20 HTTP200 nonempty total across ten models (not per model). Text output observed. Quality/multistep/structured unknown. Price multiplier = raw prompt USD/token * 1e6 / (1 USD per million input tokens); completion not mixed."
+    }
+  ]
+}

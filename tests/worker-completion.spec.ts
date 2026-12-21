@@ -49,6 +49,15 @@ function enabled(value: boolean) {
 }
 
 describe('shared completion identity and report', () => {
+  it('attributes a turn already open at dispatch only to a matching committed input', () => {
+    const events = log(7, 'Updated and verified.', 1)
+    events[0] = log(7, '')[0]!
+    events.splice(1, 0, { type: 'user/message', seq: 1, time: Date.now(), data: { id: 'update' } } as SessionEvent)
+    expect(completedWorkerTurn(events, 1, 'update')).toEqual({ turn: 7, answer: 'Updated and verified.' })
+    expect(completedWorkerTurn(events, 1, 'deferred')).toBeUndefined()
+    expect(completedWorkerTurn(events, 2, 'update')).toBeUndefined()
+    expect(completedWorkerTurn([...events, ...log(8, 'Other.', 4)], 1, 'update')).toBeUndefined()
+  })
   it('keys actual worker and turn and truncates Unicode report text with an explicit marker', () => {
     expect(workerCompletionKey(fact())).toBe('worker-answer:router-a:worker-a:turn:7')
     expect(workerCompletionKey(fact({ turn: 8 }))).not.toBe(workerCompletionKey(fact()))

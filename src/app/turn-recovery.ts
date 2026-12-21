@@ -148,7 +148,7 @@ export class TurnRecovery {
 
   /** Replay the latest durable boundary before a cold/remounted worker is considered for idle recovery. */
   restore(sessionId: string, events: readonly SessionEvent[]): void {
-    const boundary = events.filter(event => event.type === 'turn/start' || event.type === 'turn/end').at(-1)
+    const boundary = events.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
     if (boundary) this.observe(sessionId, boundary)
   }
 
@@ -160,11 +160,11 @@ export class TurnRecovery {
 
   observe(sessionId: string, event: SessionEvent): void {
     if (this.host.closing() || !['turn/start', 'turn/end'].includes(event.type)) return
+    const previous = this.host.store.get(terminalKey(sessionId))
+    if (previous && event.seq <= previous.seq) return
     const target = this.host.target(sessionId)
     // Ticket workers already use the executor's failure relay; keep exactly one producer for them.
     if (!target || target.role === 'ticket') return
-    const previous = this.host.store.get(terminalKey(sessionId))
-    if (previous && event.seq <= previous.seq) return
     const failed = event.type === 'turn/end' && event.data.reason.kind === 'error'
     // Cancellation and blocked turns are held too: an idle watchdog may not override that stop.
     const state = { key: target.key, seq: event.seq,

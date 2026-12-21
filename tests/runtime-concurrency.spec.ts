@@ -173,6 +173,68 @@ it('cancels a borrowed conversation\'s in-flight resource read when its ticket e
   await expect(read).rejects.toThrow('Borrowed ticket ended')
 })
 
+it('lists a large DSH catalog from projections without inspecting any session histories', async () => {
+  const items = Array.from({ length: 466 }, (_, i) => ({
+    sessionId: `session-${i}`, agentAvailable: true, running: false, cwd: `S:/work/${i}`,
+    projections: { kind: 'cached', values: { title: i < 352 ? `Worker ${i}` : null } },
+  }))
+  h.controller.list.mockResolvedValue({ items })
+  h.controller.inspect.mockClear()
+  const list = (args: object) => h.runTool(h.runtime.masterId, 'orchestrator_worker_list', args)
+  const result = await list({})
+  expect(h.controller.inspect.mock.calls).toHaveLength(0)
+  expect(result).toMatchObject({ total: 466, next_offset: 50 })
+  expect(result.items).toHaveLength(50)
+  expect((await list({ offset: 350 })).items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ session: 'session-351', title: 'Worker 351', link: '[Worker 351](dsh://session/session-351)' }),
+    expect.objectContaining({ session: 'session-352', title: '' }),
+  ]))
+  expect(await list({ offset: 465 })).toMatchObject({ total: 466, next_offset: null, items: [{ session: 'session-465' }] })
+  expect(await list({ query: 'worker 3', limit: 1, offset: 1 })).toMatchObject({ next_offset: 2, items: [{ session: 'session-30' }] })
+  expect(await list({ query: 'WORKER 351' })).toMatchObject({ items: [{ session: 'session-351' }] })
+  expect(await list({ query: 'work/465' })).toMatchObject({ items: [{ session: 'session-465' }] })
+  expect(h.controller.inspect).not.toHaveBeenCalled()
+})
+
+it('dispatches from fresh projected titles and never resolves a duplicate, missing or hidden worker by mistake', async () => {
+  await h.controller.create({ sessionId: 'human-1' })
+  const row = { sessionId: 'human-1', agentAvailable: true, running: false, projections: { values: { title: '取证校赛' } } }
+  const other = { ...row, sessionId: 'human-2', projectionValues: { title: '取证校赛' }, projections: undefined }
+  const message = (target: object) => h.runTool(h.runtime.masterId, 'orchestrator_worker_message', { ...target, text: 'test', wait_seconds: 0 })
+  h.controller.inspect.mockClear()
+  h.controller.list.mockResolvedValue({ items: [row, other] })
+  expect(await message({ title: '取证校赛' })).toMatchObject({ refused: expect.stringContaining('2 conversations') })
+  expect(await message({ session: 'not-listed' })).toMatchObject({ refused: expect.stringContaining('Unknown conversation') })
+  expect(h.deliveries).not.toHaveBeenCalled()
+  h.controller.list.mockResolvedValue({ items: [row] })
+  expect(await message({ title: '取证' })).toMatchObject({ session: row.sessionId, title: '取证校赛', delivered: true })
+  expect(h.controller.inspect).not.toHaveBeenCalled()
+})
+
+it('stops waiting for a stalled catalog on cancellation or timeout and can retry', async () => {
+  const tool = h.tools.get(h.runtime.masterId)!.get('orchestrator_worker_list')!
+  const scans: AbortSignal[] = []
+  const list = vi.fn((_request: unknown, signal: AbortSignal) => {
+    scans.push(signal)
+    return new Promise<never>(() => {}) // A host that ignores cancellation.
+  })
+  Object.assign(h.controller, { list })
+  const caller = new AbortController()
+  const pending = tool.execute({}, { signal: caller.signal })
+  caller.abort(new Error('caller cancelled'))
+  await expect(pending).rejects.toThrow('caller cancelled')
+  expect(scans[0]?.aborted).toBe(true)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const timed = expect(h.runTool(h.runtime.masterId, 'orchestrator_worker_list', {})).rejects.toThrow('timed out')
+    await vi.advanceTimersByTimeAsync(15_000)
+    await timed
+    expect(scans[1]?.aborted).toBe(true)
+  } finally { vi.useRealTimers() }
+  h.controller.list.mockResolvedValue({ items: [] })
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_worker_list', {})).toEqual({ items: [], total: 0, next_offset: null })
+})
+
 it('lets the Router conversation list other conversations and command one, returning its answer', async () => {
   await h.controller.create({ sessionId: 'human-1' })
   const worker = h.agents.get('human-1')!

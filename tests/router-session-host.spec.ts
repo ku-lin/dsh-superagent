@@ -116,7 +116,16 @@ it('summarizes from the archived events only, deterministically and without inve
   expect(summary).toContain('p1')
   expect(summary).toContain('修复 Router 溢出')
   const facts = archiveFacts(parseExport(exported.raw))
-  expect(facts).toBeTruthy()
+  expect(facts.unansweredCalls).toEqual([])
+})
+
+it('matches DSH v4 nested result ids without hiding outstanding work', () => {
+  const facts = archiveFacts([
+    event(0, 'tool/call', { name: 'read', callId: 'done' }),
+    event(1, 'tool/call', { name: 'read', callId: 'pending' }),
+    event(2, 'tool/result', { message: { toolCallId: 'done' } }),
+  ])
+  expect(facts.unansweredCalls).toEqual(['pending'])
 })
 
 it('rejects an archive line that is not a sequenced event rather than summarizing part of it', () => {

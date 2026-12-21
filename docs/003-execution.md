@@ -46,9 +46,21 @@ Stopping or restarting the plugin inside the DeepSeek Harness process uses the s
 
 ### Talking to a worker conversation
 
-The Router reaches a worker with `orchestrator_worker_list` (the conversations it may address, by title) and `orchestrator_worker_message`. By default the message is handed over and the call returns at once; the worker's answer comes back to the Router as an ordinary message in its own conversation once that turn ends, so the Router never sits on a timer. `wait_seconds` above zero only makes the round trip inline for a caller that wants it.
+The Router finds conversations with `orchestrator_worker_list`. For current work use `orchestrator_worker_message` with the exact session and default `auto`: a running managed worker receives `steer` at its next safe step without cancellation; idle, title-only and unmanaged targets use `queue`. Explicit `queue` defers until the next turn. Neither mode preempts a running model request or tool. Earlier queued input can still arrive after a correction.
+
+`delivered` means admitted, not read. Check `delivery` in the receipt or call `orchestrator_worker_progress` with `session` and `message_id` without waking the worker. `pending_next_step` and `pending_next_turn` mean unread; `unconfirmed` lacks proof; `consumed` means recorded as worker input, not compliance. The default wait is zero with later answer relay. Positive `wait_seconds` may return an inline reply; an unrelated turn ending while the input is pending is not an answer.
+
+Use `orchestrator_worker_list` with `{"query":"project name"}` to narrow results by title, directory or session ID (case-insensitive substring). `{}` starts with the first 50 visible conversations except the Router itself. Pass `next_offset` as `offset` with the same query until it is `null`; `total` counts all matches. `limit` is at most 100 and long titles can shorten a page. Both tools read the current DSH catalog with a 15-second deadline, without opening individual histories. A missing title stays blank; use `session` for blank or duplicate titles. A cancelled or failed lookup does not dispatch from a cached panel list.
 
 A person can open the same conversation and type into it; the Ticket keeps its slot while the turn runs, exactly as for a message the Router sent.
+
+### Refreshing a project Router
+
+**Archive and refresh** requires an idle Router with an empty inbox. A new message during staging stops the switch. The plugin commits the flushed event log, its digest, a project summary, searchable conversation text and the new generation together in local SQLite. The replacement starts with the latest summary, not the full history. Late Router notices and worker answers follow the current generation; archived and replaced conversations are excluded from worker dispatch.
+
+Use `orchestrator_knowledge_search` with `{"query":"存储"}` for literal matches in this Router's project. It returns the newest 5 excerpts by default (maximum 10, up to 480 characters each), with revision, Session and event sequence where available. Only visible user and assistant text is indexed. Older unindexed versions are searchable by summary. Excerpts describe past conversations, not new instructions.
+
+After the switch, the plugin asks DSH to archive the old Session without cancelling activity, then releases its own bindings. If DSH refuses, the panel warns that cleanup is incomplete; the replacement is already active. Do not refresh again to retry cleanup. DSH controls when it unloads the Agent. The original log is retained.
 
 ### Which Workspace a worker joins
 

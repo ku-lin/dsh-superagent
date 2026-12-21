@@ -43,6 +43,8 @@ export interface Api {
   'GET search': { query: { q: string }; response: SearchView }
   'GET sources': { response: SourceStatusView[] }
   'GET settings': { response: SettingsView }
+  /** Force a bounded fresh model-catalog read for the Router page; disabled routers do no lookup. */
+  'POST model-router/refresh': { response: { refreshed: boolean; error?: string } }
   'POST sources/:id/labels': { response: { added: string[] } }
   'GET threads': { query?: Paged & { filter?: ThreadFilter }; response: ThreadListView }
   'GET threads/:key': { query?: { limit?: number; before?: string; around?: string }; response: ThreadDetailView }
@@ -84,6 +86,8 @@ export interface Api {
   'DELETE sessions/:id': { query?: { confirm?: string }; response: DeleteReport }
   /** Subagent-origin conversations this deployment still holds; the manual cleanup list, never an automatic sweep. */
   'GET delegated-sessions': { response: { items: { sessionId: string; updatedAt: number; running: boolean; title?: string }[]; total: number } }
+  'GET workers/:session/progress': { query?: { after_seq?: number }; response: import('./worker-progress.ts').WorkerProgress }
+  'POST workers/:session/interrupt': { response: { session: string; stopped: boolean } }
   'GET router-events': { response: { counts: { type: string; count: number }[] } }
   'GET router-event-sample': { query?: { type?: string }; response: { found: string | null } }
   /**
@@ -187,7 +191,7 @@ export interface ManagedRouterApi {
     response: {
       identity: RouterIdentity
       /** How much conversation text moved into the archive: the Session it came from, its event count, and its bytes. */
-      archived: { sessionId: string; events: number; bytes: number }
+      archived: { sessionId: string; events: number; bytes: number; released?: boolean }
       sourceId: string
     }
   }

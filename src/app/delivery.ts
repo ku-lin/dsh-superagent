@@ -1,5 +1,6 @@
 /** Idempotent message delivery to DSH agents across Session restarts. */
 import type { Context } from '@deepseek-ai/cordis'
+import { suppressArchived } from './archive-admission.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -62,23 +63,39 @@ export class AgentDelivery {
     const id = messageId(requestId)
     return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
   }
+  /** Passive receipt. A claimed or removed inbox item is not proof of a committed user message. */
+  receipt(agent: Agent, id: string) {
+    if (this.seen.get(agent.session)?.ids.has(id)) return 'consumed'
+    if (agent.inbox.nextStep.some(message => message.id === id)) return 'pending_next_step'
+    if (agent.inbox.nextTurn.some(message => message.id === id)) return 'pending_next_turn'
+    return agent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === id) ? 'consumed' : 'unconfirmed'
+  }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
-  async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, signal: AbortSignal, authorize?: () => void,
+  async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | 'interrupt' | ((agent: Agent) => 'queue' | 'steer') | { inject: string } | { retarget: (agent: Agent) => void }, signal: AbortSignal, authorize?: () => void,
     accepted?: () => void): Promise<void> {
     signal.throwIfAborted()
+    if (suppressArchived(this.ctx, agent.id, 'delivery.before-history', requestId)) return
     const seen = await this.history(agent)
     signal.throwIfAborted()
     if (this.ctx.agents.get(agent.id) !== agent) throw new Error('Delivery target was disposed')
     authorize?.()
+    if (suppressArchived(this.ctx, agent.id, 'delivery.before-send', requestId)) return
     const id = messageId(requestId)
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
     if (!seen.ids.has(id) && !pending) {
-      const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
+      // Choose at admission, after async resolution/history: a turn may have started or ended meanwhile.
+      if (typeof mode === 'function') mode = mode(agent)
+      const source = typeof mode === 'object' && 'inject' in mode ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
-      if (typeof mode === 'object') { agent.inject(message); seen.ids.add(id) }
+      if (typeof mode === 'object' && 'inject' in mode) { agent.inject(message); seen.ids.add(id) }
       else if (mode === 'steer') agent.steer(message)
-      else agent.followup(message)
+      else {
+        // Only cancel after admission and deduplication. followup during abort wakes the next turn.
+        if (typeof mode === 'object') mode.retarget(agent)
+        if ((mode === 'interrupt' || typeof mode === 'object') && agent.status === 'running') agent.cancel({ kind: 'user' }, { keepInbox: true })
+        agent.followup(message)
+      }
     }
     accepted?.()
     await this.ctx.sessionPersistence.flush()

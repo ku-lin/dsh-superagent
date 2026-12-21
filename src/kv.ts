@@ -9,6 +9,7 @@ import type { Retry } from './sources/github.ts'
 import type { AuditEntry, RouterSwitch } from './app/control.ts'
 import type { FailureQuiet, FailureRecord } from './app/failures.ts'
 import type { PatrolState } from './app/patrol.ts'
+import type { RouterDecisionRecord, RouterFeedbackEntry, RouterOverrideRecord, RouterOwnership } from './app/model-router.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -52,11 +53,20 @@ export const KV = {
       sessionId?: string
       from?: number
       delivered?: true
+      replacedBy?: string
       /** Explicit role-card binding; absent preserves legacy workers. */
       roleCardId?: string
       roleCardVersion?: string
       roleCardGeneration?: number
     }>('direct-worker:') },
+  /** Optional model router: bounded decisions/feedback, per-Session overrides, and durable router ownership. */
+  modelRouter: {
+    decisions: record<RouterDecisionRecord[]>('model-router-decisions'),
+    feedback: record<RouterFeedbackEntry[]>('model-router-feedback'),
+    override: family<RouterOverrideRecord, [session: string]>('model-router-override:'),
+    owned: family<RouterOwnership, [session: string]>('model-router-owned:'),
+    manual: family<boolean, [session: string]>('model-router-manual:'),
+  },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

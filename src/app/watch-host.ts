@@ -163,19 +163,26 @@ export function lastCompletedTurn(events: readonly SessionEvent[], from = events
  * The last plain-text assistant reply bounded by this hand-off and a matching completed DSH turn.
  *
  * A plain assistant reply is not a result on its own. It counts only when all of this holds: the turn that carries it
- * began at or after the hand-off boundary (`from`), that turn ended with `reason.kind === 'completed'`, the reply is the
+ * began at or after `from` (or consumed the exact steered input after `from`), ended with `reason.kind === 'completed'`, the reply is the
  * turn's final `assistant/message`, it is not `interrupted`, it carries no tool-call block, and its text is non-empty.
  * `meaningfulWorkerAnswer` then rejects a reply that only announces future work. Everything else — a reply to a later
  * question, a turn that opened before the boundary, an interrupted turn, "I'll start now" — leaves completion unproven.
  * Unproven is *no evidence*, so the watchdog may ask for status; it must never read it as proof of a stall, which is why
  * a run that stays here is retired rather than re-announced when a new deployment takes over.
  */
-export function completedWorkerTurn(events: readonly SessionEvent[], from: number): CompletedWorkerTurn | undefined {
+export function completedWorkerTurn(events: readonly SessionEvent[], from: number, dispatched?: string): CompletedWorkerTurn | undefined {
   if (!Number.isSafeInteger(from) || from < 0 || from > events.length) throw new Error('The session snapshot cannot prove the hand-off boundary')
   let start = events.length - 1
-  while (start >= from && events[start]!.type !== 'turn/start') start--
-  const opened = start >= from ? events[start] : undefined
+  const floor = dispatched ? 0 : from
+  while (start >= floor && events[start]!.type !== 'turn/start') start--
+  const opened = start >= floor ? events[start] : undefined
   if (opened?.type !== 'turn/start' || opened.seq !== start || !Number.isSafeInteger(opened.data.turn) || opened.data.turn < 0) return undefined
+  // A next-step hand-off joins an open turn. Never attribute an unrelated turn to an unread message.
+  if (dispatched) {
+    const index = events.findLastIndex(event => event.type === 'user/message' && event.data.id === dispatched)
+    if (index < from || index <= start) return undefined
+    from = index
+  }
   const turn = opened.data.turn
   const first = Math.max(from, events.length - TAIL_EVENTS)
   const tail = events.slice(first)
@@ -215,13 +222,13 @@ function tailOf(agent: Agent, run: WatchRun): { lastActivity?: number; answer: s
   }
   const last = tail.at(-1)
   const lastActivity = typeof last?.time === 'number' && Number.isFinite(last.time) ? last.time : undefined
-  const completed = completedWorkerTurn(events, run.from)
+  const completed = completedWorkerTurn(events, run.from, run.expectsAnswer ? run.messageId : undefined)
   return { ...lastActivity === undefined ? {} : { lastActivity }, answer: completed?.answer ?? '',
     ...completed === undefined ? {} : { turn: completed.turn }, turnCompleted: completed !== undefined }
 }
 
 /** A failed read is unknown, not an idle worker. An absent optional jobs service means there are no shell jobs. */
-function backgroundOf(ctx: Context, agent: Agent): boolean {
+export function backgroundOf(ctx: Context, agent: Agent): boolean {
   // jobs is optional: a Cordis service property throws when this plugin did not inject it.
   const jobs = (typeof ctx.get === 'function' ? ctx.get('jobs') : (ctx as unknown as { jobs?: unknown }).jobs) as
     { list(caller: string): readonly { status?: string }[] } | undefined

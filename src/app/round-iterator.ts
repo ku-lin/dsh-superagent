@@ -23,6 +23,7 @@ import {
 
 /** One key per run. The run id is stored inside the state as well, so a scan needs no decoding. */
 export const roundIteratorKey = family<IteratorState, [runId: string]>('round-iterator:')
+export const roundOwner = family<string, [runId: string]>('round-owner:')
 
 export interface RoundHost {
   /** Durable, idempotent delivery of one directive to the Router conversation as an ordinary next turn. */
@@ -94,7 +95,7 @@ export class RoundIteratorRun {
     if (directive === undefined) return undefined
     const round = run.rounds.find(item => item.id === roundId)
     const requestId = `round-intervene:${this.runId}:${roundId}:${round?.attempts ?? 0}:${reason}`
-    this.host.notifyRouter?.(requestId, directive)
+    this.host.notifyRouter?.(requestId, `Run ${this.runId}, round ${roundId}. ${directive}`)
     return { requestId, text: directive, runId: this.runId, round: roundId }
   }
 
@@ -132,6 +133,16 @@ export class RoundIteratorRun {
   resume(): { state: IteratorState; round: IteratorState['rounds'][number] } {
     return this.mutate(state => resumeRound(state, this.iso()))
   }
+  /** A replacement is another attempt of the same round, never a fresh retry budget. */
+  replace(roundId: string, oldSession: string, nextSession: string) {
+    return this.mutate(state => {
+      const round = state.rounds.find(item => item.id === roundId)
+      if (!round || round.session !== oldSession) throw new RoundIteratorError('Round binding changed')
+      const ended = round.phase === 'active' ? observeSessionEnd(state, roundId, oldSession, this.iso()).state : state
+      const resumed = resumeRound(ended, this.iso())
+      return { state: bindSession(resumed.state, roundId, nextSession, this.iso()) }
+    })
+  }
 
   /** End the run at the current round: the honest outcome when no further attempt is wanted. */
   block(reason: string): { state: IteratorState; round: IteratorState['rounds'][number] } {
@@ -156,13 +167,35 @@ export function listRuns(store: Pick<Store, 'get' | 'keys'>): { runs: IteratorSt
  * worker whose answer the Router already handles), not that the round passed.
  */
 export function sessionCompleted(store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>, host: RoundHost,
-  sessionId: string): RoundNotice[] {
+  sessionId: string, review = false): RoundNotice[] {
   const notices: RoundNotice[] = []
   for (const run of listRuns(store).runs) {
     const bound = run.rounds.find(round => round.phase === 'active' && round.session === sessionId)
     if (bound === undefined) continue
+    // A result is ready to judge, not a failed attempt. Even the final attempt must get its evidence review.
+    if (review && store.get(roundOwner(run.runId))) {
+      const requestId = `round-review:${run.runId}:${bound.id}:${bound.attempts}`
+      const text = `Worker ${sessionId} returned. Judge run ${run.runId}, round ${bound.id} via orchestrator_round now. Check evidence for ${bound.acceptance.map(c => c.id).join(', ')}. Advance only on pass; otherwise correct unmet items within budget.`
+      host.notifyRouter?.(requestId, text)
+      notices.push({ requestId, text, runId: run.runId, round: bound.id })
+      continue
+    }
     try { const result = new RoundIteratorRun(store, run.runId, host).sessionEnded(bound.id, sessionId); if (result.notice) notices.push(result.notice) }
     catch { /* A concurrent writer owns this revision; its own pass will see the completion. */ }
   }
   return notices
+}
+
+export function openRounds(store: Pick<Store, 'get' | 'keys'>, project: string) {
+  return listRuns(store).runs.filter(run => store.get(roundOwner(run.runId)) === project).flatMap(run => {
+    const round = run.rounds.find(item => item.phase !== 'passed')
+    return round ? [{ run: run.runId, goal: run.goal.slice(0, 120), round: round.id, phase: round.phase,
+      ...(round.session && { session: round.session }), attempts: round.attempts, limit: round.maxAttempts, unmet: round.unmet }] : []
+  }).sort((a, b) => Number(a.phase === 'blocked') - Number(b.phase === 'blocked'))
+}
+
+export function roundHandoff(store: Pick<Store, 'get' | 'keys'>, project: string): string {
+  const rows = openRounds(store, project)
+  return rows.length ? `Unfinished iterations (${rows.length}; recheck orchestrator_round status):\n${rows.slice(0, 4)
+    .map(r => `${r.run} ${r.round} ${r.phase} ${r.attempts}/${r.limit} ${r.session ?? ''} ${r.goal}`).join('\n').slice(0, 900)}` : ''
 }

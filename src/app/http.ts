@@ -7,7 +7,7 @@ import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ManagedRouterApi, type R
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/types'
 import { latestAssignment, liveTicket } from '../core/index.ts'
-import type { RouterSessionRow } from './router-sessions.ts'
+import { sessionTitle, type RouterSessionRow } from './router-sessions.ts'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
@@ -42,6 +42,7 @@ import type { RouterRefreshOutcome } from './router-session-host.ts'
 import { RouterRefreshRefused } from './router-session-host.ts'
 
 export interface HttpHost {
+  workerProgress?(session: string, afterSeq?: number): Promise<import('./worker-progress.ts').WorkerProgress>
   readonly store: Store
   /** The read-only environment report: what this machine can run, and what it cannot, with why. */
   environment(): Promise<import('./environment.ts').EnvironmentView>
@@ -89,12 +90,13 @@ export interface HttpHost {
     get?(id: string): { id: string; identifier: string; title: string; status: string; origin: string
       updatedAt: string; projectId?: string; sessionId?: string } | undefined
   }
-  /** Deliver a message into a conversation through the Router's own queued path. */
-  readonly sendToSession?: (sessionId: string, text: string) => Promise<void>
+  readonly sendToSession?: (sessionId: string, text: string, mode: import('./task-routes.ts').MessageMode) => Promise<void>
   /** The current round iterator run's rounds, in order, each with the Session it bound to. */
   readonly roundOrder?: () => readonly RoundRef[] | undefined
   /** The Router's own task rows, so a published Session the host catalog omits is still named here. */
   readonly routerTasks?: { read(): readonly { sessionId?: string; title: string; updatedAt: string }[] }
+  /** Optional model router: the 路由 settings page reads its catalog snapshot and recent decisions. */
+  readonly modelRouter?: { panel(): import('./model-router.ts').ModelRouterPanel; refresh(): Promise<unknown>; enabled(): boolean }
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -119,6 +121,7 @@ export interface HttpHost {
    * the three managed routes answer that the feature is absent instead of throwing during registration.
    */
   readonly managed?: ManagedRouters
+  inactiveSessions?(): ReadonlySet<string>
   /** The loop guard watching the current Router conversation: read-only `snapshot` for the panel's status rows. */
   readonly loopGuard?: Pick<import('./loop-guard.ts').LoopGuard, 'snapshot' | 'exhausted'>
 }
@@ -325,7 +328,7 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
 const count = z.coerce.number().int().nonnegative()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
-const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'watch']), SourceBlock])
+const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'watch', 'router']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 /**
  * A failure report from an external process. Every field the alert is built from is required except the ones a
@@ -356,7 +359,14 @@ function routes(runtime: HttpHost): Routes {
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem, runtime.sourceless()),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
-    'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
+    'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir,
+      runtime.modelRouter?.panel()),
+    'POST model-router/refresh': async () => {
+      const router = runtime.modelRouter
+      if (!router || !router.enabled()) return { refreshed: false }
+      try { await router.refresh(); return { refreshed: true } }
+      catch (error) { return { refreshed: false, error: error instanceof Error ? error.message : String(error) } }
+    },
     'POST sources/:id/labels': ({ params }) => runtime.settings.refreshLabels(params.id),
     'GET threads': ({ query }) => {
       const { filter, offset, limit } = ThreadsQuery.parse(query)
@@ -416,13 +426,14 @@ function routes(runtime: HttpHost): Routes {
       if (!target.ok) throw new RouteError(409, 'This task has no conversation to message yet')
       if (runtime.sendToSession === undefined) throw new RouteError(503, 'This host cannot deliver a message')
       try {
-        await runtime.sendToSession(target.sessionId, parsed.text)
+        if (parsed.sessionId !== undefined && parsed.sessionId !== target.sessionId) throw new Error('Task conversation changed; reopen the task')
+        await runtime.sendToSession(target.sessionId, parsed.text, parsed.mode ?? 'queue')
       } catch (error) {
         // A task can name a conversation this host cannot resolve (a Session from another machine, or one this fresh
         // process never opened). That is a conflict about state, not a server fault, so say so instead of a 500.
         throw new RouteError(409, `Cannot deliver to that conversation: ${error instanceof Error ? error.message : String(error)}`)
       }
-      return { id: params.id, sessionId: target.sessionId, delivery: 'queued' as const }
+      return { id: params.id, sessionId: target.sessionId, delivery: !parsed.mode || parsed.mode === 'queue' ? 'queued' as const : parsed.mode }
     },
     /**
      * The managed Routers this host binds, each with the Project it is bound to and the Session that is its current
@@ -477,7 +488,12 @@ function routes(runtime: HttpHost): Routes {
       runtime.stream.publish('router')
       return { identity: outcome.identity, archived: outcome.archived, sourceId: outcome.source.sourceId }
     },
-    /** The ordered log of failures a fixed code path recorded; newest last, capped by `FAILURE_LIMIT`. */
+    'POST workers/:session/interrupt': ({ params }) => runtime.control.interruptWorker(params.session, 'panel'),
+    'GET workers/:session/progress': ({ params, query }) => {
+      if (!runtime.workerProgress) throw new RouteError(503, 'Progress observer unavailable')
+      const { after_seq } = z.object({ after_seq: z.coerce.number().int().min(-1).default(-1) }).parse(query)
+      return runtime.workerProgress(params.session, after_seq)
+    },
     'GET worker/failures': ({ query }) => failureList(runtime, query),
     /**
      * Report a failure from outside this process. The route is same-origin fenced like every other write, and it is
@@ -553,11 +569,11 @@ function routes(runtime: HttpHost): Routes {
           agentAvailable: false, running: false, blank: false, title: task.title,
           listedBy: 'router-tasks' } as never)
       }
-      const shown = [...known.values()].map(session => {
+      const inactive = runtime.inactiveSessions?.()
+      const shown = [...known.values()].filter(session => !inactive?.has(session.sessionId)).map(session => {
         const lease = leases.get(session.sessionId)
         // The host list may carry the title itself or as a `title` projection value; the panel shows the title, never the id.
-        const titled = session as typeof session & { title?: string; projectionValues?: { title?: string } }
-        const title = titled.title ?? titled.projectionValues?.title
+        const title = sessionTitle(session)
         return { ...session, ...(title ? { title } : {}), leased: !!lease,
           borrowable: session.agentAvailable && !session.running && session.origin !== 'subagent'
             && session.sessionId !== runtime.masterId && !session.sessionId.startsWith('worker-')
@@ -583,8 +599,7 @@ function routes(runtime: HttpHost): Routes {
       const owned = await Promise.all(sessions.filter(session => session.origin === 'subagent')
         .map(async session => await runtime.control.sessionKind(session.sessionId) === 'delegated' ? session : undefined))
       const items = owned.filter((session): session is NonNullable<typeof session> => session !== undefined).map(session => {
-        const titled = session as typeof session & { title?: string; projectionValues?: { title?: string } }
-        const title = titled.title ?? titled.projectionValues?.title
+        const title = sessionTitle(session)
         return { sessionId: session.sessionId, updatedAt: session.updatedAt, running: session.running,
           ...title ? { title } : {} }
       }).sort((a, b) => b.updatedAt - a.updatedAt)

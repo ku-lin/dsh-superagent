@@ -60,6 +60,21 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
     'settings/executor'])
 })
 
+it('saves router changes through its independent revisioned block and discards drafts', async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(zh['settingsGroup.router'])
+  expect(document.querySelector('.dt-model-router')).not.toBeNull()
+  await type(document.querySelector<HTMLInputElement>('input[type="range"]')!, '90')
+  expect(all('.dt-savebar')).toHaveLength(1)
+  await click(zh.discard)
+  expect(all('.dt-savebar')).toHaveLength(0)
+  await type(document.querySelector<HTMLInputElement>('input[type="range"]')!, '10')
+  await click(zh.save)
+  expect(server.requests.filter(request => request.method === 'PUT').at(-1)?.path).toBe('settings/router')
+  expect(all('.dt-savebar')).toHaveLength(0)
+})
+
 it('loads configuration history on demand with localized changes, Source field labels and notified Tickets', async () => {
   server.history = { current: 3, policyVersion: 'abcdef1234567890', items: [{ revision: 3, savedAt: '2026-09-22T00:00:00Z',
     source: 'sync', policyVersion: 'abcdef1234567890', policyChanged: true, notified: [{ id: 't1', title: '修复回归' }], block: 'policy',
@@ -128,7 +143,7 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '提示词', '部署'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '智能路由', '提示词', '部署'])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
     await click(find(tab, '[role="tab"]'))
