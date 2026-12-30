@@ -39,6 +39,26 @@ export interface WatchObservation {
   turnCompleted?: boolean
   /** The proven completed turn ordinal, required to send a deduplicated completion copy. */
   turn?: number
+  /**
+   * A turn of this hand-off closed without completing, with whatever it left on the conversation.
+   *
+   * This is the other half of the completion evidence: a turn that ends aborted, blocked or over its token ceiling can
+   * never produce a completion copy, so without it the Router is left waiting for an answer that will not come and the
+   * run is never retired. Observing it sends the Router one message and retires the hand-off; it never resumes the
+   * worker, which is what the host's terminal hold is for.
+   */
+  abandoned?: AbandonedWorkerTurn
+}
+/** What a host proves about a turn that closed without completing, as read from the committed session log. */
+export interface AbandonedWorkerTurn {
+  /** The DSH turn ordinal that closed with a reason other than `completed`. */
+  turn: number
+  /** Its final plain assistant text, empty when the turn died before writing one. */
+  answer: string
+  /** The end reason exactly as the log recorded it. */
+  reason: string
+  /** Whether the conversation has already opened a later turn, so this hand-off is past its own. */
+  superseded: boolean
 }
 export interface WatchHost {
   store: Pick<Store, 'get' | 'set' | 'keys' | 'atomic'>
@@ -49,6 +69,12 @@ export interface WatchHost {
   notify(run: WatchRun, id: string, text: string): void
   /** Record an evidenced ordinary worker completion, regardless of whether its separate Router copy is enabled. */
   complete?(run: WatchRun, turn: number, report: string): void
+  /**
+   * Hand the Router the outcome of a turn that ended without completing: its partial report, or the plain fact that the
+   * hand-off ended with nothing to report. `announced` is whether this deployment witnessed the ending, so a restart
+   * inherits old abandoned runs without re-announcing them.
+   */
+  abandon?(run: WatchRun, evidence: AbandonedWorkerTurn, announced: boolean): void
   /** Synchronously persist terminal assignment failure in the current transaction. */
   fail?(run: WatchRun, reason: string): void
   stopped(): boolean
@@ -151,14 +177,20 @@ export class WorkerWatchdog {
     })
   }
 
-  /** Retire a hand-off whose completed answer was already returned inline by its dispatch tool. */
-  complete(id: string): void {
+  /** Recheck at delivery time: an operator may have retired this run during an async lookup. */
+  active(id: string): boolean {
+    const record = this.host.store.get(records(id))
+    return !!record && !terminal(record.state)
+  }
+
+  /** Retire a hand-off after an inline answer or an explicit operator action. */
+  complete(id: string, reason = 'Completed answer returned inline to the dispatching Router'): void {
     this.host.store.atomic(() => {
       const record = this.host.store.get(records(id))
       if (!record || terminal(record.state)) return
       delete record.pending
       delete record.awaitingAnswer
-      this.transition(record, 'completed', 'Completed answer returned inline to the dispatching Router')
+      this.transition(record, 'completed', reason)
       this.host.store.set(records(id), record)
     })
   }
@@ -183,6 +215,31 @@ export class WorkerWatchdog {
     }
     if (turn <= record.run.baselineTurn) return
     this.host.complete?.(record.run, turn, observation.answer!.trim())
+  }
+  /**
+   * Retire a hand-off whose turn ended without completing, after handing its outcome to the Router once.
+   *
+   * Three gates keep this from becoming a new source of noise. Only a non-ticket run speaks: a ticket's Assignment
+   * report is the executor's own authority, and its failures already travel that way. A hand-off that expects no answer
+   * is retired quietly, because nobody is waiting to be told. And the turn must be newer than the hand-off's baseline,
+   * exactly like a completion copy — a record that inherits an abandoned turn from an earlier deployment closes it
+   * instead of re-announcing it. Retiring is the point: the terminal hold keeps such a conversation blind, so the only
+   * thing a live record could still do here is outlive its own hand-off.
+   */
+  private abandon(record: WatchRecord, evidence: AbandonedWorkerTurn): void {
+    delete record.pending
+    delete record.awaitingAnswer
+    delete record.idleAfterSendMs
+    delete record.idleAwaiting
+    delete record.announcedIdleAt
+    delete record.alert
+    const speakable = record.run.baselineTurn !== undefined && evidence.turn > record.run.baselineTurn
+      && record.run.ticketId === undefined && record.run.expectsAnswer !== false
+    if (speakable) this.host.abandon?.(record.run, evidence, !record.historical)
+    if (record.run.baselineTurn === undefined) record.run.baselineTurn = evidence.turn
+    this.transition(record, 'completed', speakable
+      ? `Worker turn ${evidence.turn} ended (${evidence.reason}) without completing; its outcome was handed to the Router`
+      : `Worker turn ${evidence.turn} ended (${evidence.reason}) before this hand-off could report it`)
   }
 
   /** Start periodic passes once; the interval is re-read before each pass, so a settings change applies without a restart. */
@@ -279,9 +336,14 @@ export class WorkerWatchdog {
         const inFlight = record.pending !== undefined || record.awaitingAnswer === true
         const closed = observation.state === 'idle' && (observation.reported
           || (!record.run.ticketId && this.evidencedCompletion(observation)))
-        if (record.historical && !inFlight && !closed) return
+        // A turn that closed incomplete outranks every other reading of this pass, because it asks for nothing: no
+        // probe, no resume, no alert — only the one message its Router would otherwise wait forever for. A completed
+        // turn still wins, since a later turn that answered is a better report than an abandoned one.
+        const abandoned = observation.abandoned
+        if (record.historical && !inFlight && !closed && abandoned === undefined) return
+        if (abandoned !== undefined && !closed) this.abandon(record, abandoned)
         // An answer cannot close a live turn, a queued hand-off or background work.
-        if (observation.state === 'running' || observation.activeBackground) {
+        else if (observation.state === 'running' || observation.activeBackground) {
           // A busy worker is left alone whatever messages are outstanding: it may be reading the last one right now.
           delete record.idleSince
           delete record.missingSince

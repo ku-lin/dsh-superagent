@@ -34,19 +34,24 @@ import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
+import { DirectDispatch } from './direct-dispatch.ts'
 import { FailureLog } from './failures.ts'
 import { TurnRecovery, recoveryRunOf } from './turn-recovery.ts'
+import { RouterChat, spokeByHuman } from './router-chat.ts'
 import { StreamHub, type StreamTopic } from './stream.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, registerLockWaitHttp, registerStream, type HttpHost } from './http.ts'
 import { ProjectKnowledge } from './project-knowledge.ts'
+import { ProgressObserver } from './worker-progress.ts'
 import { RouterRegistry } from './router-registry.ts'
 import { RouterSessionHost, refreshRouterSession, type RouterSessionIo } from './router-session-host.ts'
 import { TaskboardReader, taskboardDatabase } from './tasks.ts'
 import { RouterTasks, TaskBoard } from './router-tasks.ts'
-import { gateWorkspace, type ModuleLayerService } from './module-gate.ts'
+import { gateWithAutoMount, type ModuleLayerService } from './module-gate.ts'
 import { probeEnvironment, type EnvironmentView } from './environment.ts'
-import { roundIteratorKey } from './round-iterator.ts'
+import { roundIteratorKey, roundHandoff } from './round-iterator.ts'
+import { manageWorker } from './worker-lifecycle.ts'
+import { scanRestart } from './restart-scan.ts'
 import { Control, routerStopped, sessionRoot } from './control.ts'
 import { acquireStateLock, describeLock, lockPath, type LockAttempt, type LockPolicy, type LockRefusal } from './state-lock.ts'
 import { selectRouterSessions, sessionTitle } from './router-sessions.ts'
@@ -58,13 +63,15 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Patrol, PATROL_DEFAULTS } from './patrol.ts'
-import { lastCompletedTurn, probeAgent, reportedAssignment, watchOptions, watchedRun, type Probed } from './watch-host.ts'
-import { WorkerWatchdog } from './worker-watchdog.ts'
+import { abandonedEvidenceOf, lastCompletedTurn, probeAgent, reportedAssignment, watchOptions, watchedRun, type Probed } from './watch-host.ts'
+import { WorkerWatchdog, type AbandonedWorkerTurn } from './worker-watchdog.ts'
 import { LoopGuard } from './loop-guard.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import { ModelRouter } from './model-router.ts'
+import { isArchived } from './archive-admission.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -144,6 +151,15 @@ const ROUTER_TITLE = 'Router（常驻）'
 /** Why nothing that needs the database can answer while another process holds the state directory. */
 const lockWaitError = (directory: string): Error =>
   new Error(`dsh-superagent is waiting for the state directory lock ${lockPath(directory)}; another process holds it`)
+/**
+ * Spreads the one piece of evidence a held probe still carries.
+ *
+ * When the host's terminal hold makes `observe` answer `unknown`, the watchdog stops acting on the run so no resume is
+ * ever sent. A turn that already closed is different: it will never answer again, so its report still has to reach the
+ * Router. Carrying it through the held answer keeps the hold's purpose without losing the hand-off's outcome.
+ */
+const carried = (evidence: AbandonedWorkerTurn | undefined) =>
+  evidence === undefined ? {} : { abandoned: evidence }
 /** The holder's trace as a log line: a lock directory's last refresh is all another process can see of its holder. */
 function holderText(refusal: LockRefusal): string {
   const { holder } = refusal
@@ -258,8 +274,22 @@ export class Runtime extends Service implements SourceHost {
   readonly tasks: TaskBoard
   /** The Router's own task board; absent only while another process holds the state directory. */
   readonly routerTasks?: RouterTasks
+  /** Optional intelligent model router; absent only while another process holds the state directory. */
+  readonly modelRouter?: ModelRouter
   /** The panel's live channel: every change a person can see is announced here instead of being polled for. */
   readonly stream = new StreamHub()
+  private readonly chat!: RouterChat
+  private readonly progress = new ProgressObserver({
+    visible: async id => (await this.dshSessionList()).some(item => item.sessionId === id) && !this.inactiveSessions().has(id),
+    live: id => {
+      const agent = this.ctx.agents.get(id as SessionId)
+      const jobs = this.ctx.get('jobs') as { list(caller: string): readonly { status?: string }[] } | undefined
+      return agent && { status: agent.status, events: () => agent.session.snapshotEvents(),
+        queued: agent.inbox.nextTurn.length + agent.inbox.nextStep.length,
+        background: jobs?.list(id).some(job => job.status === 'running' || job.status === 'stopping') ?? false }
+    },
+    stored: async id => (await this.ctx.sessionController.inspect(id as SessionId)).events,
+  })
   /**
    * The bounded log of failures a fixed code path recorded, and the one place a failure becomes a Router message.
    * Set once the database is open; a host waiting for another process's lock has no log to write.
@@ -285,11 +315,14 @@ export class Runtime extends Service implements SourceHost {
    */
   roundOrder(): readonly { readonly id: string; readonly session?: string }[] | undefined {
     if (!this.store) return undefined
-    let best: { revision: number; rounds: readonly { id: string; session?: string }[] } | undefined
+    let best: { score: string; rounds: readonly { id: string; session?: string }[] } | undefined
     for (const key of this.store.keys(roundIteratorKey)) {
-      const state = this.store.get(key) as { revision?: number; rounds?: readonly { id: string; session?: string }[] } | undefined
+      const state = this.store.get(key)
       if (state?.rounds === undefined) continue
-      if (best === undefined || (state.revision ?? 0) > best.revision) best = { revision: state.revision ?? 0, rounds: state.rounds }
+      const current = state.rounds.find(r => r.phase !== 'passed')
+      const rank = !current ? 0 : current.phase === 'blocked' ? 1 : current.phase === 'pending' ? 2 : 3
+      const score = `${rank}:${state.rounds.map(r => r.updatedAt).sort().at(-1) ?? ''}:${String(state.revision).padStart(10, '0')}`
+      if (best === undefined || score > best.score) best = { score, rounds: state.rounds }
     }
     return best?.rounds.map(round => ({ id: round.id, ...round.session === undefined ? {} : { session: round.session } }))
   }
@@ -319,6 +352,7 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps!: SourceContextDeps
   private readonly toolHost!: MainToolsHost & ExecutorToolsHost
+  private restartScan?: Promise<unknown>
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   /**
@@ -365,10 +399,11 @@ export class Runtime extends Service implements SourceHost {
       // The Router's own task board shares the Store's transaction boundary and announces every committed change.
       // Its rows are reconciled against the conversations they are bound to: a row's status is what the conversation is
       // doing now, never "a worker was created for this once". A host that cannot answer says so rather than guessing.
+      this.chat = new RouterChat(store, this.stream)
       const routerTasks = this.routerTasks = new RouterTasks(store, () => { this.stream.publish('tasks') }, sessionId => {
         try {
           const agent = ctx.agents.get(sessionId as SessionId)
-          if (agent === undefined) return 'missing'
+          if (agent === undefined) return 'unknown' // A cold Session is not evidence of completion.
           return agent.status === 'running' ? 'running' : 'idle'
         } catch { return 'unknown' }
       })
@@ -384,7 +419,8 @@ export class Runtime extends Service implements SourceHost {
         ? environmentOf({ deployment: setup.configured() ? setup.deployment : undefined, sources: this.sources, settings: store.settings() })
         : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
-      const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
+      const parallelDispatch = machine.parallelDispatch !== false
+      const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu, parallelDispatch)
       // The router's own conversation must be a DSH-catalogued Session, or the workspace cannot open it: `session-<uuid>`.
       // An installation from before this rule keeps its stored id only when it already has that form; otherwise it gets a new one.
       const stored = store.get(KV.runtime.masterId)
@@ -394,6 +430,7 @@ export class Runtime extends Service implements SourceHost {
       // The Session boundary behind an archive-before-refresh. Built here, after the identity it reads is known, and
       // before any route can ask it for one: a refresh that ran earlier would have no Router conversation to archive.
       const routerHost = this.routerHost = new RouterSessionHost({
+        handoff: projectId => `${roundHandoff(store, projectId)}\n${routerTasks.handoff(projectId)}`,
         sessions: {
           resolveAgent: async sessionId => {
             const resolved = await ctx.sessionController.resolveAgent(sessionId as SessionId)
@@ -405,6 +442,11 @@ export class Runtime extends Service implements SourceHost {
           create: async request => await ctx.sessionController.create({ sessionId: request.sessionId as SessionId,
             workspaceId: request.workspaceId as never, agentPreset: request.agentPreset }),
         } satisfies RouterSessionIo,
+        retire: async sessionId => {
+          await ctx.workspaceRegistry.archiveSession(sessionId as SessionId)
+          runtime.sessions.releaseArchivedRouter(sessionId)
+          runtime.progress.forget(sessionId)
+        },
         // DSH's own durability entry point: THE flush (the checkpoint policy uses it too), never a raw `session/flush`.
         flush: session => ctx.sessions.flush(session as never),
         persistence: { flush: () => ctx.sessionPersistence.flush(),
@@ -447,34 +489,50 @@ export class Runtime extends Service implements SourceHost {
           if (state === 'absent') ctx.logger.info('dsh-superagent module gate: moduleLayer service is not registered on this host; launches pass unchecked (fail-open)')
           else ctx.logger.info('dsh-superagent module gate: moduleLayer service found; workspace gates are enforced')
         }
-        const verdict = await gateWorkspace(service, workspaceId)
+        const verdict = await gateWithAutoMount(service, workspaceId, {
+          timeoutMs: 10_000,
+          log: (message) => ctx.logger.info(message),
+        })
         if (verdict.refused) ctx.logger.info('dsh-superagent module gate refused %s: %s', workspaceId ?? '(no workspace)', verdict.reason)
         return verdict
       }
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+      // Optional intelligent model router. It reads the host's configured catalog by default and a live `/v1/models`
+      // endpoint only when the deployment names one; disabling it performs no lookup and changes no request.
+      const modelRouter = this.modelRouter = new ModelRouter({ context: ctx, store, lifetime: this.lifetime,
+        settings: () => store.settings().router,
+        catalog: () => ctx.sessionController.modelCatalog(),
+        roleDefaults: () => [store.settings().eval.model, store.settings().executor.model].filter((value): value is { provider: string; model: string } => value !== null) })
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'),
+        modelRouter, parallelDispatch,
         // Resolve at delivery time: a committed refresh changes the master without rebuilding Sessions.
         get masterId() { return runtime.masterId },
+        routerSuccessor: id => routers.successorOf(id)?.sessionId,
         lifetime: this.lifetime,
         closing: () => this.closing(), routerStopped: () => routerStopped(store),
+        relayRetry: id => this.chat.retrying(id),
         // A managed (project) Router is decorated like the master one, but its authority comes from the registry rather
         // than from the startup-captured id: a refresh replaces the Session, and the old one must lose its tools.
         managedRouter: sessionId => {
-          const bound = routers.list().find(identity => identity.sessionId === sessionId)
-          return bound === undefined ? undefined : { projectId: bound.projectId, summary: knowledge.snapshot(bound.projectId).summary }
+          const projectId = routers.projectFor(sessionId)
+          return projectId === undefined ? undefined : { projectId, summary: knowledge.snapshot(projectId).summary }
         },
         // Rechecked at execution time: a committed refresh makes the superseded Session's generation stale, and this is
         // what stops it from acting on the project afterwards.
-        managedRouterAllowed: sessionId => routers.list().some(identity => identity.sessionId === sessionId),
+        managedRouterAllowed: sessionId => !routers.isRetired(sessionId),
         environment,
         routerTasks,
         moduleGate,
         // Configured, or beside the state directory and outside the project's checkout: the Router talks about the
         // deployment, so its conversation is not one of the deployment's own source-tree conversations.
         routerDirectory: () => machine.routerDir,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : [...mainTools(this.toolHost, agent), ...roundTools(store, agent)] })
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : [...mainTools(this.toolHost, agent), ...roundTools(store, agent, {
+          project: () => routers.projectFor(agent.id),
+          owns: id => routerTasks.ownsSession(routers.projectFor(agent.id), id),
+          changed: () => this.stream.publish('tasks'),
+        })] })
       // The failure log exists before the executor, which records into it, and pushes each record to every open panel.
       const stream = this.stream
       this.failures = new FailureLog({ store, routerMessage: (id, text, routerId) => { sessions.routerMessage(id, text, routerId) },
@@ -486,12 +544,13 @@ export class Runtime extends Service implements SourceHost {
             return { key: sessionId, role: 'router', routerId: runtime.masterId }
           const ticket = store.tickets.open().find(item => executionSessionId(item) === sessionId)
           if (ticket) return { key: ticket.assignments.at(-1)?.id ?? ticket.id, role: 'ticket' }
-          const runs = runtime.watchdog?.list().filter(item => item.run.sessionId === sessionId).map(item => item.run) ?? []
-          const events = ctx.agents.get(sessionId as SessionId)?.session.snapshotEvents() ?? []
-          const watched = recoveryRunOf(runs, events)
-          const task = routerTasks.read().find(item => item.source === 'worker' && item.sessionId === sessionId)
-          if (!watched && (!task || runs.length > 0)) return undefined
-          return { key: watched?.id ?? task!.id, role: 'worker', routerId: watched?.routerId ?? runtime.masterId }
+          const runs = store.watchRunsForSession(sessionId)
+          if (runs.length) {
+            const watched = recoveryRunOf(runs, ctx.agents.get(sessionId as SessionId)?.session.snapshotEvents() ?? [])
+            return watched && { key: watched.id, role: 'worker', routerId: watched.routerId ?? runtime.masterId }
+          }
+          const task = routerTasks.workerFor(sessionId)
+          return task && { key: task.id, role: 'worker', routerId: runtime.masterId }
         },
         blocked: target => this.paused() || target.role !== 'ticket' && routerStopped(store), closing: () => this.closing(),
         failed: (sessionId, target, detail, eventId) => {
@@ -499,7 +558,10 @@ export class Runtime extends Service implements SourceHost {
             this.failures.record({ kind: 'turn-error', source: 'session', sessionId, detail, dedupeKey: eventId,
               notifyRouter: target.role === 'worker' || sessionId !== runtime.masterId,
               ...target.routerId === undefined ? {} : { routerId: target.routerId } })
-            if (target.role === 'worker') routerTasks.touchSession(sessionId, 'blocked')
+            if (target.role === 'worker') {
+              routerTasks.touchSession(sessionId, 'blocked')
+              sessionCompleted(store, { notifyRouter: (id, message) => sessions.routerMessage(id, message, target.routerId) }, sessionId)
+            }
           })
         } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
@@ -572,16 +634,20 @@ export class Runtime extends Service implements SourceHost {
           // recovery budget on it; a newly started turn clears this hold through the native session event.
           const live = ctx.agents.get(run.sessionId as SessionId)
           if (live) this.turnRecovery.restore(run.sessionId, live.session.snapshotEvents())
-          if (live && this.turnRecovery.terminal(run.sessionId)) return { state: 'unknown' }
+          // The hold is about intervention, not about silence: an abandoned turn is read from the same committed log
+          // the hold was taken from, so the Router still hears about a hand-off that can no longer complete.
+          if (live && this.turnRecovery.terminal(run.sessionId))
+            return { state: 'unknown', ...carried(abandonedEvidenceOf(live, run)) }
           const seen: Probed = await probeAgent({ context: ctx }, run, watchOptions(store.settings()).probeTimeoutMs)
           const agent = ctx.agents.get(run.sessionId as SessionId)
           if (agent) this.turnRecovery.restore(run.sessionId, agent.session.snapshotEvents())
-          if (this.turnRecovery.terminal(run.sessionId)) return { state: 'unknown' }
+          if (this.turnRecovery.terminal(run.sessionId)) return { state: 'unknown', ...carried(seen.abandoned) }
           return { state: seen.state, ...seen.activeBackground === undefined ? {} : { activeBackground: seen.activeBackground },
             ...seen.lastActivity === undefined ? {} : { lastActivity: seen.lastActivity },
             ...seen.answer === undefined ? {} : { answer: seen.answer },
             ...seen.turn === undefined ? {} : { turn: seen.turn },
             ...seen.turnCompleted === undefined ? {} : { turnCompleted: seen.turnCompleted },
+            ...carried(seen.abandoned),
             // The one authority a ticket run has: the report the Executor wrote. Without it a ticket worker that said
             // "done" in prose could only ever be judged silent by this probe, which is how a finished run became a stall.
             ...reportedAssignment(store.tickets, run) ? { reported: true } : {} }
@@ -589,15 +655,30 @@ export class Runtime extends Service implements SourceHost {
         send: (run, id, text) => sessions.prompt(run.sessionId, id, text, 'queue', () => {
           const agent = ctx.agents.get(run.sessionId as SessionId)
           if (agent) this.turnRecovery.restore(run.sessionId, agent.session.snapshotEvents())
-          const runs = this.watchdog?.list().filter(item => item.run.sessionId === run.sessionId).map(item => item.run) ?? []
+          const runs = store.watchRunsForSession(run.sessionId)
           const owner = recoveryRunOf(runs, agent?.session.snapshotEvents() ?? [])
           if (this.closing() || this.paused() || routerStopped(store) || this.turnRecovery.terminal(run.sessionId)
-            || owner === undefined || owner.id !== run.id) throw new Error('Worker recovery is held or belongs to another hand-off')
+            || !watchdog.active(run.id) || owner === undefined || owner.id !== run.id) throw new Error('Worker recovery is held or belongs to another hand-off')
         }),
         complete: (run, turn, report) => {
           sessions.workerCompleted({ routerId: run.routerId, workerId: run.sessionId, title: run.title, turn, report })
           // The copy's switch never gates round handling: a completed session is still not a passed round.
-          sessionCompleted(store, { notifyRouter: (id, message) => sessions.routerMessage(id, message, run.routerId) }, run.sessionId)
+          sessionCompleted(store, { notifyRouter: (id, message) => sessions.routerMessage(id, message, run.routerId) }, run.sessionId, true)
+        },
+        abandon: (run, evidence, announced) => {
+          // A turn that ended without completing has one message to give, and its shape depends on what the turn left:
+          // prose worth forwarding, or the plain fact that the hand-off stopped with nothing. A turn that was already
+          // overtaken needs neither — its Router is mid-conversation again, and the copy would only arrive late.
+          const report = evidence.answer.trim()
+          const copied = report === '' ? 'empty' as const : sessions.workerCompleted({ routerId: run.routerId,
+            workerId: run.sessionId, title: run.title, turn: evidence.turn, report, ended: evidence.reason })
+          // The absence of a report is itself news, but only to a Router that is still waiting for one and only while
+          // this deployment witnessed the ending. Both shapes share the per-turn ledger, so a turn never speaks twice.
+          if (copied === 'empty' && !evidence.superseded && announced)
+            sessions.workerAbandoned({ routerId: run.routerId, workerId: run.sessionId, title: run.title,
+              turn: evidence.turn, reason: evidence.reason })
+          // Like an error turn, an abandoned one ends its round: it is a failed attempt, never a result to judge.
+          sessionCompleted(store, { notifyRouter: (id, message) => sessions.routerMessage(id, message, run.routerId) }, run.sessionId, false)
         },
         notify: (run, name, text) => {
           sessions.routerMessage(name, JSON.stringify({ kind: 'worker_stalled', ...watchedRun(run), detail: text }), run.routerId)
@@ -610,7 +691,7 @@ export class Runtime extends Service implements SourceHost {
       // The loop guard: one Router conversation, watched from its own committed events, so a spiral is broken by counted
       // evidence rather than by the model noticing. It steers through the same `Sessions.prompt` path every other message
       // takes, so the directive is idempotent per request id and lands in the next turn even after the cancel.
-      this.loopGuard = new LoopGuard({ context: ctx,
+      this.loopGuard = new LoopGuard({ context: ctx, boundedProgress: !machine.legacyWorkerWait,
         steer: async (sessionId, text) => {
           await sessions.prompt(sessionId, key('router-loop-guard', sessionId), text, 'queue')
           return true
@@ -624,24 +705,84 @@ export class Runtime extends Service implements SourceHost {
       // conversations this plugin owns. It reads the switch from the store on every delivery, so a stop takes effect on the
       // next handoff and a start releases what the stop held.
       this.control = new Control({ context: ctx, store, masterId: () => this.masterId, routers,
-        ownsWorker: id => store.tickets.list().some(ticket => workerSessionId(ticket.id) === id)
-          || store.keys(KV.sessions.directWorker).some(name => store.get(name as ReturnType<typeof KV.sessions.directWorker>)?.sessionId === id),
-        requestPass: () => { passes.request() },
+        inactive: id => this.inactiveSessions().has(id),
+        retireWatches: (id, keep) => {
+          for (const run of store.watchRunsForSession(id)) {
+            if (run.messageId && keep?.has(run.messageId)) continue
+            watchdog.complete(run.id, 'Retired by operator interruption or deletion')
+          }
+        },
+        onArchived: id => {
+          this.progress.forget(id)
+          delete this.dshList
+          routerTasks.detachWorker(id)
+        },
+        ownsWorker: id => {
+          const worker = routerTasks.workerFor(id)?.workerId
+          if (worker) return store.get(KV.sessions.directWorker(worker))?.sessionId === id
+          return store.tickets.list().some(ticket => workerSessionId(ticket.id) === id)
+            || store.keys(KV.sessions.directWorker).some(name => {
+              const state = store.get(name as ReturnType<typeof KV.sessions.directWorker>)
+              return state?.sessionId === id && !state.replacedBy
+            })
+        },
+        requestPass: () => { this.chat.paused(this.masterId, this.control.stopped); passes.request() },
         sessionRoot: () => sessionRoot(ctx) })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
       get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+      const dispatchQueue = parallelDispatch ? new DirectDispatch(ctx, this.lifetime,
+        () => store.settings().executor.maxWorkers, () => routerStopped(store),
+        router => ctx.agents.get(router.id) === router && !routers.isRetired(router.id) && !isArchived(ctx, router.id),
+        (router, request, reason) => sessions.routerMessage(key('dispatch-refused', router.id, request),
+          JSON.stringify({ kind: 'worker_dispatch_refused', request_id: request, reason }), router.id)) : undefined
       this.toolHost = { context: ctx, engine, store, prompts, sessions, routerTasks, settings: this.settings, assessor, resources,
-        control: this.control,
+        ...(dispatchQueue ? { dispatchQueue, lifetime: this.lifetime } : {}),
+        directTitle: id => routerTasks.workerFor(id)?.title,
+        canRouteModel: (router, id) => {
+          if (routers.isRetired(router) || isArchived(ctx, router) || isArchived(ctx, id)) return false
+          if (id === router) return true
+          if (routers.protectsSession(id) || !this.control.canDirect(id)) return false
+          const project = routers.projectFor(router)
+          if (!project && router !== runtime.masterId) return false
+          return routerTasks.ownsSession(project, id) || (router === runtime.masterId
+            && store.tickets.open().some(ticket => workerSessionId(ticket.id) === id))
+        },
+        foreignWorkers: router => new Set(store.db.prepare(`SELECT session_id FROM router_task WHERE source='worker'
+          AND session_id IS NOT NULL AND project_id IS NOT ?`).all(routers.projectFor(router) ?? null).map(row => String(row.session_id))),
+        permitted: (router, id) => {
+          const task = routerTasks.workerFor(id)
+          return !task || task.projectId === routers.projectFor(router)
+        },
+        retarget: (router, worker) => {
+          if (!routerTasks.ownsSession(routers.projectFor(router), worker.id) || store.tickets.open().some(t => executionSessionId(t) === worker.id))
+            throw new Error('Retarget requires a direct worker without a ticket')
+          const runs = store.watchRunsForSession(worker.id).filter(run => run.routerId === router && !run.ticketId)
+          const owned = new Set(runs.map(run => run.messageId).filter(Boolean))
+          const pending = [...worker.inbox.nextTurn, ...worker.inbox.nextStep]
+          if (pending.some(m => m.source.kind !== 'dsh-superagent' || !owned.has(m.id))) throw new Error('Foreign or human input pending; queue preserved')
+          for (const m of pending) worker.inbox.remove(m.id)
+          for (const run of runs) watchdog.complete(run.id, 'Superseded by new Router goal')
+        },
+        lifecycle: (router, input, signal, watch) => manageWorker({ ctx, store, sessions, routers, board: routerTasks,
+          io: routerHost, control: this.control, watch, changed: (id, shelved) => {
+            if (shelved) for (const run of store.watchRunsForSession(id)) watchdog.complete(run.id, 'Shelved')
+            this.progress.forget(id)
+            delete this.dshList
+            this.stream.publish('tasks')
+          } }, router, input, signal),
+        control: this.control, modelRouter: this.modelRouter,
+        legacyWorkerWait: machine.legacyWorkerWait === true,
+        workerProgress: (id, after, since, events) => this.progress.readCompact(id, since, events, true, after),
         // A worker's own failed/blocked report enters the failure log in the same transaction as the report itself.
         get failures() { return runtime.failures },
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
-        titleOf: async (sessionId: string) => {
-          // The title is committed as a `session/title` event; the list projection may leave it out, so read the history.
-          type Titled = { type?: string; data?: { title?: string } }
-          const events = (await runtime.ctx.sessionController.inspect(sessionId as SessionId)).events as readonly Titled[]
-          return events.filter(event => event.type === 'session/title').at(-1)?.data?.title ?? ''
+        listWorkers: signal => runtime.readDshList(signal),
+        searchKnowledge: (id, query, limit) => {
+          const projectId = routers.projectFor(id)
+          if (!projectId) return { refused: 'Only an active project Router can search its knowledge base' }
+          return { projectId, items: knowledge.search(projectId, query, limit) }
         },
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } },
         /**
@@ -649,12 +790,15 @@ export class Runtime extends Service implements SourceHost {
          * over, which is what makes the run's identity stable: the same hand-off replayed keeps the same id, so the
          * watchdog's durable record is the same record rather than a second one.
          */
-        watchCompleted: (sessionId, routerId, from) => { watchdog.complete(key(routerId, sessionId, String(from))) },
+        watchCompleted: (sessionId, routerId, from, message) => {
+          watchdog.complete(key(routerId, sessionId, String(from), message))
+          sessionCompleted(store, { notifyRouter: (id, text) => sessions.routerMessage(id, text, routerId) }, sessionId, true)
+        },
         watch: (sessionId, routerId, title, from, over) => {
           const agent = ctx.agents.get(sessionId as SessionId)
           // A worker already in memory says which turns were finished before this hand-off; only a later one is news.
           const events = agent?.session.snapshotEvents() ?? []
-          watchdog.track({ id: key(routerId, sessionId, String(from)), sessionId, routerId, title, from, startedAt: Date.now(),
+          watchdog.track({ id: key(routerId, sessionId, String(from), ...over?.expectsAnswer && over.messageId ? [over.messageId] : []), sessionId, routerId, title, from, startedAt: Date.now(),
             ...agent === undefined ? {} : { baselineTurn: lastCompletedTurn(events, from) },
             ...over?.ticketId === undefined ? {} : { ticketId: over.ticketId },
             ...over?.messageId === undefined ? {} : { messageId: over.messageId },
@@ -734,6 +878,29 @@ export class Runtime extends Service implements SourceHost {
       throw error
     }
   }
+  private inactiveSessions(): Set<string> {
+    const workspace = this.ctx.get('workspaceRegistry') as { archivedSessionIds?: readonly string[] } | undefined
+    return new Set([...(workspace?.archivedSessionIds ?? []), ...(this.routers?.retiredSessions() ?? [])])
+  }
+  /** Cancel the actual scan on timeout; also release the caller if an older host ignores its signal. */
+  private async readDshList(caller?: AbortSignal): Promise<readonly SessionSummary[]> {
+    caller?.throwIfAborted()
+    const deadline = new AbortController()
+    const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal
+    const timer = setTimeout(() => deadline.abort(new Error('The DSH session list timed out; retry later')), DSH_LIST_MS)
+    const cancelled = Promise.withResolvers<never>()
+    const onAbort = () => cancelled.reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      const listed = await Promise.race([this.ctx.sessionController.list({}, signal), cancelled.promise])
+      signal.throwIfAborted()
+      const hidden = this.inactiveSessions()
+      return listed.items.filter(item => !hidden.has(item.sessionId))
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
   /**
    * The DSH session list, from one shared snapshot per poll instead of one full pass per caller.
    *
@@ -747,8 +914,7 @@ export class Runtime extends Service implements SourceHost {
     if (cached !== undefined && Date.now() - cached.at < DSH_LIST_TTL_MS) return cached.items
     const read = this.dshListRead ??= (async () => {
       try {
-        const items = await bounded(this.ctx.sessionController.list({}, new AbortController().signal)
-          .then(listed => listed.items), 'the DSH session list', DSH_LIST_MS)
+        const items = await this.readDshList()
         this.dshList = { at: Date.now(), items }
         return items
       } finally { this.dshListRead = undefined }
@@ -819,6 +985,24 @@ export class Runtime extends Service implements SourceHost {
     this.disposers.push(registerLockWaitHttp(this.ctx, { refusal, machine: this.machine, health: () => this.health }))
   }
   private async initialize(): Promise<void> {
+    this.disposers.push(this.ctx.on('session/event', (session, event) => {
+      this.progress.observe(session.id, event)
+      if (session.id === this.masterId) this.chat.observe(session.id, event)
+    }))
+    this.disposers.push(this.ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+      if (agent.id !== this.masterId) return
+      // Queue edits and promotion can synchronously reinsert the same identity.
+      queueMicrotask(() => {
+        if (this.closing() || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(m => m.id === message.id)) return
+        this.chat.discarded(message.id)
+      })
+    }))
+    this.disposers.push(this.ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      if (frame.type === 'chunk') {
+        this.progress.activity(agent.id)
+        if (agent.id === this.masterId && frame.chunk?.type === 'text-delta') this.chat.responding(agent.id)
+      }
+    }))
     this.disposers.push(this.ctx.on('agent/request-error', (payload, next) => this.turnRecovery.recover(payload, next)))
     this.disposers.push(this.ctx.on('session/event', (session, event) => this.turnRecovery.observe(session.id, event)))
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
@@ -838,6 +1022,8 @@ export class Runtime extends Service implements SourceHost {
     })
     this.disposers.push(() => { void subscription.dispose() })
     if (!await this.setup.run(this.store.settings())) {
+      // Even during setup the Router conversation can inspect Magpie and receive credential changes.
+      this.modelRouter?.magpie.install()
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       // The Router conversation is the panel's way in, so it exists even while setup blocks dispatch.
       await this.ensureRouterSession()
@@ -845,6 +1031,7 @@ export class Runtime extends Service implements SourceHost {
       return
     }
     this.sessions.install()
+    this.modelRouter?.install()
     this.executor.install()
     await this.ensureRouterSession()
     await this.replayRouterTrace()
@@ -868,11 +1055,17 @@ export class Runtime extends Service implements SourceHost {
     // durable records, so a restart resumes watching exactly the hand-offs that were still unanswered — nothing is
     // forgotten by restarting, and nothing is announced twice.
     this.watchdog.start()
+    this.restartScan = scanRestart({ ctx: this.ctx, store: this.store, sessions: this.sessions, routers: this.routers!,
+      board: this.routerTasks!, master: this.masterId, watch: this.toolHost.watch,
+      held: () => this.closing() || this.paused() || this.control.stopped,
+      retire: id => { for (const run of this.store.watchRunsForSession(id)) this.watchdog.complete(run.id, 'Restart recovery') },
+    }).catch(error => this.ctx.logger.warn('Restart scan failed: %s', String(error)))
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private async replayRouterTrace(): Promise<void> {
     try {
       const history = await this.ctx.sessionController.inspect(this.masterId as SessionId)
+      this.chat.replay(this.masterId, history.events)
       for (const event of history.events) this.loopGuard?.observe(this.masterId, event, true)
     } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not replay Router trace: %s', String(error))
@@ -891,10 +1084,8 @@ export class Runtime extends Service implements SourceHost {
       return { stopped: true, via: 'ticket' }
     }
     const sessionId = task?.sessionId
-    const agent = sessionId === undefined ? undefined : this.ctx.agents.get(sessionId as SessionId)
-    if (agent === undefined) return { stopped: false }
-    agent.cancel({ kind: 'user' }, { keepInbox: true })
-    return { stopped: true, via: 'session' }
+    if (!sessionId || !this.control.canDirect(sessionId)) return { stopped: false }
+    return { stopped: this.control.interruptWorker(sessionId, 'panel').stopped, via: 'session' }
   }
 
   /**
@@ -948,6 +1139,7 @@ export class Runtime extends Service implements SourceHost {
     // route that names the Router must follow it rather than the identity this process captured at startup.
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
     environment: () => this.environmentReport(),
+    workerProgress: (id, after) => this.progress.read(id, after),
     stopTask: id => this.taskStop(id),
       get masterId() { return runtime.masterId },
       control: this.control,
@@ -966,12 +1158,14 @@ export class Runtime extends Service implements SourceHost {
           return task === undefined ? undefined : { ...task, origin: task.source }
         },
       },
-      /**
-       * Deliver into a task's conversation the same way the Router's own tools do: queued, so a running turn is not
-       * interrupted, and the row is marked active because a message to it is progress.
-       */
-      sendToSession: async (sessionId: string, text: string) => {
-        await sessions.prompt(sessionId, key('router-message', runtime.masterId, randomUUID()), text, 'queue')
+      sendToSession: async (sessionId, text, mode) => {
+        const check = () => {
+          if (mode !== 'queue' && !runtime.control.canDirect(sessionId)) throw new Error('Not an active managed worker')
+        }
+        check()
+        let accepted = false
+        await sessions.prompt(sessionId, key('router-message', runtime.masterId, randomUUID()), text, mode, check, () => { accepted = true })
+        if (!accepted) throw new Error('Conversation was archived')
         runtime.routerTasks?.touchSession(sessionId)
       },
       stream: this.stream,
@@ -980,6 +1174,8 @@ export class Runtime extends Service implements SourceHost {
       roundOrder: () => runtime.roundOrder(),
       // The Router's own rows, so `dsh-sessions` can name a Session the host catalog omits.
       get routerTasks() { return runtime.routerTasks },
+      // The 路由 settings page reads this service's catalog snapshot, configured profiles and recent decisions.
+      get modelRouter() { return runtime.modelRouter },
       // Read through getters on the runtime, not on this object: neither service exists until the database is open,
       // which a host awaiting another process's lock never reaches.
       get managed() {
@@ -988,20 +1184,27 @@ export class Runtime extends Service implements SourceHost {
         return { registry, knowledge,
           // Absent (not failing) when the boundary was never built: the route then answers that refresh is unavailable
           // instead of pretending the Router has no history to archive.
-          ...host ? { refresh: (routerId: string, sessionId: string, generation: number) =>
-            refreshRouterSession({ registry, host, routerId, sessionId, generation }) } : {} }
+          ...host ? { refresh: async (routerId: string, sessionId: string, generation: number) => {
+            const outcome = await refreshRouterSession({ registry, host, routerId, sessionId, generation })
+            runtime.routerHeaders = runtime.dshList = undefined
+            return outcome
+          } } : {} }
       },
       // Read through a getter on the runtime, not on this object: the log is built once the database is open, which a
       // host awaiting another process's lock never reaches.
       get failures() { return runtime.failures },
       // DSH's session calls queue behind a running turn; a bounded read keeps the panel from showing an endless spinner.
       listDshSessions: async () => runtime.dshSessionList(),
+      inactiveSessions: () => runtime.inactiveSessions(),
       /** The router conversation's last exchanges, so the panel can show it as the permanent chat it is. */
-      routerChat: async (limit: number) => {
+      routerChat: async (limit, receiptsOnly, requestId) => {
+        const sessionId = runtime.masterId
+        const receipts = runtime.chat.list(sessionId, limit, requestId)
+        if (receiptsOnly) return { sessionId, items: [], receipts }
         // DSH puts a message's blocks at `data.content`; an assistant reply may also arrive under `data.message`.
         type Blocks = readonly { type?: string; text?: string }[]
-        type Shown = { type?: string; data?: { content?: Blocks; message?: { content?: Blocks }; name?: string; arguments?: string } }
-        const events = await bounded(runtime.ctx.sessionController.inspect(runtime.masterId as SessionId)
+        type Shown = { type?: string; seq?: number; data?: { id?: string; content?: Blocks; message?: { content?: Blocks }; name?: string; arguments?: string } }
+        const events = await bounded(runtime.ctx.sessionController.inspect(sessionId as SessionId)
           .then(found => found.events as readonly Shown[]), 'the router transcript', DSH_LIST_MS)
         // Titles only decorate a dispatch line, so a list the host would not answer leaves the replies intact rather than
         // failing the whole transcript: the shared snapshot supplies it, and a cold failure degrades to no titles.
@@ -1017,17 +1220,18 @@ export class Runtime extends Service implements SourceHost {
           const id = (session as { sessionId?: string }).sessionId
           if (title && id) titles.set(id, title)
         }
-        const items: { role: 'user' | 'assistant'; text: string; dispatched: string[] }[] = []
-        // Injected background notices (time context, runtime reminders) are not things the person said.
-        const injected = (event: Shown): boolean => {
-          const source = (event.data as { source?: { kind?: string } } | undefined)?.source
-          return source?.kind !== undefined && source.kind !== 'user'
-        }
+        const items: import('./api.ts').ChatItem[] = []
+        // Only IDs minted and committed by this panel's POST are attributable to a human relay.
+        const panel = runtime.store.db.prepare(`SELECT 1 FROM router_chat_receipt WHERE session_id=? AND message_id=? AND origin='panel'`)
+        // A person is DSH's own user RPC, a message our panel admitted, or a delivery carrying the trusted `human`
+        // form; injected background notices and worker relays are the plugin speaking and stay out of the transcript.
+        const admitted = (id: string): boolean => panel.get(sessionId, id) !== undefined
         for (const event of events) {
           if (event.type === 'user/message' || event.type === 'assistant/message') {
-            if (event.type === 'user/message' && injected(event)) continue
+            if (event.type === 'user/message' && !spokeByHuman(event, admitted)) continue
             const text = textOf(event.data?.content) || textOf(event.data?.message?.content)
-            if (text) items.push({ role: event.type === 'user/message' ? 'user' : 'assistant', text, dispatched: [] })
+            if (text) items.push({ role: event.type === 'user/message' ? 'user' : 'assistant', text, dispatched: [],
+              ...(event.data?.id ? { messageId: event.data.id } : {}), ...(event.seq === undefined ? {} : { seq: event.seq }) })
             continue
           }
           if (event.type !== 'tool/call' || event.data?.name !== 'orchestrator_worker_message') continue
@@ -1039,7 +1243,7 @@ export class Runtime extends Service implements SourceHost {
             if (title && !target.dispatched.includes(title)) target.dispatched.push(title)
           } catch { /* A malformed argument list shows no dispatch; the reply still renders. */ }
         }
-        return { sessionId: runtime.masterId, items: items.slice(-limit) }
+        return { sessionId, items: items.slice(-limit), receipts }
       },
       /**
        * The virtual Router workspace's rows. Durable Session headers decide membership: the `agentPreset` projection
@@ -1056,8 +1260,9 @@ export class Runtime extends Service implements SourceHost {
         const listed = await runtime.dshSessionList().catch(() => [] as readonly SessionSummary[])
         // The Router's own directory tells the client which rows the sidebar already lists at home, so it only has to
         // hide the duplicates of the ones that still live in a project Workspace.
+        const hidden = runtime.inactiveSessions()
         return { masterId: runtime.masterId,
-          items: selectRouterSessions(headers, listed, runtime.masterId, runtime.sessions.routerDirectory()) }
+          items: selectRouterSessions(headers.filter(h => !hidden.has(h.id)), listed, runtime.masterId, runtime.sessions.routerDirectory()) }
       },
       /** Delivery shapes of the router transcript, so the panel and its tests can rely on the fields DSH really emits. */
       routerEventTypes: async () => {
@@ -1089,9 +1294,17 @@ export class Runtime extends Service implements SourceHost {
       },
       /** Delivers one message into the router conversation; its reply arrives as the conversation runs. A stopped Router
        * holds it in the durable queue instead of waking, and a start hands it over in arrival order. */
-      routerSend: async text => {
-        runtime.sessions.routerMessage(key('router-chat', String(Date.now()), text), text)
-        return { sent: true as const, ...(runtime.control.stopped ? { queued: true as const } : {}) }
+      routerSend: async (text, requestId = randomUUID() as string) => {
+        const session = runtime.masterId
+        const delivery = key('router-chat', session, requestId)
+        const admitted = runtime.chat.admitDetailed(session, requestId, runtime.sessions.promptedId(delivery), text,
+          runtime.control.stopped, () => runtime.sessions.routerMessage(delivery, text, session, true), undefined, 'human')
+        if (!admitted) return undefined
+        const { row, replayed } = admitted
+        // `accepted` says this call admitted the message; `replayed` says it was the same requestId seen again, which
+        // the route answers with the original row instead of a second delivery.
+        return { ...row, sent: true as const, accepted: true as const, replayed, stage: row.status,
+          ...(row.status === 'paused' ? { queued: true as const } : {}) }
       },
       // `get` returns undefined when no Plugin Market is mounted; a property access would throw without an injection.
       get pluginMarket() { return runtime.ctx.get('pluginMarket') as HttpHost['pluginMarket'] | undefined },
@@ -1109,6 +1322,8 @@ export class Runtime extends Service implements SourceHost {
     if (this.lockWait) { for (const dispose of this.disposers.reverse()) dispose(); return }
     const passes = this.needs(this.passes).stop(); this.stopped.abort()
     try {
+      await this.restartScan
+      await this.toolHost.dispatchQueue?.drain()
       await this.turnRecovery?.dispose()
       // The patrol's timer goes first and a tick in flight is waited for: it writes the store and closes
       // nothing itself, but a tick still running while the database closed underneath it would throw.
@@ -1119,11 +1334,12 @@ export class Runtime extends Service implements SourceHost {
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
-      for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
+      for (const agent of agents) agent.cancel({ kind: agent.id === this.masterId ? 'disposed' : 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()
+      this.modelRouter?.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       // Last, after the routes are unmounted: an open stream holds the listener open, so it ends before the host closes it.

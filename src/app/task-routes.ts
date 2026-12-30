@@ -29,7 +29,10 @@ export interface TaskCreateBody {
 }
 
 /** `POST tasks/:id/message` body: text added to the task's conversation. */
+export type MessageMode = 'queue' | 'steer' | 'interrupt'
 export interface TaskMessageBody {
+  readonly mode?: MessageMode
+  readonly sessionId?: string
   /** What to say, in the conversation's own language. */
   readonly text: string
 }
@@ -52,8 +55,7 @@ export interface TaskMessageView {
   readonly id: string
   /** The conversation it was delivered to. */
   readonly sessionId: string
-  /** `queued` for the Router's asynchronous hand-off; a later turn answers in the conversation. */
-  readonly delivery: 'queued'
+  readonly delivery: 'queued' | 'steer' | 'interrupt'
 }
 
 /**
@@ -88,7 +90,7 @@ export interface TaskDetailView {
 /** Why a create body was refused, as a machine-readable code the route turns into a status. */
 export type CreateRefusal = 'notObject' | 'emptyTitle' | 'tooLong' | 'badStatus' | 'badProject'
 /** Why a message body was refused. */
-export type MessageRefusal = 'notObject' | 'emptyText' | 'tooLong'
+export type MessageRefusal = 'notObject' | 'emptyText' | 'tooLong' | 'badMode' | 'badTarget'
 
 /** The sentence a create refusal becomes, so the route and the panel say the same thing. */
 export const CREATE_REFUSALS: Readonly<Record<CreateRefusal, string>> = {
@@ -103,6 +105,8 @@ export const CREATE_REFUSALS: Readonly<Record<CreateRefusal, string>> = {
 export const MESSAGE_REFUSALS: Readonly<Record<MessageRefusal, string>> = {
   notObject: 'A message is an object with text',
   emptyText: 'A message needs text',
+  badMode: 'Expected queue, steer or interrupt',
+  badTarget: 'In-turn controls require the exact sessionId',
   tooLong: `A message may not exceed ${TASK_MESSAGE_MAX} characters`,
 }
 
@@ -131,14 +135,18 @@ export function parseCreateBody(raw: unknown):
  * @param raw - the parsed JSON body, of unknown shape.
  * @returns the accepted text, or the refusal code.
  */
-export function parseMessageBody(raw: unknown): { ok: true; text: string } | { ok: false; reason: MessageRefusal } {
+export function parseMessageBody(raw: unknown): ({ ok: true } & TaskMessageBody) | { ok: false; reason: MessageRefusal } {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'notObject' }
   const body = raw as Record<string, unknown>
   if (typeof body.text !== 'string') return { ok: false, reason: 'emptyText' }
   const text = body.text.trim()
   if (text === '') return { ok: false, reason: 'emptyText' }
   if (text.length > TASK_MESSAGE_MAX) return { ok: false, reason: 'tooLong' }
-  return { ok: true, text }
+  const { mode, sessionId } = body
+  if (mode !== undefined && mode !== 'queue' && mode !== 'steer' && mode !== 'interrupt') return { ok: false, reason: 'badMode' }
+  if ((sessionId !== undefined || mode === 'steer' || mode === 'interrupt') && (typeof sessionId !== 'string' || !sessionId.trim()))
+    return { ok: false, reason: 'badTarget' }
+  return { ok: true, text, ...(mode && { mode }), ...(typeof sessionId === 'string' && { sessionId }) }
 }
 
 /**

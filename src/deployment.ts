@@ -19,6 +19,10 @@ export const Config = s.object({
     .description('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories. Absolute path. Empty keeps the default under the DSH home: `$DSH_HOME/superagent`, or `~/.dsh/superagent` when `DSH_HOME` is unset.'),
   routerDir: s.string().pattern(/^(?:$|\/|[A-Za-z]:[\\/]|\\\\)/).default('')
     .description('Directory the Router\'s own conversation and its material live in, as its own Workspace. Empty keeps the default beside the state directory. Absolute path.'),
+  parallelDispatch: s.boolean().default(true)
+    .description('Schedule direct Router assignments together. Disable to restore single-create tools and instructions.'),
+  legacyWorkerWait: s.boolean().default(false)
+    .description('Rollback only: allow long inline worker waits and unrestricted progress reads.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
@@ -38,6 +42,8 @@ export interface Machine {
   stateDir: string
   /** Where the Router's own Workspace lives: the configured directory, or `stateDir/router-workspace` when unset. */
   routerDir: string
+  legacyWorkerWait?: boolean
+  parallelDispatch?: boolean
   /**
    * owner/name of the repository a missing `execution.workspace` is cloned from, or `''` for no provisioning.
    * Optional on the type only so a host fixture written before this field existed still builds a Machine;
@@ -74,7 +80,8 @@ export function machineOf(config: DeploymentConfig, env: StateDirEnv = process.e
   // keeps the Router beside the state directory. Resolving both here means every reader names one absolute directory.
   const stateDir = configuredStateDir === '' ? defaultStateDir(env) : configuredStateDir
   return { stateDir, routerDir: routerDir === '' ? join(stateDir, 'router-workspace') : routerDir, workspaceRepository,
-    promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+    ...(config.parallelDispatch === false ? { parallelDispatch: false } : {}),
+    ...(config.legacyWorkerWait ? { legacyWorkerWait: true } : {}), promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
 export const GithubAccountsSchema = z.object({

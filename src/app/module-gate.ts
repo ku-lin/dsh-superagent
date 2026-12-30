@@ -102,6 +102,18 @@ export function moduleGateRefusal(result: ModuleRefusal): ModuleGateRefusalContr
 export interface ModuleLayerService {
   states(): Promise<Record<string, { isolation?: string; state?: string; listening?: boolean; updatedAt?: string }>>
   stateOfWorkspace(workspaceId: string): Promise<{ workspaceId: string; moduleIds: readonly string[]; loaded: boolean; reason?: string }>
+  /**
+   * Mount every not-loaded scope module of the workspace. Optional: an older module-layer does not provide it, and the
+   * gate then keeps its plain refusal. Process modules are never mounted here; `failed` modules are not retried.
+   */
+  ensureWorkspaceLoaded?(workspaceId: string, options?: { timeoutMs?: number }): Promise<{
+    ok: boolean
+    workspaceId: string
+    moduleIds: readonly string[]
+    mounted: readonly string[]
+    elapsedMs: number
+    error?: string
+  }>
 }
 
 /**
@@ -113,16 +125,59 @@ export async function gateWorkspace(service: ModuleLayerService | undefined, wor
   let answer: Awaited<ReturnType<ModuleLayerService['stateOfWorkspace']>>
   try { answer = await service.stateOfWorkspace(workspaceId) } catch { return { refused: false } }
   if (answer.loaded) return { refused: false }
-  const ids = answer.moduleIds.length > 0 ? [...answer.moduleIds] : ['unknown']
+  const allIds = answer.moduleIds.length > 0 ? [...answer.moduleIds] : ['unknown']
+  // The module layer's reason names the exact owners that are not ready. A workspace may be shared by a resident
+  // (plain) module and a project scope module (ctf); judging only the first owner would hide the latter's refusal.
+  const missingIds = answer.reason?.startsWith('module-not-loaded:')
+    ? answer.reason.slice('module-not-loaded:'.length).split(',').filter(Boolean)
+    : allIds
+  const ids = missingIds.length > 0 ? missingIds : allIds
   let states: Awaited<ReturnType<ModuleLayerService['states']>> = {}
   try { states = await service.states() } catch { /* the reason still explains; the state word falls back to unknown */ }
-  const first = states[ids[0] ?? 'unknown']
-  const reading: ModuleReading = { id: ids[0] ?? 'unknown', name: ids.join(', '), isolation: 'scope',
-    ...first?.state === undefined ? {} : { state: first.state },
-    ...first?.listening === undefined ? {} : { listening: first.listening } }
-  const judged = judgeModule(reading)
+  const readings = ids.map(id => {
+    const state = states[id]
+    return { id, ...(state?.isolation === 'scope' || state?.isolation === 'process' ? { isolation: state.isolation } : {}),
+      ...state?.state === undefined ? {} : { state: state.state },
+      ...state?.listening === undefined ? {} : { listening: state.listening } } satisfies ModuleReading
+  })
+  const judged = readings.map(reading => judgeModule(reading))
+  const state = (['failed', 'loading', 'degraded', 'not-loaded'] as const).find(word => judged.some(item => item.state === word)) ?? 'unknown'
+  const reading: ModuleReading = { id: ids[0] ?? 'unknown', name: ids.join(', '), ...readings[0] }
   const reason = answer.reason !== undefined && !answer.reason.startsWith('module-not-loaded')
     ? `模块 ${ids.join(', ')} 未就绪（${answer.reason}）`
-    : moduleRefusal(reading, judged)
-  return { refused: true, moduleId: ids.join(','), state: judged.state, reason }
+    : `模块 ${ids.join(', ')} 未加载（${state}）`
+  return { refused: true, moduleId: ids.join(','), state, reason }
+}
+
+/**
+ * The gate with one automatic recovery: a recoverable `not-loaded` workspace asks module-layer to mount its missing
+ * scope modules, then the gate is re-evaluated once. `failed` is final; process modules are not mounted in-process, so
+ * their refusal keeps the mount error in the sentence. An absent service or an older module-layer without
+ * `ensureWorkspaceLoaded` keeps the plain refusal (fail-closed, unchanged).
+ */
+export async function gateWithAutoMount(
+  service: ModuleLayerService | undefined,
+  workspaceId: string | undefined,
+  options: { timeoutMs?: number; log?: (message: string) => void } = {},
+): Promise<ModuleGateResult> {
+  const first = await gateWorkspace(service, workspaceId)
+  if (!first.refused) return first
+  if (first.state !== 'not-loaded' && first.state !== 'loading' && first.state !== 'degraded') return first
+  if (service === undefined || workspaceId === undefined || workspaceId === '') return first
+  const ensure = service.ensureWorkspaceLoaded
+  if (typeof ensure !== 'function') return first
+  let result: Awaited<ReturnType<NonNullable<ModuleLayerService['ensureWorkspaceLoaded']>>>
+  try {
+    result = await ensure.call(service, workspaceId, { timeoutMs: options.timeoutMs ?? 10_000 })
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return { ...first, reason: `${first.reason}；自动挂载失败：${detail}` }
+  }
+  if (result?.ok !== true) {
+    return { ...first, reason: `${first.reason}；自动挂载失败：${result?.error ?? 'unknown'}` }
+  }
+  for (const id of result.mounted ?? []) {
+    options.log?.(`module gate: auto-mounted ${id} for ${workspaceId} in ${result.elapsedMs}ms`)
+  }
+  return gateWorkspace(service, workspaceId)
 }

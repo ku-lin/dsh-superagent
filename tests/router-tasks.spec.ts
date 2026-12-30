@@ -323,3 +323,11 @@ describe('blocked_reason — the reason outlives the process', () => {
     expect(board.get(row.id)?.blockedReason).toBeUndefined()
   })
 })
+describe('a worker row that never got a conversation', () => {
+  it('cannot stay in progress: nothing was bound, so reconcile closes it', () => {
+    const board = new RouterTasks(store, () => {}, () => 'missing')
+    const row = board.upsertWorker({ workerId: 'w-orphan', title: 'R20 · 完整一局', status: 'in_progress' })
+    expect(board.get(row.id)?.status).toBe('in_progress')
+    expect(board.read().find(item => item.id === row.id)?.status).toBe('done')
+  })
+})

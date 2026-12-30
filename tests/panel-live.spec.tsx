@@ -9,7 +9,8 @@
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { all, click, find, mount, settle, text, usePanel } from './fixtures/panel.tsx'
+import { all, click, find, mount, settle, tab, text, type, usePanel } from './fixtures/panel.tsx'
+import type { ChatReceipt } from '../src/app/api.ts'
 import { server } from './fixtures/panel-server.ts'
 import type { FailureRecord } from '../src/app/failures.ts'
 
@@ -108,6 +109,93 @@ describe('the task rail is event-driven', () => {
     await settle()
     expect(server.requests.filter(request => request.path === 'tasks').length).toBe(before + 1)
 
+  })
+})
+
+describe('Router receipt stream', () => {
+  const receipt = (over: Partial<ChatReceipt> = {}): ChatReceipt => ({ sessionId: 'master', requestId: 'q1', messageId: 'm1',
+    origin: 'panel', source: 'human', text: 'question', status: 'accepted', revision: 1, receivedSeq: 1,
+    receivedAt: 1, updatedAt: 1, inboxSeq: null, consumedSeq: null, answeredSeq: null, answer: null, turn: null, ...over })
+  const hello = 'event: hello\ndata: {"revisions":{"router-message":0,"chat":0}}\n\n'
+  const frame = (row: ChatReceipt) => {
+    const { status: stage, text: _text, answer: _answer, ...fields } = row
+    return `event: change\ndata: ${JSON.stringify({ topic: 'router-message', revision: row.revision, message: { ...fields, stage } })}\n\n`
+  }
+  const push = async (frames: string) => {
+    await act(async () => { stream!.push(frames) }); await flush(); await settle()
+  }
+  const show = async (rows: ChatReceipt[]) => {
+    server.routerChat = { sessionId: 'master', items: [], receipts: rows }
+    await open(); await click(tab(zh['tab.worker'])); await push(hello)
+  }
+  const bubbles = () => all('.dt-router-chat [data-request]')
+  it('updates on message frames alone and ignores stale, repeated, foreign or mismatched identities', async () => {
+    await show([receipt()])
+    const reads = () => server.requests.filter(r => r.path.startsWith('router-chat')).length
+    const before = reads()
+    const queued = frame(receipt({ status: 'waiting', revision: 2, inboxSeq: 8 }))
+    await push(queued + queued)
+    expect(bubbles()[0]?.textContent).toContain(zh['chatPhase.waiting'])
+    await push(frame(receipt({ status: 'read', revision: 3, consumedSeq: 9 })) + queued)
+    expect(bubbles()[0]?.dataset.phase).toBe('read')
+    await push(frame(receipt({ status: 'responding', revision: 4 })) + frame(receipt({ sessionId: 'other', revision: 8 }))
+      + frame(receipt({ messageId: 'different', revision: 9 })))
+    expect(bubbles()).toHaveLength(1)
+    expect(bubbles()[0]?.dataset.phase).toBe('responding')
+    expect(reads()).toBe(before)
+  })
+  it('reconciles after hello even on revision reset, hydrates unseen rows and renders a shared answer once', async () => {
+    await show([receipt()])
+    const second = receipt({ requestId: 'q2', messageId: 'm2', receivedSeq: 2, origin: 'native', source: 'native' })
+    server.routerChat.receipts = [receipt(), second]
+    await push(frame(second)); expect(bubbles()).toHaveLength(2)
+    const done = [receipt(), second].map(row => receipt({ ...row, revision: 5, status: 'answered', answeredSeq: 12, answer: 'one answer' }))
+    server.routerChat.receipts = done
+    await push(hello); await push(frame(done[0]!) + frame(done[1]!) + hello)
+    expect(bubbles()).toHaveLength(2)
+    expect(bubbles().map(row => row.dataset.phase)).toEqual(['answered', 'answered'])
+    expect(all('.dt-router-chat [data-request] p')).toHaveLength(1)
+    expect(text()).toContain('one answer')
+  })
+  it('hydrates the final answer when an unseen message finishes during the first body read', async () => {
+    await show([])
+    const inner = globalThis.fetch
+    const held = Promise.withResolvers<Response>()
+    let reads = 0
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url.includes('/router-chat?') && url.includes('limit=200') && ++reads === 1) return held.promise
+      return inner(url, init)
+    })
+    await push(frame(receipt()))
+    const done = receipt({ revision: 5, status: 'answered', answeredSeq: 16, answer: 'arrived during load' })
+    server.routerChat.receipts = [done]
+    await push(frame(done))
+    expect(reads).toBe(1)
+    await act(async () => { held.resolve(Response.json({ sessionId: 'master', receipts: [receipt()], items: [] })) })
+    await flush(); await settle()
+    expect(reads).toBe(2); expect(bubbles()).toHaveLength(1)
+    expect(bubbles()[0]?.textContent).toContain('arrived during load')
+  })
+  it('keeps a single optimistic bubble when a newer SSE status beats the POST response', async () => {
+    await show([])
+    const inner = globalThis.fetch
+    let release!: () => void, requestId = ''
+    const held = new Promise<void>(resolve => { release = resolve })
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST' || !url.endsWith('/router-chat')) return inner(url, init)
+      requestId = JSON.parse(String(init.body)).requestId
+      await held
+      return Response.json(receipt({ requestId }))
+    })
+    await type(document.querySelector<HTMLInputElement>('.dt-router-chat input')!, 'question'); await click(zh.routerChatSend)
+    expect(bubbles()[0]?.dataset.phase).toBe('sending')
+    await push(frame(receipt({ requestId, revision: 3, status: 'read' })))
+    await act(async () => { release() }); await flush()
+    expect(bubbles()).toHaveLength(1); expect(bubbles()[0]?.dataset.phase).toBe('read')
+    const answered = receipt({ requestId, revision: 4, status: 'answered', answeredSeq: 42, answer: 'hydrated reply' })
+    server.routerChat.receipts = [answered]
+    await push(frame(answered) + frame(answered))
+    expect(bubbles()).toHaveLength(1); expect(bubbles()[0]?.textContent).toContain('hydrated reply')
   })
 })
 

@@ -10,6 +10,7 @@ import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffe
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
 import { ABSOLUTE_PATH } from './infra/paths.ts'
+import { ModelRouterConfigSchema } from './model-router.ts'
 
 export const RuleIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
 export const RuleMatchSchema = z.object({ rule_id: RuleIdSchema, reason: z.string().trim().min(1).max(500) }).strict()
@@ -139,9 +140,14 @@ export const SettingsSchema = z.object({
    * quiet, and a deployment whose workers legitimately run for hours needs different numbers from one that does not.
    */
   watch: WatchConfigSchema.default(() => WatchConfigSchema.parse({})),
+  /**
+   * Optional intelligent model router. Defaulted off so an upgrade changes no Session until a person enables it; while
+   * disabled the runtime performs no catalog lookup and no per-request model change.
+   */
+  router: ModelRouterConfigSchema.default(() => ModelRouterConfigSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'watch' | `source:${string}`
+export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'watch' | 'router' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 

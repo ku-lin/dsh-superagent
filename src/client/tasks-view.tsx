@@ -16,16 +16,24 @@ import type { ApiResponse } from '../app/api.ts'
 import type { TaskEntry } from '../app/tasks.ts'
 import { en as boardEn, zh as boardZh } from './board/keys.ts'
 import { useLive } from './live.ts'
+import { visiblePoll } from './visible-poll.ts'
 import { usePanel } from './provider.tsx'
 import type { DshSuperagentKey } from './locales.ts'
 import { errorText } from './text.ts'
-import { moduleOfWorkspace, readModules, readSessionWorkspaces, type ModuleSnapshot, type ModuleState } from './module-state.ts'
+import { moduleOfPath, moduleOfWorkspace, readModules, type ModuleSnapshot, type ModuleState } from './module-state.ts'
 
 type Tasks = ApiResponse<'GET tasks'>
 type Row = TaskEntry & { readonly id: string; readonly projectName: string; readonly projectKey: string
   readonly moduleId?: string; readonly moduleName?: string; readonly moduleState?: ModuleState; readonly moduleLoaded?: boolean }
 type Detail = ApiResponse<'GET tasks/:id'>
 type TicketPage = ApiResponse<'GET tickets/:id'>
+/** One conversation the host lists: read-only evidence of what is open in the workspaces. */
+type SessionItem = ApiResponse<'GET dsh-sessions'>['items'][number]
+/** The host's session summary carries the title in its projections, not at the top level. */
+const sessionTitle = (item: SessionItem): string | undefined =>
+  (item as { projections?: { values?: { title?: string | null } } }).projections?.values?.title ?? undefined
+/** The last path segment of a workspace, for a column that has no room for the whole path. */
+const basename = (path: string): string => path.replace(/\\/g, '/').replace(/\/+$/, '').split('/').at(-1) ?? path
 
 /** Order a reader cares about, then recency. */
 const COLUMNS: readonly DshSuperagentKey[] = ['tasksColStatus', 'tasksColTitle', 'tasksColProject', 'tasksColSession',
@@ -57,6 +65,9 @@ export function TasksViewPage(): React.ReactElement {
   const [moduleUnknown, setModuleUnknown] = useState(false)
   const [sessions, setSessions] = useState<Map<string, string>>(new Map())
   const [showHidden, setShowHidden] = useState(false)
+  const [manual, setManual] = useState<readonly SessionItem[]>([])
+  const [masterId, setMasterId] = useState<string>()
+  const [routerLevel, setRouterLevel] = useState<readonly string[]>([])
   const closeRef = useRef<HTMLButtonElement>(null)
   const opener = useRef<HTMLElement | null>(null)
 
@@ -70,16 +81,32 @@ export function TasksViewPage(): React.ReactElement {
   // Which conversation sits in which workspace: the host's own list, re-read when the board announces a change.
   useEffect(() => {
     let alive = true
-    void readSessionWorkspaces(() => call('GET dsh-sessions')).then(map => { if (alive) setSessions(map) })
+    void call('GET dsh-sessions').then(view => {
+      if (!alive) return
+      const map = new Map<string, string>()
+      for (const item of view.items) {
+        // A session carries a cwd, not a workspace id: the cwd is what the module mapping is keyed by.
+        if (item.sessionId !== undefined && item.cwd !== undefined) map.set(item.sessionId, item.cwd)
+      }
+      setSessions(map)
+      setManual(view.items)
+    }).catch(() => { /* no session list: the manual group is empty, which is honest */ })
     return () => { alive = false }
   }, [call, live.revisions['tasks']])
+  useEffect(() => {
+    let alive = true
+    void call('GET state').then(state => { if (alive) setMasterId(state.masterId) }).catch(() => { /* no state: no master to exclude */ })
+    void call('GET router-sessions').then(view => {
+      if (alive) setRouterLevel(view.items.map(item => (item as { sessionId?: string }).sessionId).filter((id): id is string => id !== undefined))
+    }).catch(() => { /* no router list: only the master is excluded */ })
+    return () => { alive = false }
+  }, [call])
 
   // Module state every 15s (60s after repeated failures). Unreachable is `unknown`, never "not loaded".
   useEffect(() => {
     let alive = true
     let failures = 0
-    let timer: ReturnType<typeof setInterval> | undefined
-    const read = async (): Promise<void> => {
+    const stop = visiblePoll(async () => {
       try {
         const snapshot = await readModules()
         failures = 0
@@ -89,18 +116,15 @@ export function TasksViewPage(): React.ReactElement {
         // Fail open: the banner says the state is unknown; rows stay visible and runnable.
         if (alive) setModuleUnknown(true)
       }
-      if (alive && timer !== undefined) { clearInterval(timer); timer = setInterval(() => { void read() }, failures >= 3 ? 60_000 : 15_000) }
-    }
-    void read()
-    timer = setInterval(() => { void read() }, 15_000)
-    return () => { alive = false; if (timer !== undefined) clearInterval(timer) }
+    }, () => failures >= 3 ? 60_000 : 15_000)
+    return () => { alive = false; stop() }
   }, [])
 
   const rows = useMemo(() => {
     if (view === undefined) return []
     return view.projects.flatMap(project => project.tasks.map(task => {
-      const workspaceId = task.sessionId === undefined ? undefined : sessions.get(task.sessionId)
-      const moduleId = workspaceId === undefined ? undefined : moduleOfWorkspace(modules?.workspaces.get(workspaceId))
+      const cwd = task.sessionId === undefined ? undefined : sessions.get(task.sessionId)
+      const moduleId = cwd === undefined ? undefined : moduleOfPath(modules, cwd)
       const module = moduleId === undefined ? undefined : modules?.modules.get(moduleId)
       return { ...task, id: task.id ?? task.identifier, projectName: project.name, projectKey: project.key,
         ...moduleId === undefined ? {} : { moduleId },
@@ -117,8 +141,14 @@ export function TasksViewPage(): React.ReactElement {
   const hiddenByModule = rows.filter(row => !byModule(row))
   const hiddenFinished = !showDone && rows.length === 0 && (view?.projects.flatMap(project => project.tasks)
     .some(task => task.status === 'done' || task.status === 'canceled') ?? false)
-  const running = visible.filter(row => row.status === 'in_progress').length
+  // A row with no conversation cannot be running: the live defect was a 17-day-old row counted as 进行中.
+  const hasSession = (row: Row): boolean => row.sessionId !== undefined && row.sessionId !== ''
+  const running = visible.filter(row => hasSession(row) && row.status === 'in_progress').length
   const waiting = visible.filter(row => row.status === 'todo' || row.status === 'backlog').length
+  /* Conversations a person started by hand: listed for reading, outside every Router count, never messaged. */
+  const routerSessions = new Set(rows.map(row => row.sessionId).filter((id): id is string => id !== undefined && id !== ''))
+  const observed = manual.filter(item => item.sessionId !== undefined && item.sessionId !== masterId && item.blank !== true
+    && item.cwd !== undefined && !routerSessions.has(item.sessionId) && !routerLevel.includes(item.sessionId))
 
   const close = useCallback(() => {
     setOpen(undefined)
@@ -177,8 +207,10 @@ export function TasksViewPage(): React.ReactElement {
           {visible.map(row => <li key={row.id} role="row" className="tv-item">
             <button type="button" className="tv-row" role="row" aria-label={`${row.identifier} ${row.title}`}
               onClick={event => { opener.current = event.currentTarget; setOpen(row) }}>
-              <span className={`tv-status is-${row.stateUnknown === true ? 'unknown' : row.status}`}>
-                {row.stateUnknown === true ? boardZh['state.unknown'] : t(`taskStatus.${row.status}` as never)}</span>
+              <span className={`tv-status is-${row.stateUnknown === true || (!hasSession(row) && row.status === 'in_progress') ? 'unknown' : row.status}`}
+                title={!hasSession(row) && row.status === 'in_progress' ? t('tasksNoSession') : undefined}>
+                {row.stateUnknown === true || (!hasSession(row) && row.status === 'in_progress')
+                  ? boardZh['state.unknown'] : t(`taskStatus.${row.status}` as never)}</span>
               <span className="tv-cell-title">{row.title}</span>
               <span className="tv-cell-project">{row.projectKey || '—'}</span>
               <span className="tv-cell-session tv-mono">{row.sessionId ?? t('tasksNoSession')}</span>
@@ -192,9 +224,53 @@ export function TasksViewPage(): React.ReactElement {
           </li>)}
         </ul>
       </div>}
-    {open === undefined ? null : <Drawer row={open} closeRef={closeRef} onClose={close} call={call} notify={notify}
+    {open === undefined ? null : <Drawer key={open.id} row={open} closeRef={closeRef} onClose={close} call={call} notify={notify}
       openSession={openSession} onChanged={() => void load()} />}
+    {observed.length === 0 ? null : <section className="tv-manual" aria-label={t('tasksManualTitle')}>
+      <h3 className="tv-manual-title">{t('tasksManualTitle')}</h3>
+      <p className="tv-manual-note">{t('tasksManualNote')}</p>
+      <ul className="tv-rows">
+        {observed.map(item => <li key={item.sessionId}>
+          <button type="button" className="tv-row tv-manual-row" onClick={() => void openSession(item.sessionId as string)}>
+            <span className="tv-status">{item.running === true ? t('tasksManualRunning') : t('tasksManualIdle')}</span>
+            <span className="tv-cell-title">{sessionTitle(item) ?? item.sessionId}</span>
+            <span className="tv-cell-project">{basename(item.cwd as string)}</span>
+            <span className="tv-cell-session tv-mono">{item.sessionId}</span>
+            <span className="tv-cell-worker tv-manual-badge">{t('tasksManualBadge')}</span>
+            <span className="tv-cell-time">—</span>
+            <span className="tv-cell-time">{Number.isFinite(Number(item.updatedAt)) ? ago(new Date(Number(item.updatedAt)).toISOString()) : '—'}</span>
+          </button>
+        </li>)}
+      </ul>
+    </section>}
   </div>
+}
+
+/** Fetch on demand only: no background polling or conversation input. */
+function ProgressPeek({ session }: { session: string }): React.ReactElement {
+  const { call, t } = usePanel()
+  const [snapshot, setSnapshot] = useState<ApiResponse<'GET workers/:session/progress'>>()
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const read = async () => {
+    setLoading(true); setError('')
+    try { setSnapshot(await call('GET workers/:session/progress', { session })) }
+    catch (failure) { setSnapshot(undefined); setError(errorText(failure)) }
+    finally { setLoading(false) }
+  }
+  const age = (ms: number | null) => ms == null ? '—' : `${Math.floor(ms / 1000)}s`
+  return <section className="tv-block tv-progress" aria-live="polite">
+    <button type="button" className="tv-secondary" disabled={loading} onClick={() => void read()}>
+      {t(snapshot ? 'tasksPeekRefresh' : 'tasksPeek')}{loading ? '…' : ''}</button>
+    <p>{t('tasksPeekHint')}</p>
+    {error && <p role="alert">{error}</p>}
+    {snapshot && <>
+      <p>{t(snapshot.source === 'persisted' ? 'tasksPeekStored' : 'tasksPeekLive')} · {new Date(snapshot.observedAt).toLocaleTimeString()}</p>
+      <p><b>{t(`peek.${snapshot.phase}` as DshSuperagentKey)}</b> {snapshot.terminal ?? ''} {snapshot.tools.join(', ')}</p>
+      <p>{t('tasksPeekStep', { turn: String(snapshot.turn ?? '—'), step: String(snapshot.step ?? '—'), queued: String(snapshot.queued ?? '—') })}</p>
+      <p>{t('tasksPeekAge', { event: age(snapshot.progressAgeMs), stream: age(snapshot.liveActivityAgeMs) })}</p>
+    </>}
+  </section>
 }
 
 /** One row's detail: what the record actually holds, then the actions that exist for it. */
@@ -222,17 +298,32 @@ function Drawer(props: {
 
   const assignment = ticket?.inputs.find(input => input.kind === 'text' || input.kind === 'note')?.text
   const report = [...(ticket?.assignments ?? [])].reverse().find(assignment_ => assignment_.report !== undefined)?.report?.summary
-  const sessionId = detail?.sessionId ?? row.sessionId
-  const send = async (): Promise<void> => {
-    if (text.trim() === '') return
+  const sessionId = detail ? detail.sessionId : row.sessionId
+  const worker = detail?.origin === 'worker' && row.ticketId === undefined
+  const send = async (mode: 'queue' | 'steer' | 'interrupt'): Promise<void> => {
+    if (!sessionId || text.trim() === '') return
     setBusy(true)
-    try { await props.call('POST tasks/:id/message', { id: row.id, body: { text } }); setText(''); props.notify(t('tasksSend'))
+    try { await props.call('POST tasks/:id/message', { id: row.id, body: { text, mode, sessionId } }); setText(''); props.notify(t('tasksSent'))
       props.onChanged() } catch (error) { props.notify(errorText(error)) } finally { setBusy(false) }
   }
-  const stop = async (): Promise<void> => {
-    if (row.ticketId === undefined && row.sessionId === undefined) return
+  const stop = async (turnOnly = false): Promise<void> => {
+    if (!turnOnly && row.ticketId && !window.confirm(t('tasksStopConfirm'))) return
     setBusy(true)
-    try { await props.call('POST tasks/:id/stop', { id: row.id }); props.notify(t('tasksStop')); props.onChanged() }
+    try {
+      const result = turnOnly && sessionId ? await props.call('POST workers/:session/interrupt', { session: sessionId })
+        : await props.call('POST tasks/:id/stop', { id: row.id })
+      props.notify(t(!result.stopped ? 'tasksIdle' : !turnOnly && row.ticketId ? 'tasksStop' : 'tasksInterrupted'))
+      props.onChanged()
+    } catch (error) { props.notify(errorText(error)) } finally { setBusy(false) }
+  }
+  const remove = async (): Promise<void> => {
+    if (!sessionId || !worker || !window.confirm(`${t('tasksDelete')}：${row.title}\n${sessionId}\n${t('routerDeleteConfirm')}`)) return
+    setBusy(true)
+    try {
+      const { log } = await props.call('DELETE sessions/:id', { id: sessionId, query: { confirm: 'true' } })
+      props.notify(`${t('routerDeleteDone')} · ${t(log.state === 'removed' ? 'routerDeleteLogRemoved' : log.state === 'retained' ? 'routerDeleteLogKept' : 'tasksDeleteAbsent')}`)
+      props.onClose(); props.onChanged()
+    }
     catch (error) { props.notify(errorText(error)) } finally { setBusy(false) }
   }
 
@@ -250,6 +341,7 @@ function Drawer(props: {
       <h4 className="tv-block-title">{t('tasksColStatus')}</h4>
       <p>{row.stateUnknown === true ? boardZh['state.unknown'] : t(`taskStatus.${row.status}` as never)}</p>
     </section>
+    {sessionId && <ProgressPeek key={sessionId} session={sessionId} />}
     {row.moduleLoaded === false ? <p className="tv-module-badge">{t('tasksModuleBadge')} · {row.moduleName ?? row.moduleId} · {row.moduleState}</p> : null}
     {row.blockedReason === undefined ? null : <p className="tv-blocked"><b>{t('tasksBlockedReason')}</b>：{row.blockedReason}</p>}
     <section className="tv-block">
@@ -271,15 +363,22 @@ function Drawer(props: {
           onClick={() => void props.openSession(sessionId as string)}>{t('tasksOpenSession')}</button>}
         {/* Stop exists where a ticket's execution or a running conversation exists; a row with neither shows none. */}
         {row.ticketId === undefined && sessionId === undefined ? null : <button type="button" className="tv-secondary" disabled={busy}
-          onClick={() => void stop()}>{t('tasksStop')}</button>}
+          onClick={() => void stop()}>{t('tasksStop')}{!row.ticketId && ` · ${t('tasksInterrupt')}`}</button>}
+        {row.ticketId && sessionId && <button type="button" className="tv-secondary" disabled={busy}
+          onClick={() => void stop(true)}>{t('tasksInterrupt')}</button>}
+        {worker && sessionId && <button type="button" className="tv-secondary tv-delete" disabled={busy}
+          onClick={() => void remove()}>{t('tasksDelete')}</button>}
       </div>
-      <label className="tv-message">
+      {sessionId && <><label className="tv-message">
         <span>{t('tasksMessageLabel')}</span>
-        <textarea rows={3} value={text} onChange={event => setText(event.target.value)} />
+        <textarea rows={3} maxLength={8000} disabled={busy} value={text} onChange={event => setText(event.target.value)} />
       </label>
-      <button type="button" className="tv-primary" disabled={busy || text.trim() === ''} onClick={() => void send()}>
-        {t('tasksSend')}
-      </button>
+      <div className="tv-actions">{(['queue', 'steer', 'interrupt'] as const).map(mode =>
+        <button key={mode} type="button" className={mode === 'queue' ? 'tv-primary' : 'tv-secondary'}
+          disabled={busy || !text.trim()} onClick={() => void send(mode)}>
+          {t(mode === 'queue' ? 'tasksSend' : mode === 'steer' ? 'tasksSteer' : 'tasksRedirect')}
+        </button>)}</div>
+      <p>{t('tasksDirectHint')}</p></>}
     </section>
     {row.sessionId === undefined ? null : <p className="tv-drawer-foot tv-mono">dsh://session/{row.sessionId}</p>}
   </aside>

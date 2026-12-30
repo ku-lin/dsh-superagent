@@ -154,34 +154,65 @@ export function mountSessionLinks(openSession: (sessionId: string) => void,
   // Middle-click and `auxclick` never open a DSH conversation; suppressing the default stops a blank tab for a `dsh:` link.
   const aux = (event: MouseEvent): void => { if (linkedSession(event.target) !== undefined) event.preventDefault() }
 
-  /** Rewrite every text node the transcript currently shows, once. */
-  const pass = (): void => {
-    if (disposed || known.length === 0) return
-    for (const root of document.querySelectorAll(TRANSCRIPT)) {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-      const found: Text[] = []
-      for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
-        if (node instanceof Text) found.push(node)
-      }
-      for (const node of found) linkifyNode(node, known, openSession)
+  // Collect before rewriting: replaceWith changes the tree under a live TreeWalker.
+  const collect = (root: Node, found: Set<Text>): void => {
+    if (root instanceof Text) { found.add(root); return }
+    if (!(root instanceof Element) || protectedContent(root)) return
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      if (node instanceof Text) found.add(node)
     }
   }
-
-  const observer = new MutationObserver(() => { pass() })
-  observer.observe(document.body, { childList: true, subtree: true })
-
+  const rewrite = (found: Set<Text>): void => {
+    for (const node of found) linkifyNode(node, known, openSession)
+  }
+  let reading = false
+  let awaitingFlow = false
   const refresh = async (): Promise<void> => {
+    if (disposed || reading || document.hidden) return
+    awaitingFlow = !document.querySelector(TRANSCRIPT)
+    if (awaitingFlow) return
+    reading = true
     try {
       const rows = await titles()
       if (disposed) return
       const next = rows.filter(row => row.title.trim() !== '')
         .map(row => ({ sessionId: row.sessionId, title: row.title }))
         .sort((a, b) => b.title.length - a.title.length)
-      const changed = next.length !== known.length || next.some((row, index) => row.title !== known[index]?.title)
+      const changed = next.length !== known.length || next.some((row, index) => row.title !== known[index]?.title || row.sessionId !== known[index]?.sessionId)
       known = next
-      if (changed) pass()
+      if (changed && known.length) {
+        const found = new Set<Text>()
+        for (const root of document.querySelectorAll(TRANSCRIPT)) collect(root, found)
+        rewrite(found)
+      }
     } catch { /* The linkifier is a convenience: a failed read leaves the transcript as DSH rendered it. */ }
+    finally { reading = false }
   }
+  const observer = new MutationObserver(changes => {
+    if (disposed || (!awaitingFlow && known.length === 0)) return
+    const found = new Set<Text>()
+    for (const change of changes) {
+      const nodes = change.type === 'childList' ? change.addedNodes : [change.target]
+      for (const node of nodes) {
+        if (!node.isConnected) continue
+        const element = node instanceof Element ? node : node.parentElement
+        if (element?.closest(TRANSCRIPT)) {
+          if (awaitingFlow) void refresh()
+          if (known.length) collect(node, found)
+        } else if (node instanceof Element) {
+          for (const root of node.querySelectorAll(TRANSCRIPT)) {
+            if (awaitingFlow) void refresh()
+            if (known.length) collect(root, found)
+          }
+        }
+      }
+    }
+    rewrite(found)
+  })
+  observer.observe(document.body, { childList: true, characterData: true, subtree: true })
+  const resume = (): void => { if (!document.hidden) void refresh() }
+  document.addEventListener('visibilitychange', resume)
   void refresh()
   const timer = window.setInterval(() => { void refresh() }, POLL_MS)
 
@@ -190,6 +221,7 @@ export function mountSessionLinks(openSession: (sessionId: string) => void,
   return () => {
     disposed = true
     observer.disconnect()
+    document.removeEventListener('visibilitychange', resume)
     window.clearInterval(timer)
     document.removeEventListener('click', click, true)
     document.removeEventListener('auxclick', aux, true)

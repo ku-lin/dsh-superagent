@@ -8,6 +8,7 @@
  */
 import { useEffect, useState } from 'react'
 import { loadRouterSessions } from './router-sessions-client.ts'
+import { visiblePoll } from './visible-poll.ts'
 import type { T } from './text.ts'
 
 /** Props the sidebar foot hands a registered action, plus what this button needs. */
@@ -34,16 +35,14 @@ export function RouterFooterAction({ t, wide = true, openSession, openPanel }: R
   const [masterId, setMasterId] = useState<string | undefined>(undefined)
   useEffect(() => {
     let live = true
-    const read = (): void => {
-      void loadRouterSessions().then(rows => {
+    const stop = visiblePoll(async () => {
+      await loadRouterSessions().then(rows => {
         if (!live) return
         // The host names the permanent conversation; the first row is it when the field is absent on an older host.
         setMasterId(rows[0]?.sessionId)
       }, () => { /* Keep the previous id: a failed read must not disarm the button. */ })
-    }
-    read()
-    const timer = setInterval(read, 15_000)
-    return () => { live = false; clearInterval(timer) }
+    }, 15_000)
+    return () => { live = false; stop() }
   }, [])
   const label = t('routerFooterOpen')
   const workspaceLabel = t('routerFooterWorkspace')

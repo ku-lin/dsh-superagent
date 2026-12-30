@@ -62,7 +62,7 @@ export function audit(store: Pick<Store, 'get' | 'set'>, entry: Omit<AuditEntry,
 /** Why a stop or start was refused, as a code the panel localizes plus the values it names. */
 export class ControlError extends Error {
   constructor(readonly code: 'alreadyStopped' | 'alreadyRunning' | 'notDeletable' | 'routerSession' | 'unknownSession' | 'confirmRequired'
-    | 'deleteFailed', message: string, readonly status: 400 | 404 | 409 = 400) { super(message) }
+    | 'notManagedWorker' | 'deleteFailed', message: string, readonly status: 400 | 404 | 409 = 400) { super(message) }
 }
 
 /**
@@ -75,6 +75,21 @@ export class Control {
   get router(): RouterSwitch { return routerSwitch(this.host.store) }
   /** Whether deliveries into the Router conversation are held. */
   get stopped(): boolean { return this.router.paused }
+  /** In-turn controls require durable ownership, never a title match or a worker-looking id. */
+  canDirect(sessionId: string): boolean {
+    return sessionId !== this.host.masterId() && !this.host.inactive?.(sessionId) && this.host.ownsWorker?.(sessionId) === true
+  }
+  interruptWorker(sessionId: string, by: ControlOrigin): { session: string; stopped: boolean } {
+    if (!this.canDirect(sessionId)) throw new ControlError('notManagedWorker', 'Only an active managed worker can be interrupted', 409)
+    const agent = this.host.context.agents.get(sessionId as SessionId)
+    const stopped = agent?.status === 'running'
+    if (stopped) {
+      this.host.retireWatches?.(sessionId, new Set([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(message => message.id)))
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+    }
+    audit(this.host.store, { action: 'worker.interrupt', target: sessionId, by, ok: stopped })
+    return { session: sessionId, stopped }
+  }
   /**
    * Stop the Router: deliveries bound for its conversation wait in the durable queue instead of being handed over.
    * Tickets and their workers are untouched, and the conversation keeps its history and its identity.
@@ -118,7 +133,7 @@ export class Control {
    *
    * Deletion is the host's own: the archived conversation stops receiving turns (the host's `agent/pre-step` gate reads
    * the archive set), is detached from every Workspace that accounted for it, and loses its projection-cache row. The
-   * append-only event log is left on disk on purpose — see {@link DeleteReport.log}.
+   * result reports whether the event log could also be removed — see {@link DeleteReport.log}.
    * @param sessionId - the conversation to delete.
    * @param confirm - must be true; the API asks for it so a stray request cannot delete a conversation.
    * @param by - who asked, recorded in the audit trail.
@@ -137,17 +152,34 @@ export class Control {
       audit(this.host.store, { action: 'session.delete', target: sessionId, by, ok: false, note: 'notDeletable' })
       throw new ControlError('notDeletable', 'Only a worker conversation or a router-level conversation can be deleted', 409)
     }
+    return this.remove(sessionId, kind, by)
+  }
+  /** Only after the project archive was read back. Never force-stop a worker that resumed during handoff. */
+  async retireWorker(sessionId: string, unchanged: () => boolean): Promise<DeleteReport> {
+    // A successful replacement has already moved the live ownership to the successor.
+    if (this.host.inactive?.(sessionId) || this.host.routers?.protectsSession(sessionId) || !unchanged()) throw new Error('Worker changed during handoff')
+    return this.remove(sessionId, 'worker', 'tool', unchanged)
+  }
+  private async remove(sessionId: string, kind: DeleteReport['kind'], by: ControlOrigin, unchanged?: () => boolean): Promise<DeleteReport> {
     const live = this.host.context.agents.get(sessionId as SessionId)
     // Stop the conversation's own work first: the archive gate blocks later steps, and the stop requests the running ones.
-    live?.cancel({ kind: 'user' }, { keepInbox: true })
+    if (!unchanged) live?.cancel({ kind: 'user' }, { keepInbox: true })
     try {
-      await this.host.context.workspaceRegistry.archiveSession(sessionId as SessionId, { stopActivity: true })
+      if (unchanged) {
+        await this.host.context.workspaceRegistry.archiveSession(sessionId as SessionId)
+        if (!unchanged()) {
+          await this.host.context.workspaceRegistry.unarchiveSession(sessionId as SessionId)
+          throw new Error('Worker changed while archiving; original log retained')
+        }
+      } else await this.host.context.workspaceRegistry.archiveSession(sessionId as SessionId, { stopActivity: true })
     } catch (error) {
       audit(this.host.store, { action: 'session.delete', target: sessionId, by, ok: false, note: String(error).slice(0, 200) })
       throw new ControlError('deleteFailed', `The host refused to delete the conversation: ${error instanceof Error ? error.message : String(error)}`, 400)
     }
+    this.host.retireWatches?.(sessionId)
+    this.host.onArchived?.(sessionId)
     const detached: string[] = []
-    const workspaces = [...this.host.context.workspaceRegistry.list()].filter(item => item.sessionIds.includes(sessionId as SessionId))
+    const workspaces = [...await this.host.context.workspaceRegistry.list()].filter(item => item.sessionIds.includes(sessionId as SessionId))
     for (const workspace of workspaces) {
       try { await workspace.detachSession(sessionId as SessionId); detached.push(workspace.title) }
       catch (error) { this.host.context.logger.warn('dsh-superagent could not detach %s from workspace %s: %s', sessionId, workspace.id, String(error)) }
@@ -233,6 +265,9 @@ export interface ControlHost {
   readonly masterId: () => string
   /** Durable plugin ownership, never inferred from a session ID prefix. */
   readonly ownsWorker?: (sessionId: string) => boolean
+  readonly inactive?: (sessionId: string) => boolean
+  readonly retireWatches?: (sessionId: string, keep?: ReadonlySet<string>) => void
+  readonly onArchived?: (sessionId: string) => void
   /** The managed-Router registry, when one exists: it proves a replaced main Router was archived before deletion. */
   readonly routers?: Pick<RouterRegistry, 'protectsSession'>
   /** Schedules a pass, which is what dispatches the deliveries a start released. */

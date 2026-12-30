@@ -21,7 +21,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import type { WatchObservation, WatchRun } from './worker-watchdog.ts'
+import type { AbandonedWorkerTurn, WatchObservation, WatchRun } from './worker-watchdog.ts'
 import type { WatchOptions } from './worker-watchdog.ts'
 import { PATROL_DEFAULTS } from './patrol.ts'
 import type { Ticket } from '../core/model.ts'
@@ -72,6 +72,8 @@ export interface Probed {
   /** Actual DSH turn ordinal backing `answer`; never inferred from a hand-off boundary. */
   readonly turn?: number
   readonly turnCompleted?: boolean
+  /** A turn of this hand-off closed without completing, with whatever it left; see `abandonedWorkerTurn`. */
+  readonly abandoned?: AbandonedWorkerTurn
   readonly detail?: string
 }
 
@@ -137,6 +139,9 @@ export async function probeAgent(deps: Pick<WatchHostDeps, 'context'>, run: Watc
       answer: busy ? '' : seen.answer,
       ...!busy && seen.turn !== undefined ? { turn: seen.turn } : {},
       turnCompleted: !busy && seen.turnCompleted,
+      // A closed turn stays evidence while the worker is busy again: an abandoned hand-off must not need a window in
+      // which the conversation happens to look idle before the Router hears about it.
+      ...seen.abandoned === undefined ? {} : { abandoned: seen.abandoned },
     }
   } catch (error) {
     // A thrown resolution is a host that could not answer, which is `unknown` and never `missing`.
@@ -163,19 +168,26 @@ export function lastCompletedTurn(events: readonly SessionEvent[], from = events
  * The last plain-text assistant reply bounded by this hand-off and a matching completed DSH turn.
  *
  * A plain assistant reply is not a result on its own. It counts only when all of this holds: the turn that carries it
- * began at or after the hand-off boundary (`from`), that turn ended with `reason.kind === 'completed'`, the reply is the
+ * began at or after `from` (or consumed the exact steered input after `from`), ended with `reason.kind === 'completed'`, the reply is the
  * turn's final `assistant/message`, it is not `interrupted`, it carries no tool-call block, and its text is non-empty.
  * `meaningfulWorkerAnswer` then rejects a reply that only announces future work. Everything else — a reply to a later
  * question, a turn that opened before the boundary, an interrupted turn, "I'll start now" — leaves completion unproven.
  * Unproven is *no evidence*, so the watchdog may ask for status; it must never read it as proof of a stall, which is why
  * a run that stays here is retired rather than re-announced when a new deployment takes over.
  */
-export function completedWorkerTurn(events: readonly SessionEvent[], from: number): CompletedWorkerTurn | undefined {
+export function completedWorkerTurn(events: readonly SessionEvent[], from: number, dispatched?: string): CompletedWorkerTurn | undefined {
   if (!Number.isSafeInteger(from) || from < 0 || from > events.length) throw new Error('The session snapshot cannot prove the hand-off boundary')
   let start = events.length - 1
-  while (start >= from && events[start]!.type !== 'turn/start') start--
-  const opened = start >= from ? events[start] : undefined
+  const floor = dispatched ? 0 : from
+  while (start >= floor && events[start]!.type !== 'turn/start') start--
+  const opened = start >= floor ? events[start] : undefined
   if (opened?.type !== 'turn/start' || opened.seq !== start || !Number.isSafeInteger(opened.data.turn) || opened.data.turn < 0) return undefined
+  // A next-step hand-off joins an open turn. Never attribute an unrelated turn to an unread message.
+  if (dispatched) {
+    const index = events.findLastIndex(event => event.type === 'user/message' && event.data.id === dispatched)
+    if (index < from || index <= start) return undefined
+    from = index
+  }
   const turn = opened.data.turn
   const first = Math.max(from, events.length - TAIL_EVENTS)
   const tail = events.slice(first)
@@ -202,8 +214,73 @@ export function completedWorkerTurn(events: readonly SessionEvent[], from: numbe
   return answer ? { turn, answer } : undefined
 }
 
+/**
+ * The newest turn that had already closed without completing, and whatever it left behind.
+ *
+ * A turn whose end reason is not `completed` can never satisfy `completedWorkerTurn`, so a hand-off cut short by an
+ * abort, a block or a token ceiling has no way to speak again: the watchdog holds such a conversation blind and the run
+ * it registered sits at "tracking" for the rest of its life. This is the evidence that closes that gap without touching
+ * the hold that keeps the watchdog from resuming the worker.
+ *
+ * Attribution follows the same proof a completion copy needs — the turn must carry this hand-off's boundary, whether it
+ * is a turn this hand-off opened or the open turn its steered input joined — and the answer may be empty, because dying
+ * mid-tool is exactly the case where the Router must still hear that the hand-off ended. `superseded` says the
+ * conversation has since opened another turn: the hand-off is past its own turn and what happens next belongs to a
+ * newer hand-off, so an absence-of-report notice would only add noise.
+ */
+export function abandonedWorkerTurn(events: readonly SessionEvent[], from: number, dispatched?: string): AbandonedWorkerTurn | undefined {
+  if (!Number.isSafeInteger(from) || from < 0 || from > events.length) throw new Error('The session snapshot cannot prove the hand-off boundary')
+  // This hand-off's own turn, not the newest one: a turn that later completed belongs to the completion copy.
+  let start = -1
+  if (dispatched) {
+    const consumed = events.findLastIndex(event => event.type === 'user/message' && event.data.id === dispatched)
+    if (consumed < from) return undefined
+    start = consumed
+    while (start >= 0) {
+      const event = events[start]
+      if (event?.type === 'turn/start' && Number.isSafeInteger(event.data.turn)) break
+      start--
+    }
+  } else {
+    start = events.findIndex((event, index) => index >= from && event.type === 'turn/start' && Number.isSafeInteger(event.data.turn))
+  }
+  const opened = start >= 0 ? events[start] : undefined
+  if (opened?.type !== 'turn/start' || opened.seq !== start || !Number.isSafeInteger(opened.data.turn) || opened.data.turn < 0) return undefined
+  const turn = opened.data.turn
+  const end = events.findIndex(event => event.type === 'turn/end' && event.data.turn === turn && event.seq > start)
+  // No closer yet: the hand-off's turn is live work, and nothing may be concluded about it.
+  if (end < 0) return undefined
+  const closed = events[end]
+  // A misplaced ordinal means this is not the canonical log; "no evidence" is the honest answer, not a verdict.
+  if (closed?.type !== 'turn/end' || closed.seq !== end || closed.data.reason.kind === 'completed') return undefined
+  const first = Math.max(start + 1, end - TAIL_EVENTS)
+  const tail = events.slice(first, end)
+  for (let index = 0; index < tail.length; index++) {
+    if (tail[index]!.seq !== first + index) throw new Error('The session snapshot has a discontinuous seq')
+  }
+  let message: SessionEvent<'assistant/message'> | undefined
+  for (const event of tail) {
+    if (event.type === 'assistant/message') message = event.data.turn === turn ? event : undefined
+    else if (event.type === 'user/message' || event.type === 'step/start' || event.type === 'assistant/attempt'
+      || event.type === 'tool/call' || event.type === 'tool/result') message = undefined
+  }
+  const answer = message !== undefined && !message.data.interrupted
+    && !message.data.message.content.some(block => block.type === 'tool-call')
+    ? message.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
+  return { turn, answer, reason: String(closed.data.reason.kind),
+    superseded: events.slice(end + 1).some(event => event.type === 'turn/start') }
+}
+
+/** A bounded read of this hand-off's abandoned turn from a snapshot this process already holds. */
+export function abandonedEvidenceOf(agent: Agent | undefined, run: WatchRun): AbandonedWorkerTurn | undefined {
+  if (agent === undefined) return undefined
+  try { return abandonedWorkerTurn(agent.session.snapshotEvents(), run.from, run.expectsAnswer ? run.messageId : undefined) }
+  catch { return undefined }
+}
+
 /** A single immutable snapshot binds the reply, its turn boundaries and activity to this hand-off's seq. */
-function tailOf(agent: Agent, run: WatchRun): { lastActivity?: number; answer: string; turn?: number; turnCompleted: boolean } {
+function tailOf(agent: Agent, run: WatchRun): { lastActivity?: number; answer: string; turn?: number; turnCompleted: boolean;
+  abandoned?: AbandonedWorkerTurn } {
   const events = agent.session.snapshotEvents()
   if (!Number.isSafeInteger(run.from) || run.from < 0 || run.from > events.length)
     throw new Error('The session snapshot cannot prove the hand-off boundary')
@@ -215,13 +292,15 @@ function tailOf(agent: Agent, run: WatchRun): { lastActivity?: number; answer: s
   }
   const last = tail.at(-1)
   const lastActivity = typeof last?.time === 'number' && Number.isFinite(last.time) ? last.time : undefined
-  const completed = completedWorkerTurn(events, run.from)
+  const completed = completedWorkerTurn(events, run.from, run.expectsAnswer ? run.messageId : undefined)
+  const abandoned = abandonedWorkerTurn(events, run.from, run.expectsAnswer ? run.messageId : undefined)
   return { ...lastActivity === undefined ? {} : { lastActivity }, answer: completed?.answer ?? '',
-    ...completed === undefined ? {} : { turn: completed.turn }, turnCompleted: completed !== undefined }
+    ...completed === undefined ? {} : { turn: completed.turn }, turnCompleted: completed !== undefined,
+    ...abandoned === undefined ? {} : { abandoned } }
 }
 
 /** A failed read is unknown, not an idle worker. An absent optional jobs service means there are no shell jobs. */
-function backgroundOf(ctx: Context, agent: Agent): boolean {
+export function backgroundOf(ctx: Context, agent: Agent): boolean {
   // jobs is optional: a Cordis service property throws when this plugin did not inject it.
   const jobs = (typeof ctx.get === 'function' ? ctx.get('jobs') : (ctx as unknown as { jobs?: unknown }).jobs) as
     { list(caller: string): readonly { status?: string }[] } | undefined

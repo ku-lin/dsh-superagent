@@ -114,3 +114,14 @@ describe('gateWorkspace — over the module layer service, fail-open', () => {
     expect(await gateWorkspace(broken, 'w')).toEqual({ refused: false })
   })
 })
+describe('workspace module refusal', () => {
+  it('reports the exact reason when a scope module is not loaded', async () => {
+    const service: ModuleLayerService = {
+      states: async () => ({ sample: { isolation: 'scope', state: 'not-loaded' } }),
+      stateOfWorkspace: async workspaceId => ({ workspaceId, moduleIds: ['sample'], loaded: false, reason: 'module-not-loaded:sample' }),
+    }
+    const result = await gateWorkspace(service, 'fixture-workspace')
+    expect(result.refused).toBe(true)
+    if (result.refused) expect(result.reason).toBe('模块 sample 未加载（not-loaded）')
+  })
+})

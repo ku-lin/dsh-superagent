@@ -29,7 +29,7 @@ export interface EffectPayloads {
   delivery: { ticketId: string }
   /** Steer a report or a candidate into the main Session; the key is the request ID. `queue` delivers it as the next turn
    * instead of steering the running one, which is how a message for the Router waits for its turn. */
-  relay: { text: string; queue?: true; sessionId?: string }
+  relay: { text: string; queue?: true; sessionId?: string; human?: true }
   /** One automatic worker-completion copy on its own ordered queue, so an undeliverable copy cannot block Router messages. */
   completion: { text: string; sessionId: string; completion: CompletionRelay }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */

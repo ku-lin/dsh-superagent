@@ -20,8 +20,23 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { FailureRecord } from './failures.ts'
 
 /** What changed, as one name the panel maps to the routes it must refetch. */
-export const STREAM_TOPICS = ['tasks', 'tickets', 'sessions', 'failures', 'state', 'router', 'settings', 'overview'] as const
+export const STREAM_TOPICS = ['tasks', 'tickets', 'sessions', 'failures', 'state', 'router', 'settings', 'overview', 'chat', 'router-message'] as const
 export type StreamTopic = typeof STREAM_TOPICS[number]
+
+/** One lifecycle frame: the stage a Router message reached and the event sequences behind it. */
+export interface RouterMessageFrame {
+  readonly sessionId: string
+  readonly messageId: string
+  readonly requestId: string
+  readonly stage: import('./api.ts').ChatPhase
+  readonly source: import('./api.ts').ChatSource | null
+  readonly receivedSeq: number
+  readonly inboxSeq: number | null
+  readonly consumedSeq: number | null
+  readonly answeredSeq: number | null
+  readonly revision: number
+  readonly updatedAt: number
+}
 
 /** One pushed frame: the topic, the monotonic revision, and at most one failure record when the topic is `failures`. */
 export interface StreamEvent {
@@ -31,6 +46,9 @@ export interface StreamEvent {
   readonly at: string
   /** The record that caused a `failures` push, so the list can prepend it without a refetch. */
   readonly failure?: FailureRecord
+  readonly chat?: Pick<import('./api.ts').ChatReceipt, 'sessionId' | 'messageId' | 'requestId' | 'status' | 'updatedAt' | 'revision'>
+  /** The `router-message` push: one message's lifecycle stage and the sequences that produced it. */
+  readonly message?: RouterMessageFrame
 }
 
 /** How often a comment is written so a proxy or a sleeping client notices a dead peer. */
@@ -69,11 +87,12 @@ export class StreamHub {
    * @param topic - what changed.
    * @param failure - the record behind a `failures` push, when there is one.
    */
-  publish(topic: StreamTopic, failure?: FailureRecord): void {
+  publish(topic: StreamTopic, failure?: FailureRecord, chat?: StreamEvent['chat'], message?: RouterMessageFrame): void {
     const revision = (this.revisions.get(topic) ?? 0) + 1
     this.revisions.set(topic, revision)
     if (!this.subscribers.size) return
-    const event: StreamEvent = { topic, revision, at: new Date().toISOString(), ...failure ? { failure } : {} }
+    const event: StreamEvent = { topic, revision, at: new Date().toISOString(), ...failure ? { failure } : {}, ...chat ? { chat } : {},
+      ...message ? { message } : {} }
     const frame = `event: change\ndata: ${JSON.stringify(event)}\n\n`
     for (const subscriber of [...this.subscribers]) {
       try { subscriber.send(frame) } catch { this.subscribers.delete(subscriber) }

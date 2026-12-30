@@ -143,7 +143,7 @@ export type SkillStub = {
   get?: (name: string, options?: unknown) => Promise<{ name: string; content: string } | undefined>
 }
 
-export async function startRuntime(seed?: (store: Store) => void, skills?: SkillStub) {
+export async function startRuntime(seed?: (store: Store) => void, skills?: SkillStub, parallelDispatch = true) {
   const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
@@ -182,6 +182,7 @@ export async function startRuntime(seed?: (store: Store) => void, skills?: Skill
    * The client's Workspaces. `initializeDefault` answers which one the client shows; a test may replace it to prove that a
    * worker conversation joins that Workspace instead of one made from its ticket directory.
    */
+  const policies = new Map<string, () => string>()
   const workspaceRegistry = {
     create: vi.fn(async (cwd: string) => ({ id: cwd, path: cwd })),
     initializeDefault: vi.fn(async (_fallback: () => Promise<string>) => undefined as { id: string; path?: string } | undefined),
@@ -202,7 +203,10 @@ export async function startRuntime(seed?: (store: Store) => void, skills?: Skill
       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
       agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
       agentCtx.reflect.provide('skills', skills ?? { register: () => () => {} })
-      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: (part: { name: string; text: (ctx: object) => string }) => {
+        if (part.name === 'dsh-superagent-policy') policies.set(sessionId, () => part.text({}))
+        return () => policies.delete(sessionId)
+      } })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
         // A pending message taken out, as DSH's inbox does by its id.
         remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
@@ -214,13 +218,14 @@ export async function startRuntime(seed?: (store: Store) => void, skills?: Skill
       // the Session's history, unless it is `cut` off before, as a cancel in its pre-step does; DSH says each.
       const taken = new Set<string>()
       let turn = 0
+      let seq = 0
       const take = (starts: boolean, cut = false) => {
         const agent = agents.get(sessionId)!
         const queued = starts ? inbox.nextTurn.filter(message => !taken.has(message.id)).slice(0, 1) : []
         for (const message of [...inbox.nextStep.filter(item => !taken.has(item.id)), ...queued]) {
           taken.add(message.id)
           ctx.emit('agent/inbox/claimed', { agent, message, turn } as never)
-          if (!cut) ctx.emit('session/event', session as never, { type: 'user/message', data: message } as never)
+          if (!cut) ctx.emit('session/event', session as never, { type: 'user/message', seq: seq++, time: Date.now(), data: message } as never)
         }
       }
       steps.set(sessionId, () => { take(false) })
@@ -278,7 +283,7 @@ export async function startRuntime(seed?: (store: Store) => void, skills?: Skill
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)
   seeded.close()
-  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
+  const runtime = new Runtime(ctx, testMachine({ stateDir: directory, parallelDispatch }), vi.fn())
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()
@@ -322,7 +327,7 @@ export async function startRuntime(seed?: (store: Store) => void, skills?: Skill
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+  return { runtime, ctx, directory, agents, tools, policies, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
     jobs, subagents, step, claim, workspaceRegistry }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

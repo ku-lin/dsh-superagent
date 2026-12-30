@@ -28,6 +28,25 @@ it('isolates projects, preserves raw context across reopen, and deduplicates sou
  expect(next.read('r1').snapshot.revision).toBe(2)
  expect(() => next.bind('r1', 'p2')).toThrow('another project')
 })
+it('searches only visible messages from the bound project, including nested replies, with a legacy summary fallback', () => {
+  const { knowledge: k } = open()
+  k.bind('a', 'p'); k.bind('b', 'other')
+  k.checkpoint(k.read('a').receipt, [], '上代摘要：改为 SQLite')
+  const raw = [
+    { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '决定使用 SQLite' }] } },
+    { seq: 2, type: 'tool/result', data: { content: [{ type: 'text', text: 'hidden' }] } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [
+      { type: 'reasoning', text: 'hidden' }, { type: 'text', text: '长'.repeat(3000) + '已使用 SQLite' }] } } },
+  ].map(row => JSON.stringify(row)).join('\n')
+  k.checkpoint(k.read('a').receipt, [{ projectId: 'p', sessionId: 'old', sourceId: 's', raw }], 'latest')
+  expect(k.search('p', 'sqlite', 5)).toMatchObject([
+    { revision: 2, session_id: 'old', seq: 3, role: 'assistant', excerpt: expect.stringContaining('已使用 SQLite') },
+    { revision: 2, seq: 1, role: 'user' }, { revision: 1, role: 'summary' },
+  ])
+  expect(k.search('p', '使用', 1)).toHaveLength(1)
+  expect(k.search('p', 'hidden', 5)).toEqual([])
+  expect(k.search('other', '使用', 5)).toEqual([])
+})
 it('rejects stale, forged and reused read receipts before committing operations', () => {
  const { knowledge: k } = open(); k.bind('a', 'p'); k.bind('b', 'p')
  const stale = k.read('a').receipt

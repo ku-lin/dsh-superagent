@@ -47,7 +47,7 @@ export interface EnvironmentDeps {
   readonly run: (program: string, args: readonly string[], ms: number) => Promise<CommandResult>
   readonly disk: (path: string) => Promise<{ free: number; total: number } | undefined>
   /** The module layer's service, or undefined when it is not registered on this host. */
-  readonly moduleService?: { states(): Promise<Record<string, { state?: string; isolation?: string }>> } | undefined
+  readonly moduleService?: { states(): Promise<Record<string, { state?: string; isolation?: string; listening?: boolean }>> } | undefined
   /** Where profiles live, so the dsh-module-layer junction can be resolved. */
   readonly dshHome?: string | undefined
   /** The junction's real target, when the profile has one. */
@@ -249,7 +249,8 @@ export async function probeEnvironment(deps: EnvironmentDeps): Promise<Environme
     const service = deps.moduleService
     const states = service === undefined ? undefined : await service.states().catch(() => undefined)
     const entries = states === undefined ? [] : Object.entries(states)
-    const loaded = entries.filter(([, value]) => value.state === 'running' || value.isolation === 'process').length
+    // A process module is loaded when its port answers; state never says running for those.
+    const loaded = entries.filter(([, value]) => value.isolation === 'process' ? value.listening === true : value.state === 'running').length
     let junction: string | undefined
     if (deps.dshHome !== undefined) {
       junction = await deps.readText(`${deps.dshHome}\\profiles\\web\\node_modules\\dsh-module-layer\\.module-layer-target`).catch(() => undefined)

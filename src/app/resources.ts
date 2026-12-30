@@ -19,6 +19,7 @@ import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
+import type { MagpieState } from './magpie.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -50,6 +51,8 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'prompt-preview/<id>', holds: 'a composed prompt that orchestrator_prompts_save previewed' },
   { name: 'models', holds: 'model providers, the DSH default and each role\'s model' },
   { name: 'models/<provider>', holds: 'one provider\'s models' },
+  { name: 'magpie', holds: 'key status and last request' },
+  { name: 'magpie/<provider>', holds: 'live list, not an auth test' },
   { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
   { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes', executor: true },
 ]
@@ -70,6 +73,7 @@ export interface ResourceHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
 }
 export interface MainResourceHost extends ResourceHost {
+  readonly magpie?: MagpieState
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block'>
 }
@@ -188,10 +192,18 @@ const ROUTES: readonly Route[] = [
     if (body === undefined) throw new Error('Unknown preview for this Session')
     return text(read, body)
   }],
+  ['magpie', read => main(read).magpie?.status() ?? { unavailable: true }],
+  ['magpie/', async read => {
+    const result = await main(read).magpie?.discover(read.rest, read.signal)
+    if (!result?.items) return result ?? { unavailable: true }
+    const { items, ...summary } = result
+    return { ...summary, ...list(read, (offset, count) => items.slice(offset, offset + count)) }
+  }],
   ['models', async read => {
     const host = main(read), catalog = await host.context.sessionController.modelCatalog(), settings = host.store.settings()
     const roles = { orchestrator: settings.eval.model, worker: settings.executor.model }
     return { default: catalog.default, roles, failures: catalog.failures,
+      ...(host.magpie && catalog.groups.some(g => g.id === 'magpie' || g.id.startsWith('magpie-')) ? { credential_status: 'magpie' } : {}),
       providers: catalog.groups.map(group => ({ id: group.id, name: group.name, count: group.models.length, read: `models/${group.id}` })) }
   }],
   ['models/', async read => {

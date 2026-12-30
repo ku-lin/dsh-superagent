@@ -26,6 +26,8 @@ import { detectLoop, LOOP_DEFAULTS, type LoopAction, type LoopOptions, type Loop
 /** What the guard needs from its host; the Router passes its own delivery and event plumbing. */
 export interface LoopGuardHost {
   readonly context: Context
+  /** Bounded progress reads already conclude their own turn; do not cancel it a second time. */
+  readonly boundedProgress?: boolean
   /** Steer a directive into the Router's conversation without queueing a new turn behind the cancelled one. */
   steer(sessionId: string, text: string): Promise<boolean>
   /** Record the intervention durably, so a later reader can see why the Router changed course. */
@@ -350,7 +352,9 @@ export class LoopGuard {
   private evaluate(sessionId: string): LoopReport {
     const trace = this.trace(sessionId)
     const facts = trace.facts()
-    const report = detectLoop(facts, this.options)
+    // Preserve the visible trace and failure detection. Only the dedicated per-input limiter owns passive repeats.
+    const report = detectLoop(this.host.boundedProgress ? { ...facts, actions: facts.actions.filter(action =>
+      action.name !== 'orchestrator_worker_progress' || action.failure !== undefined) } : facts, this.options)
     // A retired generation cannot be helped by this guard: its every call is refused by the plugin's own decoration, so the
     // repeat is the refresh having taken effect, not an approach that failed. Report it as the terminal conclusion it is and
     // steer nothing, or the guard would be dispatching advice into a Session nobody can use.

@@ -16,6 +16,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { RouterTrace } from './router-trace.tsx'
+import { visiblePoll } from './visible-poll.ts'
 import { loadRailTasks, type RailResult, type RailTask } from './task-rail-data.ts'
 import { Workboard } from './workboard.tsx'
 import type { T } from './text.ts'
@@ -118,16 +119,14 @@ export function TaskRail({ t }: { t: T }) {
   }, [])
   useEffect(() => {
     let live = true
-    const read = (): void => {
-      void loadRailTasks().then(next => {
+    const stop = visiblePoll(async () => {
+      await loadRailTasks().then(next => {
         if (!live) return
         setResult(next)
         setAt(new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
       }, (failure: unknown) => { if (live) setResult({ tasks: [], error: String(failure), hasEdges: false }) })
-    }
-    read()
-    const timer = setInterval(read, POLL_MS)
-    return () => { live = false; clearInterval(timer) }
+    }, POLL_MS)
+    return () => { live = false; stop() }
   }, [])
   if (result === undefined) return <div className="dt-iter"><p className="dt-iter-hint">{t('loading')}</p></div>
   const separator = ' · '

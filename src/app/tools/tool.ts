@@ -26,9 +26,9 @@ export function readTool(description: string, executor: boolean,
     description,
     schema: z.object({
       resource: z.string().min(1).describe(`The resource, one of: ${resourceGrammar(executor)}.`),
-      offset: z.number().int().min(0).default(0).describe('Copy next_offset from the previous page; it counts characters of a text and items of a list.'),
+      offset: z.number().int().min(0).default(0).describe('Use next_offset.'),
       limit: z.number().int().min(1).max(8000).optional()
-        .describe('Characters of a text, 4000 by default and 8000 at most, or items of a list, 20 by default and 50 at most.'),
+        .describe('Default/max: 4000/8000 characters or 20/50 items.'),
     }).strict(),
     execute: async (args, signal) => read(args.resource, args.offset, args.limit, signal),
   })

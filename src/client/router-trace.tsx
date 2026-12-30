@@ -12,6 +12,7 @@
  * @module dsh-superagent/src/client/router-trace
  */
 import { useEffect, useState } from 'react'
+import { visiblePoll } from './visible-poll.ts'
 import { argumentLine, loadRouterTrace, outcomeOf, type TraceResult } from './router-trace-data.ts'
 import type { T } from './text.ts'
 
@@ -30,10 +31,11 @@ export function RouterTrace({ t }: { t: T }) {
   const [trace, setTrace] = useState<TraceResult | undefined>(undefined)
   useEffect(() => {
     let live = true
-    const read = (): void => { void loadRouterTrace().then(next => { if (live) setTrace(next) }) }
-    read()
-    const timer = setInterval(read, POLL_MS)
-    return () => { live = false; clearInterval(timer) }
+    const stop = visiblePoll(async () => {
+      const next = await loadRouterTrace()
+      if (live) setTrace(next)
+    }, POLL_MS)
+    return () => { live = false; stop() }
   }, [])
   if (trace === undefined) return <div className="dt-trace"><p className="dt-iter-hint">{t('loading')}</p></div>
   const rows = [...trace.actions].reverse()

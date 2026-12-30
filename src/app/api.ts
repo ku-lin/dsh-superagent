@@ -16,6 +16,18 @@ import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
 
+export type ChatPhase = 'accepted' | 'waiting' | 'read' | 'responding' | 'answered' | 'paused' | 'failed' | 'recovering'
+/** The one trusted origin a receipt keeps: a person's panel message, or a message DSH itself recorded as a user RPC. */
+export type ChatSource = 'human' | 'native'
+export interface ChatReceipt {
+  sessionId: string; requestId: string; messageId: string; text: string; status: ChatPhase; origin: 'panel' | 'native'
+  /** The trusted origin marker; absent on rows written before it existed. */
+  source?: ChatSource | null
+  /** Durable local admission order. Inbox, consumption and answer refer to DSH Session event sequences. */
+  receivedSeq: number; inboxSeq: number | null; consumedSeq: number | null; answeredSeq: number | null
+  receivedAt: number; updatedAt: number; revision: number; answer: string | null; turn: number | null
+}
+export interface ChatItem { role: 'user' | 'assistant'; text: string; dispatched: string[]; messageId?: string; seq?: number }
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
 export type TicketFilter = typeof TICKET_FILTERS[number]
@@ -43,6 +55,8 @@ export interface Api {
   'GET search': { query: { q: string }; response: SearchView }
   'GET sources': { response: SourceStatusView[] }
   'GET settings': { response: SettingsView }
+  /** Force a bounded fresh model-catalog read for the Router page; disabled routers do no lookup. */
+  'POST model-router/refresh': { response: { refreshed: boolean; error?: string } }
   'POST sources/:id/labels': { response: { added: string[] } }
   'GET threads': { query?: Paged & { filter?: ThreadFilter }; response: ThreadListView }
   'GET threads/:key': { query?: { limit?: number; before?: string; around?: string }; response: ThreadDetailView }
@@ -65,7 +79,7 @@ export interface Api {
    'GET router-workspace': { response: { id: string; path: string } }
   /** The permanent router conversation: its last exchanges, and the route that speaks into it. `queued` marks a message a
    * stopped Router holds instead of delivering. */
-  'GET router-chat': { query?: { limit?: number }; response: { sessionId: string; items: { role: 'user' | 'assistant'; text: string; dispatched: string[] }[] } }
+  'GET router-chat': { query?: { limit?: number; receiptsOnly?: number; requestId?: string }; response: { sessionId: string; items: ChatItem[]; receipts?: ChatReceipt[] } }
   /** The Router's current visual trace: bounded, event-backed data, never a re-rendered Python or tool source listing. */
   'GET router-trace': { response: {
     sessionId: string
@@ -74,8 +88,9 @@ export interface Api {
     actions: readonly { name: string; arguments: string; done: boolean; failure?: string }[]
     silentTurns: number
   } }
-  /** Delivers one message into the router conversation. */
-  'POST router-chat': { body: { text: string }; response: { sent: true; queued?: true } }
+  /** Delivers one message into the router conversation. `accepted` is true for a new admission and `replayed` for a
+   * repeat of the same `requestId`; `stage` is the lifecycle stage the receipt is in after the call. */
+  'POST router-chat': { body: { text: string; requestId?: string }; response: ChatReceipt & { sent: true; queued?: true; accepted: true; replayed: boolean; stage: ChatPhase } }
   /** Stop the Router: its conversation keeps its history, and further messages wait in the queue. Tickets keep running. */
   'POST router/stop': { body: { reason?: string }; response: RouterSwitch }
   /** Start the Router again: the held messages are handed over in arrival order. */
@@ -84,6 +99,8 @@ export interface Api {
   'DELETE sessions/:id': { query?: { confirm?: string }; response: DeleteReport }
   /** Subagent-origin conversations this deployment still holds; the manual cleanup list, never an automatic sweep. */
   'GET delegated-sessions': { response: { items: { sessionId: string; updatedAt: number; running: boolean; title?: string }[]; total: number } }
+  'GET workers/:session/progress': { query?: { after_seq?: number }; response: import('./worker-progress.ts').WorkerProgress }
+  'POST workers/:session/interrupt': { response: { session: string; stopped: boolean } }
   'GET router-events': { response: { counts: { type: string; count: number }[] } }
   'GET router-event-sample': { query?: { type?: string }; response: { found: string | null } }
   /**
@@ -187,7 +204,7 @@ export interface ManagedRouterApi {
     response: {
       identity: RouterIdentity
       /** How much conversation text moved into the archive: the Session it came from, its event count, and its bytes. */
-      archived: { sessionId: string; events: number; bytes: number }
+      archived: { sessionId: string; events: number; bytes: number; released?: boolean }
       sourceId: string
     }
   }

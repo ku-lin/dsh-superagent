@@ -36,9 +36,9 @@ async function call<T>(path: string, init: { method: string; body?: unknown; tim
  * Both come from `GET state` and `GET router-sessions`, which the page already polls, so the stop and start buttons, the
  * "stopped since" line and the one row that offers no delete button never disagree with the host's own records.
  */
-export function loadRouterState(): Promise<{ router: RouterSwitch; masterId: string }> {
+export function loadRouterState(snapshot?: Promise<{ masterId: string }>): Promise<{ router: RouterSwitch; masterId: string }> {
   return Promise.all([call<{ router: RouterSwitch; masterId: string }>('state', { method: 'GET' }),
-    call<{ masterId: string }>('router-sessions', { method: 'GET' })]).then(([state, sessions]) =>
+    snapshot ?? call<{ masterId: string }>('router-sessions', { method: 'GET' })]).then(([state, sessions]) =>
     ({ router: state.router, masterId: sessions.masterId || state.masterId }))
 }
 
@@ -95,7 +95,11 @@ export function loadDelegatedSessions(): Promise<DelegatedSessionRow[]> {
   return call<{ items: DelegatedSessionRow[] }>('delegated-sessions', { method: 'GET' }).then(value => value.items)
 }
 /** What a refresh answers: the new generation, and exactly which archive it committed. */
-export interface RefreshOutcome { identity: ManagedRouterRow; archived: number; sourceId: string }
+export interface RefreshOutcome {
+  identity: ManagedRouterRow
+  archived: { sessionId: string; events: number; bytes: number; released?: boolean }
+  sourceId: string
+}
 
 /** Every Router this host has bound to a project, with the Session that is its current generation. */
 export function loadManagedRouters(): Promise<ManagedRouterRow[]> {

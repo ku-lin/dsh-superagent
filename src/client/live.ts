@@ -55,7 +55,7 @@ const PUSHED_LIMIT = 50
  * a hand-written SSE reader usually gets wrong.
  * @param onEvent - called for every change frame, so a view can refetch the routes it owns.
  */
-export function useLive(onEvent?: (event: StreamEvent) => void): Live {
+export function useLive(onEvent?: (event: StreamEvent) => void, firstRetryMs: number = RETRY_MS[0]): Live {
   const [connected, setConnected] = useState(false)
   const [offline, setOffline] = useState(false)
   const [revisions, setRevisions] = useState<Record<string, number>>({})
@@ -99,7 +99,8 @@ export function useLive(onEvent?: (event: StreamEvent) => void): Live {
       if (disposed) return
       setConnected(false)
       setOffline(true)
-      const wait = RETRY_MS[Math.min(attempt++, RETRY_MS.length - 1)]!
+      const wait = attempt === 0 ? firstRetryMs : RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]!
+      attempt++
       timer = setTimeout(() => { void run() }, wait)
     }
     /** Apply one frame: `hello` opens the stream, `change` bumps a topic. Comments and other events are ignored. */
@@ -137,7 +138,7 @@ export function useLive(onEvent?: (event: StreamEvent) => void): Live {
       clearTimeout(timer)
       stop?.abort()
     }
-  }, [])
+  }, [firstRetryMs])
   const refresh = useCallback(() => { setGeneration(current => current + 1) }, [])
   return { connected, offline, revisions, failures, refresh, generation }
 }

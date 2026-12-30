@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ControlRefusal, loadManagedRouters, refreshRouter, type ManagedRouterRow } from './router-control.ts'
 import type { T } from './text.ts'
+import { visiblePoll } from './visible-poll.ts'
 
 /** Standard header inputs plus the host's existing workspace navigation. */
 export interface RouterRefreshProps {
@@ -27,6 +28,7 @@ function BoundRouterRefresh({ t, sessionId, openSession }: RouterRefreshProps & 
   const [successor, setSuccessor] = useState<string>()
   const [navigated, setNavigated] = useState(false)
   const nextSession = useRef<string>()
+  const retained = useRef(false)
   const navigationDone = useRef(false)
   // State alone cannot exclude two clicks in the same render (or a reentrant confirmation).
   const inFlight = useRef(false)
@@ -36,10 +38,10 @@ function BoundRouterRefresh({ t, sessionId, openSession }: RouterRefreshProps & 
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
-    const read = (): void => {
+    const read = async (): Promise<void> => {
       if (controller.signal.aborted || inFlight.current || nextSession.current !== undefined) return
       const request = ++reads.current
-      void loadManagedRouters().then(rows => {
+      await loadManagedRouters().then(rows => {
         if (controller.signal.aborted || request !== reads.current || inFlight.current || nextSession.current !== undefined) return
         const row = rows.find(item => item.sessionId === sessionId)
         currentBinding.current = row
@@ -49,9 +51,8 @@ function BoundRouterRefresh({ t, sessionId, openSession }: RouterRefreshProps & 
       })
     }
     reloadBinding.current = read
-    read()
-    const timer = setInterval(read, POLL_MS)
-    return () => { controller.abort(); ++reads.current; clearInterval(timer) }
+    const stop = visiblePoll(read, POLL_MS)
+    return () => { controller.abort(); ++reads.current; stop() }
   }, [sessionId])
   const run = useCallback(async (): Promise<void> => {
     const signal = lifetime.current?.signal
@@ -74,6 +75,7 @@ function BoundRouterRefresh({ t, sessionId, openSession }: RouterRefreshProps & 
           throw new Error('Router refresh returned an invalid successor')
         }
         nextSession.current = next.sessionId
+        retained.current = outcome.archived?.released === false
         setSuccessor(next.sessionId)
         currentBinding.current = undefined
         setBinding(undefined)
@@ -85,7 +87,7 @@ function BoundRouterRefresh({ t, sessionId, openSession }: RouterRefreshProps & 
       if (signal.aborted) return
       navigationDone.current = true
       setNavigated(true)
-      setNotice({ text: t('routerRefreshDone'), error: false })
+      setNotice({ text: t(retained.current ? 'routerRefreshRetained' : 'routerRefreshDone'), error: retained.current })
     } catch (failure) {
       if (signal.aborted) return
       const code = failure instanceof ControlRefusal ? failure.code : undefined

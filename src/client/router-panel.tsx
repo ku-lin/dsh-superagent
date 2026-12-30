@@ -5,7 +5,8 @@ import type { RouterSessionRow } from '../app/router-sessions.ts'
 import { ControlRefusal, deleteSession, loadManagedRouters, loadRouterState, loadWorkerDoneNotification, refreshRouter,
   saveWorkerDoneNotification, startRouter, stopRouter, type ExecutorSettingsBlock, type ManagedRouterRow } from './router-control.ts'
 import { Switch } from './controls.tsx'
-import { loadRouterSessions } from './router-sessions-client.ts'
+import { loadRouterSessions, loadRouterSnapshot } from './router-sessions-client.ts'
+import { visiblePoll } from './visible-poll.ts'
 import { when, type T } from './text.ts'
 
 /** Props supplied by the Settings section: translator, close callback and navigation. */
@@ -94,17 +95,17 @@ export function RouterWorkspacePanel({ t, close, openSession, openPanel }: Route
   const [refreshed, setRefreshed] = useState<string | undefined>(undefined)
   useEffect(() => {
     let live = true
-    const load = (): void => {
-      void loadRouterSessions().then(items => { if (live) { setRows(items); setError(false) } },
+    const stop = visiblePoll(async () => {
+      const snapshot = loadRouterSnapshot()
+      const rowsRead = snapshot.then(({ items }) => { if (live) { setRows(items); setError(false) } },
         () => { if (live) setError(true) })
       // A failed switch read leaves the previous value: the rows keep working without it.
-      void loadRouterState().then(value => { if (live) { setRouter(value.router); setMasterId(value.masterId) } }, () => {})
+      const stateRead = loadRouterState(snapshot).then(value => { if (live) { setRouter(value.router); setMasterId(value.masterId) } }, () => {})
       // A host that predates managed Routers answers 404 here; the page then offers no refresh button instead of erroring.
-      void loadManagedRouters().then(items => { if (live) setManaged(items) }, () => { if (live) setManaged([]) })
-    }
-    load()
-    const timer = setInterval(load, 4000)
-    return () => { live = false; clearInterval(timer) }
+      const managedRead = loadManagedRouters().then(items => { if (live) setManaged(items) }, () => { if (live) setManaged([]) })
+      await Promise.all([rowsRead, stateRead, managedRead])
+    }, 4000)
+    return () => { live = false; stop() }
   }, [])
   /** Run one control write, reporting a refusal in place instead of throwing at the page. */
   const control = async (run: () => Promise<RouterSwitch>): Promise<void> => {
@@ -132,7 +133,7 @@ export function RouterWorkspacePanel({ t, close, openSession, openPanel }: Route
     setBusy(true); setRefused(undefined); setRefreshed(undefined)
     try {
       const outcome = await refreshRouter(row.routerId, row.sessionId, row.generation)
-      setRefreshed(`${t('routerRefreshDone')}: ${outcome.identity.sessionId} (${outcome.identity.generation})`)
+      setRefreshed(`${t(outcome.archived?.released === false ? 'routerRefreshRetained' : 'routerRefreshDone')}: ${outcome.identity.sessionId} (${outcome.identity.generation})`)
       // The Router group reads durable headers, so the new generation needs a re-read rather than a local append.
       setRows(await loadRouterSessions())
       setManaged(current => current.map(item => item.routerId === row.routerId ? outcome.identity : item))

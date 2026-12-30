@@ -52,10 +52,10 @@ describe('environment probe — the four "not ready" answers stay distinct', () 
 
   it('counts loaded modules and keeps a low disk as 部分可用', async () => {
     const view = await probeEnvironment(base({
-      moduleService: { states: async () => ({ a: { state: 'running' }, b: { state: 'running' }, c: { state: 'not-loaded' } }) },
+      moduleService: { states: async () => ({ a: { state: 'running' }, b: { state: 'running' }, c: { state: 'not-loaded' }, p: { isolation: 'process', state: 'not-loaded', listening: false } }) },
       disk: async () => ({ free: 2 * 1024 ** 3, total: 500 * 1024 ** 3 }),
     }))
-    expect(item(view.items, 'module-layer')).toMatchObject({ status: 'partial', detail: { loaded: 2, total: 3 } })
+    // The process module does not answer on its port, so it is not loaded: loaded counts ports, not isolations.\n    expect(item(view.items, 'module-layer')).toMatchObject({ status: 'partial', detail: { loaded: 2, total: 4 } })
     expect(item(view.items, 'disk')).toMatchObject({ status: 'partial', reason: { code: 'disk.low' } })
   })
 

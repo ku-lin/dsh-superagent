@@ -135,12 +135,21 @@ export class PromptConflict extends Error {}
 export class Prompts {
   private readonly versions: Versions<PromptVersion>
   constructor(private readonly store: Store, private readonly maxChars: () => number, private readonly environment: () => Variable[] | undefined,
-    private readonly feishu: () => boolean) {
+    private readonly feishu: () => boolean, private readonly parallelDispatch = true) {
     this.versions = new Versions(store, KV.prompts.revision, KV.prompts.version)
+  }
+  /** Rollback omits the two built-in parallel policy paragraphs, without rewriting saved team overrides. */
+  private effective(config: PromptConfig): PromptConfig {
+    if (this.parallelDispatch) return config
+    const overrides = { ...config.overrides }
+    for (const part of ['runtime/orchestrator', 'runtime/dispatch'] as const) {
+      overrides[part] ??= { text: builtInParts()[part].text.split('\n').filter(line => !line.startsWith('For direct human work')).join('\n') }
+    }
+    return { ...config, overrides }
   }
   /** A role's prompt; the main Session's Policy section follows the settings as they are now, at each model request. */
   compose(config: PromptConfig, role: Role, variables = this.environment()): string {
-    return composePrompt(config, role, environmentSection(config, variables), role === 'orchestrator' ? policySection(this.store.settings(), config) : undefined)
+    return composePrompt(this.effective(config), role, environmentSection(config, variables), role === 'orchestrator' ? policySection(this.store.settings(), config) : undefined)
   }
   /** Returns skills to register in every Session: built-in Source skills (`feishu` only when a Feishu bot is configured) followed by team skills. */
   skills(config: PromptConfig): [string, string][] {
@@ -193,7 +202,7 @@ export class Prompts {
     })
   }
   preview(value: unknown) {
-    const config = this.validate(value)
+    const config = this.effective(this.validate(value))
     const environment = environmentSection(config, this.environment()), policy = policySection(this.store.settings(), config)
     return { orchestrator: composePrompt(config, 'orchestrator', environment, policy), worker: composePrompt(config, 'worker', environment),
       parts: { orchestrator: promptParts(config, 'orchestrator', environment, policy), worker: promptParts(config, 'worker', environment) },

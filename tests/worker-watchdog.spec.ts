@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { workerCompletionKey } from '../src/app/worker-completion.ts'
-import { WATCH_DEFAULTS, WorkerWatchdog, type WatchHost, type WatchObservation, type WatchOptions, type WatchRun } from '../src/app/worker-watchdog.ts'
+import { WATCH_DEFAULTS, WorkerWatchdog, type AbandonedWorkerTurn, type WatchHost, type WatchObservation, type WatchOptions, type WatchRun } from '../src/app/worker-watchdog.ts'
 import { deferred } from './fixtures/async.ts'
 
 const START = Date.parse('2026-11-27T00:00:00.000Z')
@@ -24,6 +24,11 @@ const answer = (text: string): WatchObservation => ({ state: 'idle', answer: tex
 const idle: WatchObservation = { state: 'idle' }
 const running = (lastActivity = START): WatchObservation => ({ state: 'running', lastActivity })
 const missing: WatchObservation = { state: 'missing' }
+/** A turn that closed without completing; the shape this observation adds to an otherwise ordinary read. */
+const cut = (over: Partial<AbandonedWorkerTurn> = {}): AbandonedWorkerTurn =>
+  ({ turn: 1, answer: '', reason: 'aborted', superseded: false, ...over })
+const abandoned = (over: Partial<AbandonedWorkerTurn> = {}): WatchObservation =>
+  ({ state: 'idle', abandoned: cut(over) })
 
 /** One watchdog over a real store on a temporary file, with the host's edges recorded and re-scriptable. */
 function harness() {
@@ -33,6 +38,7 @@ function harness() {
   const sends: { id: string; text: string }[] = []
   const failures: string[] = []
   const observed: string[] = []
+  const abandons: { run: WatchRun; evidence: AbandonedWorkerTurn; announced: boolean }[] = []
   let clock = START
   let observation: WatchObservation = idle
   let sendError: Error | undefined
@@ -50,6 +56,7 @@ function harness() {
     },
     notify: (_run, id, text) => { notices.push({ id, text }) },
     complete: (run, turn, text) => { notices.push({ id: workerCompletionKey({ routerId: run.routerId, workerId: run.sessionId, turn }), text }) },
+    abandon: (run, evidence, announced) => { abandons.push({ run, evidence, announced }) },
     fail: (_run, reason) => { failures.push(reason) },
     stopped: () => stopping,
     closing: () => shutting,
@@ -57,7 +64,7 @@ function harness() {
   }
   const watchdog = new WorkerWatchdog(host, () => OPTIONS)
   return {
-    directory, store, watchdog, notices, sends, failures, observed, host,
+    directory, store, watchdog, notices, sends, failures, observed, abandons, host,
     reopen: () => { store.close(); store = new Store(join(directory, 'orchestrator.sqlite')); return store },
     get clock() { return clock },
     set: (patch: Partial<WatchOptions>) => Object.assign(OPTIONS, patch),
@@ -691,5 +698,92 @@ describe('a deployment that inherits history', () => {
     h.see(running())
     await h.watchdog.run()
     expect(h.record('run-1').announcedIdleAt).toBeUndefined()
+  })
+})
+
+describe('a turn that ended without completing', () => {
+  it('hands the outcome to the Router once, retires the run, and never sends a probe or resumes it', async () => {
+    h.watchdog.track(run())
+    h.see(abandoned({ answer: 'Found the cause, still unverified.' }))
+    await h.watchdog.run()
+    expect(h.abandons).toEqual([{ run: run(), evidence: cut({ answer: 'Found the cause, still unverified.' }), announced: true }])
+    expect(h.record('run-1').state).toBe('completed')
+    expect(h.record('run-1').history.at(-1)?.reason).toContain('ended (aborted) without completing')
+    expect(h.sends).toEqual([])
+
+    // The record is terminal, so further passes — and any stale probe answer arriving late — cannot reopen it.
+    h.see(idle)
+    await h.watchdog.run()
+    expect(h.abandons).toHaveLength(1)
+    expect(h.record('run-1').history.filter(item => item.state === 'completed')).toHaveLength(1)
+  })
+
+  it('clears an intervention that was already in flight, since the turn can no longer answer one', async () => {
+    h.watchdog.track(run())
+    h.see(idle)
+    await h.watchdog.run()
+    h.advance(OPTIONS.idleGraceMs)
+    await h.watchdog.run()
+    expect(h.record('run-1').awaitingAnswer).toBe(true)
+
+    h.see(abandoned())
+    await h.watchdog.run()
+    const record = h.record('run-1')
+    expect(record.state).toBe('completed')
+    expect(record.pending).toBeUndefined()
+    expect(record.awaitingAnswer).toBeUndefined()
+    expect(record.alert).toBeUndefined()
+  })
+
+  it('prefers a completed turn that answered after the abandoned one', async () => {
+    h.watchdog.track(run())
+    h.see({ state: 'idle', answer: 'Fixed and verified.', turn: 3, turnCompleted: true, abandoned: cut({ turn: 2, superseded: true }) })
+    await h.watchdog.run()
+    expect(h.abandons).toEqual([])
+    expect(h.notices).toEqual([{
+      id: workerCompletionKey({ routerId: 'router-1', workerId: 'session-1', turn: 3 }),
+      text: 'Fixed and verified.',
+    }])
+  })
+
+  it.each([
+    ['ticket runs, whose executor already reports through the ticket', () => run({ ticketId: 'ticket-1', assignmentId: 'a-1' })],
+    ['hand-offs that expect no answer', () => run({ expectsAnswer: false })],
+    ['turns older than the baseline this hand-off adopted', () => run({ baselineTurn: 5 })],
+  ])('retires quietly without telling the Router: %s', async (_label, make) => {
+    h.watchdog.track(make())
+    h.see(abandoned({ turn: 1 }))
+    await h.watchdog.run()
+    expect(h.abandons).toEqual([])
+    expect(h.record('run-1').state).toBe('completed')
+    expect(h.record('run-1').history.at(-1)?.reason).toContain('before this hand-off could report it')
+  })
+
+  it('adopts its first seen turn as the baseline instead of announcing it', async () => {
+    h.watchdog.track(run({ baselineTurn: undefined }))
+    h.see(abandoned({ turn: 6 }))
+    await h.watchdog.run()
+    expect(h.abandons).toEqual([])
+    expect(h.record('run-1').run.baselineTurn).toBe(6)
+    expect(h.record('run-1').state).toBe('completed')
+  })
+
+  it('retires a run it inherited without announcing an ending it did not witness', async () => {
+    h.watchdog.track(run({ startedAt: START - 1 }))
+    await h.watchdog.run()
+    expect(h.abandons).toEqual([])
+
+    h.see(abandoned())
+    await h.watchdog.run()
+    expect(h.abandons).toEqual([{ run: expect.objectContaining({ id: 'run-1' }), evidence: cut(), announced: false }])
+    expect(h.record('run-1').state).toBe('completed')
+  })
+
+  it('still retires the run when this host has no abandonment listener', async () => {
+    h.watchdog.track(run())
+    h.host.abandon = undefined
+    h.see(abandoned())
+    await h.watchdog.run()
+    expect(h.record('run-1').state).toBe('completed')
   })
 })

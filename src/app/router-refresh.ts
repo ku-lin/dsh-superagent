@@ -8,7 +8,8 @@ export interface RouterExport {
 }
 export interface RefreshHost {
   /** Atomically admit maintenance only when idle and drained; release reopens admission. */
-  hold(sessionId: string): Promise<() => void>
+  hold(sessionId: string): Promise<() => void | Promise<void>>
+  assertDrained?(sessionId: string): void
   export(sessionId: string): Promise<RouterExport>
   /** Create without waking; return only after durable creation and preset verification. */
   create(sessionId: string, projectId: string): Promise<void>
@@ -29,11 +30,12 @@ export class RouterRefresh {
       const summary = await this.host.summarize(preparation.identity.projectId, source)
       await this.host.create(preparation.nextSessionId, preparation.identity.projectId)
       if (!await this.host.verify(preparation.nextSessionId)) throw new Error('New Router Session could not be verified')
+      this.host.assertDrained?.(sessionId)
       return this.registry.commit(preparation.id, [{ projectId: preparation.identity.projectId, sessionId,
         sourceId: source.sourceId, raw: source.raw }], summary, preparation.nextSessionId)
     } catch (error) {
       if (preparation) this.registry.abort(preparation.id)
       throw error
-    } finally { release() }
+    } finally { await release() }
   }
 }

@@ -1,12 +1,14 @@
 /** Explicit ticket/session borrowing, the failure list, and read-only plugin discovery. */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from 'react'
+import type { RouterMessageFrame } from '../app/stream.ts'
 import { usePoll } from './api.ts'
-import type { ApiResponse } from '../app/api.ts'
+import type { ApiResponse, ChatReceipt } from '../app/api.ts'
 import type { FailureRecord } from '../app/failures.ts'
 import type { DshSuperagentKey } from './locales.ts'
 import { Button, Icon } from './controls.tsx'
 import { useLive } from './live.ts'
 import { usePanel } from './provider.tsx'
+import { RouterRefreshAction } from './router-refresh.tsx'
 import { errorText, valueLabel, when } from './text.ts'
 import { ConfirmButton, Hint, Section } from './widgets.tsx'
 
@@ -22,9 +24,8 @@ const folderName = (path: string | undefined): string => path?.split(/[\\/]/).fi
  * It reads `GET worker/failures` on mount, whenever the host announces a new record, and when the person asks — never on
  * a timer. The route is the authority; the pushed record only saves the refetch when the list is already on screen.
  */
-function FailureRail() {
+function FailureRail({ live }: { live: ReturnType<typeof useLive> }) {
   const { t, call } = usePanel()
-  const live = useLive()
   const [items, setItems] = useState<readonly FailureRecord[]>([])
   const [error, setError] = useState<Error>()
   const load = useCallback(async () => {
@@ -55,6 +56,98 @@ function FailureRail() {
 }
 
 
+type Row = Pick<ChatReceipt, 'requestId'> & Partial<Omit<ChatReceipt, 'status' | 'requestId'>> & {
+  status: ChatReceipt['status'] | 'sending'; retry?: boolean
+}
+type FrameSink = MutableRefObject<((message: RouterMessageFrame) => void) | undefined>
+function ReceiptPanel({ live, sessionId, sink, preview }: {
+  live: ReturnType<typeof useLive>; sessionId: string; sink: FrameSink; preview: string | undefined
+}) {
+  const { call, t } = usePanel()
+  const [draft, setDraft] = useState('')
+  const [rows, setRows] = useState<Row[]>([])
+  const [unavailable, setUnavailable] = useState(false)
+  // Several inputs steered into one turn can share its single committed answer.
+  const replies = new Map(rows.filter(r => r.answeredSeq != null).map(r => [r.answeredSeq, r.requestId]))
+  const merge = useCallback((incoming: Row[]) => setRows(previous => {
+    const byId = new Map(previous.map(row => [row.requestId, row]))
+    for (const row of incoming) {
+      if (row.sessionId && row.sessionId !== sessionId) continue
+      const saved = byId.get(row.requestId)
+      if (saved?.messageId && row.messageId && saved.messageId !== row.messageId) continue
+      // SSE has no text. Late snapshots may supply it, but must never roll a phase back or restore a retry button.
+      if ((saved?.revision ?? 0) > (row.revision ?? 0)) {
+        if (saved && !saved.text && row.text) byId.set(row.requestId, { ...saved, text: row.text })
+        continue
+      }
+      byId.set(row.requestId, { ...saved, ...row, retry: row.retry === true })
+    }
+    return [...byId.values()].sort((a, b) => (a.receivedSeq ?? Infinity) - (b.receivedSeq ?? Infinity)).slice(-200)
+  }), [sessionId])
+  useLayoutEffect(() => {
+    sink.current = ({ stage, ...message }) => {
+      if (message.sessionId === sessionId) merge([{ ...message, status: stage }])
+    }
+    return () => { sink.current = undefined }
+  }, [merge, sessionId, sink])
+  // Reconcile on every hello, even after a server revision reset. Only hydrate missing bodies on modern streams;
+  // old hosts still invalidate via `chat`. Several frames in a chunk share the same snapshot.
+  const legacy = live.revisions['router-message'] === undefined ? live.revisions.chat : undefined
+  // An unseen message can finish while its first body read is in flight: the answer needs a newer snapshot.
+  const missing = rows.flatMap(row => row.status === 'answered' && !row.answer
+    ? [`answer:${row.requestId}`] : !row.text ? [`text:${row.requestId}`] : []).join('|')
+  const reconcile = useRef<() => void>()
+  useEffect(() => {
+    let mounted = true, loading = false, again = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const refresh = async () => {
+      if (loading) { again = true; return }
+      clearTimeout(timer)
+      loading = true
+      let retry = live.offline
+      try {
+        const page = await call('GET router-chat', { query: { receiptsOnly: 1, limit: 200 } })
+        if (mounted && page.sessionId === sessionId) { merge(page.receipts ?? []); setUnavailable(false) }
+      } catch { if (mounted) { setUnavailable(true); retry = true } }
+      loading = false
+      if (!mounted) return
+      if (again) { again = false; void refresh() }
+      else if (retry) timer = setTimeout(refresh, 1000)
+    }
+    reconcile.current = refresh
+    void refresh()
+    return () => { mounted = false; clearTimeout(timer); reconcile.current = undefined }
+  }, [call, live.generation, legacy, live.offline, merge, sessionId])
+  useEffect(() => { if (missing) reconcile.current?.() }, [missing])
+  const send = async (text: string, requestId: string) => {
+    merge([{ text, requestId, status: 'sending' }])
+    try {
+      const row = await call('POST router-chat', { body: { text, requestId } })
+      if (row.requestId === requestId && row.messageId) merge([row])
+      else merge([{ text, requestId, status: 'recovering' }])
+    } catch { merge([{ text, requestId, status: 'recovering', retry: true }]) }
+  }
+  return <>
+    <form className="dt-worker-controls" onSubmit={e => {
+      e.preventDefault()
+      if (draft.trim()) { void send(draft.trim(), crypto.randomUUID()); setDraft('') }
+    }}>
+      <input aria-label={t('routerChatSay')} placeholder={t('routerChatSay')} maxLength={8000} value={draft}
+        className="dt-input" onChange={event => setDraft(event.target.value)} />
+      <button type="submit" disabled={!draft.trim()}>{t('routerChatSend')}</button>
+    </form>
+    {unavailable && <small role="alert">{t('workerLoadFailed')}</small>}
+    <div role="log" aria-live="polite" style={{ maxHeight: 340, overflowY: 'auto', overflowWrap: 'anywhere' }}>
+      {!rows.length && preview && <p className="dt-router-last">{t('routerChatLast', { text: plain(preview).slice(0, 200) })}</p>}
+      {rows.slice().reverse().map(row => row.text && <div key={row.requestId} data-request={row.requestId} data-message={row.messageId} data-phase={row.status}>
+        <strong>{t('routerChatYou')}</strong> {row.text} · <small title={t('chatReadHint')}>{t(`chatPhase.${row.status}`)}</small>
+        {row.retry && <button type="button" onClick={() => void send(row.text!, row.requestId)}>{t('retry')}</button>}
+        {row.answer && replies.get(row.answeredSeq) === row.requestId && <p style={{ whiteSpace: 'pre-wrap' }}><strong>Router</strong> {row.answer}</p>}
+      </div>)}
+    </div>
+  </>
+}
+
 export function WorkerPanel() {
   const { t, call, openSession, navigate } = usePanel()
   const [ticketId, setTicketId] = useState('')
@@ -68,8 +161,15 @@ export function WorkerPanel() {
   const sessions = usePoll(() => call('GET dsh-sessions'), [])
   const indexes = usePoll(() => call('GET plugin-indexes'), [])
   const detail = usePoll(() => ticketId ? call('GET tickets/:id', { id: ticketId }) : Promise.resolve(undefined), [ticketId])
-  // The router conversation's id and latest line: the panel opens it in DSH's own chat view rather than redrawing it.
-  const chat = usePoll(() => call('GET router-chat', { query: { limit: 40 } }), [])
+  const sink = useRef<FrameSink['current']>(undefined)
+  const live = useLive(event => {
+    if (event.topic === 'router-message' && event.message) sink.current?.(event.message)
+  }, 250) // One fast reconnect for receipts, then the normal shared backoff.
+  // Retain the legacy preview only until a server-side receipt exists. Avoid full transcript scans thereafter.
+  const chat = usePoll(async () => {
+    const page = await call('GET router-chat', { query: { receiptsOnly: 1, limit: 1 } })
+    return page.receipts?.length || page.items.length ? page : call('GET router-chat', { query: { limit: 1 } })
+  }, [live.revisions.router, live.generation])
   const eligibleTickets = (tickets.data?.items ?? []).filter(item => item.state === 'open')
   const chosen = detail.data?.id === ticketId ? detail.data : undefined
   const eligible = !!chosen && chosen.assignments.at(-1)?.state === 'pending' && !!chosen.directory
@@ -108,9 +208,12 @@ export function WorkerPanel() {
       <div className="dt-worker-controls">
         <Button variant="primary" className="dt-router-open" icon={<Icon name="session" size={16} />}
           onClick={() => void openSession(chat.data?.sessionId ?? '').catch(error => setActionError(errorText(error)))}>{t('routerChatOpen')}</Button>
-        <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} onClick={() => void chat.reload()}>{t('routerChatRefresh')}</Button>
+        {chat.data?.sessionId ? <RouterRefreshAction t={t} sessionId={chat.data.sessionId}
+          openSession={async id => { await openSession(id); void chat.reload() }} />
+          : <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} onClick={() => void chat.reload()}>{t('routerChatRefresh')}</Button>}
       </div>
-      {chat.data?.items.length ? <p className="dt-router-last">{t('routerChatLast', { text: plain(chat.data.items.at(-1)!.text).slice(0, 200) })}</p> : null}
+      {chat.data?.sessionId && <ReceiptPanel key={chat.data.sessionId} live={live} sessionId={chat.data.sessionId} sink={sink}
+        preview={chat.data.receipts?.length ? undefined : chat.data.items.at(-1)?.text} />}
       {chat.error ? <Hint>{t('workerLoadFailed')}</Hint> : null}
     </div>
     {/* Borrowing a conversation for a Ticket and plugin discovery are occasional, so they stay out of the chat's way. */}
@@ -166,6 +269,6 @@ export function WorkerPanel() {
         </li>)}</ul> : <Hint>{sessions.error ? t('workerLoadFailed') : sessions.data ? t('workerNoSessions') : t('loading')}</Hint>}
       </aside>
     </div>
-    <FailureRail />
+    <FailureRail live={live} />
   </Section>
 }

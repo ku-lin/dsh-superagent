@@ -9,6 +9,7 @@ import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave }
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
+import type { WatchRun } from './worker-watchdog.ts'
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
@@ -80,10 +81,21 @@ export class Store implements Repositories {
             CREATE TABLE IF NOT EXISTS effect (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, seq INTEGER NOT NULL,
               generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
               since TEXT NOT NULL, PRIMARY KEY (kind, key));
+            -- The Router message lifecycle ledger: one row per admission, keyed by request_id and message_id, carrying
+            -- the four sequences (local received, inbox spliced, consumed user/message, answered assistant/message).
+            -- It is the message-delivery table; a separate one would duplicate exactly these columns.
+            CREATE TABLE IF NOT EXISTS router_chat_receipt (
+              received_seq INTEGER PRIMARY KEY, session_id TEXT, request_id TEXT UNIQUE, message_id TEXT UNIQUE,
+              body TEXT, status TEXT, received_at INTEGER, updated_at INTEGER, inbox_seq INTEGER,
+              consumed_seq INTEGER, answered_seq INTEGER, answer TEXT, turn INTEGER, origin TEXT, revision INTEGER,
+              source TEXT);
+            CREATE INDEX IF NOT EXISTS router_chat_session ON router_chat_receipt(session_id, received_seq);
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
             CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
+            CREATE INDEX IF NOT EXISTS kv_watch_session ON kv(json_extract(value, '$.run.sessionId'), key)
+              WHERE key GLOB 'worker-watch:*';
           `)
           this.addColumns()
           if (migrating) migrateTo11(this)
@@ -117,6 +129,9 @@ export class Store implements Repositories {
       }
     }
     if (!columns('effect').has('generation')) this.db.exec('ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
+    // The chat receipt's trusted-origin marker arrived after the table itself; an older database keeps its rows and
+    // simply gains a null `source`, which every reader treats as "written before the marker existed".
+    if (!columns('router_chat_receipt').has('source')) this.db.exec('ALTER TABLE router_chat_receipt ADD COLUMN source TEXT')
   }
   /** Closes the underlying SQLite database connection. */
   close(): void { this.db.close() }
@@ -164,6 +179,11 @@ export class Store implements Repositories {
   get<V>(name: Key<V>): V | undefined {
     const row = this.db.prepare('SELECT value FROM kv WHERE key=?').get(name)
     return row === undefined ? undefined : JSON.parse(String(row.value)) as V
+  }
+  /** Read the current owner candidates (including completed hand-offs) without loading other sessions' histories. */
+  watchRunsForSession(sessionId: string): WatchRun[] {
+    return this.values<WatchRun>(`SELECT json_extract(value, '$.run') AS value FROM kv
+      WHERE key GLOB 'worker-watch:*' AND json_extract(value, '$.run.sessionId') = ? ORDER BY key`, sessionId)
   }
   /** Writes a typed KV record under `name`. */
   set<V>(name: Key<V>, value: V): void {
