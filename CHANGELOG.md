@@ -11,6 +11,17 @@ itself `0.1.0`, which is why this repository starts at `1.0.0` instead.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-31
+
+### Router 默认并发与消息回执
+
+- 默认启用 `parallelDispatch`。Router 优先把独立任务分给多个 worker，使用 `orchestrator_worker_batch` 一次提交、逐项接收回执。设置为 `false` 可恢复原单派入口和指引。
+- `DirectDispatch` 让单派和批派共享直接派发额度。就绪任务按先后顺序启动，超额任务自动排队。用 `depends_on` 声明前置任务，用 `writes` 声明文件或目录；写入范围重叠时串行执行，释放后自动接续。队列为进程内状态，写入保护依赖声明。
+- P0-1：前台默认异步返回，限制重复等待和进度查询，避免 Router 因等待 worker 而无法接收新问题。
+- P0-2a：以 `requestId` 去重，用 `messageId` 关联接收、入箱、消费和回答事件。独立保存消息回执，通过 `router-message` SSE 推送状态，区分真人输入与后台通知。
+- P0-2b：面板显示待投递、已入队、已读取、正在回复和已回答等阶段。断线重连后补齐记录，重复或迟到的事件不会产生重复气泡或让状态倒退。
+- P0-2c：独立沙箱使用真浏览器、原生 DSH 和受控模型桩。20 条忙时消息的本地反馈、HTTP 确认、回执可见时间 P95 分别为 12、14.7、35.6 毫秒；同一请求重试 10 次只受理一次，20 条消息无丢失、无重复，`worker_stalled` 通知期间插话有回执和回答，未重复派发。以上为沙箱观测，不代表线上模型延迟。
+
 ### Fixed
 
 - **A task's status is what its conversation is doing, not that it was created.** `router_task` rows were written `in_progress` when a worker was published and never revisited, so a dozen long-idle tasks still read 进行中 while only one conversation was running. Worker-bound rows are now reconciled against the host's live Sessions on every read: running → in_progress (never over blocked/done/cancelled), idle → todo, a conversation the host no longer has → done; when the host cannot answer, the row keeps its stored status, is marked `stateUnknown`, and the board prints 状态未知 instead of counting it as running. Ticket rows keep their own lifecycle. The first read after the upgrade is also the backfill — no migration script.
